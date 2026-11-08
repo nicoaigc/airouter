@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: airouter
+      POSTGRES_USER: airouter
+      POSTGRES_PASSWORD: airouter
+    # 仅本机可访问（NFR-16）；5433 避开本机可能已有的 5432
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airouter -d airouter"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+# M0 阶段 app 由本机 `pnpm dev` 启动，不构建镜像；M1 再补多阶段构建。
+volumes:
+  pgdata: {}

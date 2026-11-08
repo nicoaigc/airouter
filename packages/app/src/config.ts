@@ -1,0 +1,107 @@
+import {
+  DEFAULT_RETENTION_DAYS,
+  MAX_RETENTION_DAYS,
+  DEFAULT_MAX_LOG_ROWS,
+  MIN_ROW_LIMIT,
+  MAX_ROW_LIMIT,
+  type RetentionLimits,
+} from '@airouter/storage';
+
+export interface AppConfig extends RetentionLimits {
+  /** NFR-16：常量，不接受 env 覆盖；改绑其它地址必须走变更评估并恢复完整鉴权。 */
+  host: '127.0.0.1';
+  port: number;
+  databaseUrl?: string;
+  /**
+   * D-17 / ADR-018：上游 Key 明文存储，不做静态加密。
+   *
+   * 这个字段存在是为了让启动日志能如实说明"密钥怎么存的"——
+   * 而不是像以前那样输出一个恒为 false 的 masterKeyConfigured，
+   * 那个字段在不再需要主密钥之后只会误导人以为"没配好"。
+   */
+  secretStorage: 'plaintext';
+  /**
+   * FR-18 / 需求方 2026-11-07 容量裁决：日志与分钟聚合两表对称保留天数。
+   * 默认 8 天（FR-18 短保留口径），上限 MAX_RETENTION_DAYS 防误填。
+   */
+  retentionDays: number;
+  /**
+   * 自动清理周期（分钟）。
+   *
+   * 取 1 分钟而不是 6 小时/15 分钟，是**按清理速率算出来的**，不是拍脑袋：
+   * 30 min 压测实测写入 241.2 RPS，一行 `request_logs` 含索引实测 459.6 B。
+   * 每轮清理预算 50 批 × 1000 = 5 万行（实测 20 批仅耗 121 ms，远在 2 s 墙钟内）。
+   * 若周期设成 15 min，等效清理速率只有 50,000/900 ≈ 56 行/s，
+   * **低于写入速率**，行数会单调增长，所谓「5 万行硬上限」只是纸面数字 ——
+   * 按实测体积约 1.4 小时就能把表推到 500 MB。
+   * 周期 60 s 时等效速率 833 行/s（写入的 3.5 倍），
+   * 稳态溢出 = 60 s × 241 RPS ≈ 1.45 万行 ≈ 6.6 MB，
+   * 表稳定在 ~6.5 万行 / 30 MB，距 500 MB 有 17 倍余量。
+   */
+  retentionCleanupIntervalMin: number;
+}
+
+const HOST = '127.0.0.1' as const;
+const DEFAULT_PORT = 39000;
+const DEFAULT_CLEANUP_INTERVAL_MIN = 1;
+/**
+ * 自动清理周期的安全上界（分钟）—— 代码硬约束，不是文档建议。
+ *
+ * 推导（数字来自 docs/21 §10 实测）：
+ *   单轮清理预算 = 50 批 × 1000 行 = 50,000 行（实测 20 批仅 121 ms，远在 2 s 内）；
+ *   压测写入峰值 = 241.2 RPS；
+ *   要让「清理速率 ≥ 写入速率」：50,000 / (interval × 60) ≥ 241.2
+ *   ⇒ interval ≤ 3.46 min，取整并留余量 ⇒ **3 min**。
+ *
+ * 超过 3 min，等效清理速率跌破写入速率，行数上限就重新变成纸面数字，
+ * 表会单调增长 —— 正是需求方旧系统 DB 涨到近 1 GB 的成因。
+ * 原先允许 1..1440 等于把安全关键参数完全交给使用者，`.env.example`
+ * 里的一句提醒拦不住误配，所以改为启动即拒绝。
+ *
+ * 更短的周期没有副作用：无超量行时每轮只做一次 index-only 边界扫描，
+ * 成本可忽略；因此即使 `RETENTION_MAX_LOG_ROWS` 调大，也不放宽此上界。
+ */
+const MAX_CLEANUP_INTERVAL_MIN = 3;
+
+/** 有界整数解析：显式填错必须报错，不能静默回落到默认值。 */
+function parseBoundedInt(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const raw = env[key];
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${key} must be an integer in ${min}..${max}, got ${raw}`);
+  }
+  return n;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const rawPort = env.PORT ?? String(DEFAULT_PORT);
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`PORT must be an integer in 1..65535, got ${rawPort}`);
+  }
+  const retentionDays = parseBoundedInt(
+    env, 'RETENTION_DAYS', DEFAULT_RETENTION_DAYS, 1, MAX_RETENTION_DAYS
+  );
+  const retentionCleanupIntervalMin = parseBoundedInt(
+    env, 'RETENTION_CLEANUP_INTERVAL_MIN', DEFAULT_CLEANUP_INTERVAL_MIN, 1, MAX_CLEANUP_INTERVAL_MIN
+  );
+  const maxLogRows = parseBoundedInt(
+    env, 'RETENTION_MAX_LOG_ROWS', DEFAULT_MAX_LOG_ROWS, MIN_ROW_LIMIT, MAX_ROW_LIMIT
+  );
+  return {
+    host: HOST,
+    port,
+    databaseUrl: env.DATABASE_URL,
+    secretStorage: 'plaintext',
+    retentionDays,
+    retentionCleanupIntervalMin,
+    maxLogRows,
+  };
+}

@@ -1,0 +1,12 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+# NFR-15：安装脚本白名单。pnpm 11 起 onlyBuiltDependencies 已移除，
+# 只有显式列为 true 的依赖允许执行 postinstall；未列出的会触发 ERR_PNPM_IGNORED_BUILDS。
+allowBuilds:
+  esbuild: true
+
+# lockfile 入库且由 CI 的 --frozen-lockfile 保证一致性；
+# 关闭「每次 pnpm run 前自动 install」，避免重复解析与网络抖动。
+verifyDepsBeforeRun: false

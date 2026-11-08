@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIRouter · Cyberpunk Neon</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/* ===== 内联设计系统（与 design-system/neon.css 同一份，便于单文件预览）===== */
+:root{
+  --bg:#0a0a0f; --shell:#080810; --card:#13131a; --elevated:#0d0d1a; --raised:#1a1a24;
+  --border:#1f1f2e; --border-light:#2a2a3e;
+  --neon:#00FFFF; --neon-hover:#00b4d8; --neon-dim:#00ffff99;
+  --fuchsia:#FF00FF; --fuchsia-dim:#ff00ff99;
+  --ok:#3ecf75; --warn:#facc15; --bad:#f38ba8; --info:#60a5fa;
+  --fg:#c4c4d4; --fg-2:#8a8aa6; --fg-3:#5a5a72; --fg-4:#45455a;
+  --chart-cyan:#2dd4d4; --chart-blue:#60a5fa; --chart-green:#3ecf75;
+  --chart-yellow:#facc15; --chart-amber:#fbbf24; --chart-red:#f38ba8;
+  /* 字号：对齐原项目 Tailwind 默认尺度（text-xs 12 / text-sm 14 / text-lg 18 / text-2xl 24） */
+  --t-2xs:9px; --t-xs:10px; --t-sm:12px; --t-md:14px; --t-lg:16px; --t-xl:18px; --t-2xl:24px; --t-3xl:32px; --t-4xl:40px;
+  /* 间距：4px 基数，对齐原项目 p-4=16 / p-5=20 / p-6=24 / gap-4=16 / space-y-6=24 */
+  --s-1:2px; --s-2:4px; --s-3:6px; --s-4:8px; --s-5:12px; --s-6:16px; --s-7:20px; --s-8:24px; --s-9:32px;
+  --r-xs:3px; --r-sm:4px; --r-md:6px; --r-lg:8px; --r-xl:12px;
+  --ease:cubic-bezier(.4,0,.2,1); --dur:150ms;
+  --font:'JetBrains Mono','Fira Code',ui-monospace,Menlo,Consolas,monospace;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--bg);color:var(--fg);font-family:var(--font);
+  font-size:var(--t-md);line-height:1.6;-webkit-font-smoothing:antialiased;
+  font-variant-numeric:tabular-nums;overflow:hidden;
+}
+/* 扫描线：这套语言的签名 */
+body::after{
+  content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;
+  background:repeating-linear-gradient(0deg,transparent,transparent 2px,rgba(0,255,255,.015) 2px,rgba(0,255,255,.015) 4px);
+}
+::selection{background:rgba(0,255,255,.25);color:#fff}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:var(--border-light);border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:var(--fg-3)}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+a{color:var(--neon);text-decoration:none}
+:focus-visible{outline:1px solid var(--neon);outline-offset:2px}
+
+.app{display:flex;height:100%;width:100%;overflow:hidden}
+
+/* 侧栏 */
+.side{width:240px;flex:0 0 240px;background:var(--shell);border-right:1px solid var(--border);display:flex;flex-direction:column}
+.brand{padding:var(--s-6) var(--s-5) var(--s-5);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:var(--s-3)}
+.brand b{font-size:var(--t-lg);font-weight:700;letter-spacing:-.02em}
+.brand .ver{font-size:var(--t-2xs);color:var(--fg-4);letter-spacing:.08em}
+nav{flex:1;overflow-y:auto;padding:var(--s-4) var(--s-3) var(--s-6)}
+.navgrp{padding:var(--s-4) var(--s-3) var(--s-2);font-size:var(--t-xs);letter-spacing:.15em;text-transform:uppercase;color:var(--fg-3);font-weight:500}
+.navitem{display:flex;align-items:center;gap:var(--s-4);width:100%;padding:var(--s-4) var(--s-3);border-radius:var(--r-lg);
+  font-size:var(--t-md);font-weight:500;color:var(--fg-2);margin-bottom:var(--s-1);
+  transition:color var(--dur) var(--ease),background var(--dur) var(--ease);text-align:left;position:relative}
+.navitem svg{flex:0 0 16px;width:16px;height:16px;opacity:.75}
+.navitem:hover{color:var(--neon);background:rgba(0,255,255,.05)}
+.navitem:hover svg{opacity:1}
+.navitem.fx:hover{color:var(--fuchsia);background:rgba(255,0,255,.05)}
+.navitem.on{background:rgba(0,255,255,.12);color:var(--neon)}
+.navitem.on svg{opacity:1}
+.navitem.on::before{content:'';position:absolute;left:0;top:50%;transform:translateY(-50%);
+  width:2px;height:14px;background:var(--neon);border-radius:1px;box-shadow:0 0 6px var(--neon)}
+.sidefoot{padding:var(--s-4) var(--s-5);border-top:1px solid var(--border);font-size:var(--t-2xs);color:var(--fg-4);line-height:1.7}
+
+.main{flex:1 1 0;min-width:0;width:0;display:flex;flex-direction:column;overflow:hidden}
+.top{display:flex;align-items:center;justify-content:space-between;gap:var(--s-7);
+  padding:var(--s-5) var(--s-9);
+  background:var(--shell);border-bottom:1px solid var(--border);flex:0 0 auto;min-height:64px}
+.top-title{display:flex;align-items:baseline;gap:var(--s-5);min-width:0;flex:1 1 auto;overflow:hidden}
+.top-actions{display:flex;align-items:center;gap:var(--s-5);flex:0 0 auto}
+.top h1{white-space:nowrap;font-size:var(--t-2xl);font-weight:600;letter-spacing:.1em;text-transform:uppercase}
+.top .sub{font-size:var(--t-sm);color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.spacer{flex:1;min-width:var(--s-4)}
+.view{flex:1;overflow-y:auto;padding:var(--s-9)}
+
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--r-lg);overflow:hidden;
+  transition:border-color .3s var(--ease)}
+.card:hover{border-color:rgba(0,255,255,.35)}
+.card>.hd{padding:var(--s-5) var(--s-7);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:var(--s-4)}
+.card>.hd h2{font-size:var(--t-md);font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--fg)}
+.card>.hd .hint{font-size:var(--t-xs);color:var(--fg-3)}
+.card>.bd{padding:var(--s-8)}
+.card>.bd.flush{padding:0}
+
+.dot-sq{width:7px;height:7px;display:inline-block;border-radius:1px;flex:0 0 7px}
+.dot-sq.on{background:var(--neon);animation:pulse-dot 2s infinite;box-shadow:0 0 6px var(--neon)}
+.dot-sq.ok{background:var(--ok)}
+.dot-sq.warn{background:var(--warn)}
+.dot-sq.bad{background:var(--bad);box-shadow:0 0 6px var(--bad)}
+.dot-sq.off{background:var(--border-light)}
+@keyframes pulse-dot{0%,100%{opacity:1}50%{opacity:.45}}
+
+.seg{display:inline-flex;flex:0 0 auto;align-items:center;gap:var(--s-2);background:var(--elevated);
+  border:1px solid var(--border-light);border-radius:var(--r-lg);padding:var(--s-2)}
+.seg button{padding:var(--s-2) var(--s-5);border-radius:var(--r-sm);font-size:var(--t-xs);
+  font-weight:500;text-transform:uppercase;letter-spacing:.15em;color:var(--fg-2);transition:all var(--dur) var(--ease)}
+.seg button:hover{color:var(--neon)}
+.seg button.on{background:var(--border);color:var(--fg)}
+
+.btn{display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;gap:var(--s-3);
+  padding:var(--s-3) var(--s-5);min-height:30px;border:1px solid var(--border-light);
+  border-radius:var(--r-md);background:var(--elevated);color:var(--fg);font-size:var(--t-md);
+  font-weight:500;letter-spacing:.04em;transition:all var(--dur) var(--ease);white-space:nowrap}
+.btn:hover{border-color:var(--neon);color:var(--neon)}
+.btn.pri{background:rgba(0,255,255,.12);border-color:var(--neon);color:var(--neon)}
+.btn.pri:hover{background:rgba(0,255,255,.2);box-shadow:0 0 12px rgba(0,255,255,.3)}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--fg-2)}
+.btn.ghost:hover{background:var(--elevated);color:var(--neon)}
+.btn.sm{padding:var(--s-2) var(--s-4);min-height:26px;font-size:var(--t-sm)}
+
+table{width:100%;border-collapse:collapse;font-size:var(--t-md)}
+thead th{text-align:left;font-weight:500;font-size:var(--t-xs);letter-spacing:.14em;text-transform:uppercase;
+  color:var(--fg-3);padding:var(--s-5) var(--s-6);background:var(--bg);border-bottom:1px solid var(--border);white-space:nowrap}
+tbody td{padding:var(--s-5) var(--s-6);border-bottom:1px solid var(--border);color:var(--fg)}
+tbody tr:last-child td{border-bottom:0}
+tbody tr{transition:background var(--dur) var(--ease)}
+tbody tr:hover{background:rgba(26,26,36,.6)}
+.num{text-align:right}
+
+.tag{display:inline-flex;align-items:center;gap:var(--s-2);font-size:var(--t-xs);letter-spacing:.06em;
+  padding:1px var(--s-3);border-radius:var(--r-xs);border:1px solid var(--border-light);
+  color:var(--fg-2);white-space:nowrap;text-transform:uppercase}
+.tag.ok{color:var(--ok);border-color:rgba(62,207,117,.35);background:rgba(62,207,117,.08)}
+.tag.warn{color:var(--warn);border-color:rgba(250,204,21,.35);background:rgba(250,204,21,.08)}
+.tag.bad{color:var(--bad);border-color:rgba(243,139,168,.35);background:rgba(243,139,168,.1)}
+.tag.info{color:var(--info);border-color:rgba(96,165,250,.35);background:rgba(96,165,250,.08)}
+.tag.neon{color:var(--neon);border-color:var(--neon-dim);background:rgba(0,255,255,.1)}
+.tag.fx{color:var(--fuchsia);border-color:var(--fuchsia-dim);background:rgba(255,0,255,.1)}
+
+.kpi{padding:var(--s-8)}
+.kpi .lb{display:flex;align-items:center;gap:var(--s-3);font-size:var(--t-xs);letter-spacing:.14em;
+  text-transform:uppercase;color:var(--fg-3);margin-bottom:var(--s-5)}
+.kpi .ico{width:28px;height:28px;border-radius:var(--r-sm);display:flex;align-items:center;justify-content:center;flex:0 0 28px}
+.kpi .v{font-size:var(--t-3xl);font-weight:600;letter-spacing:-.03em;line-height:1.1;color:var(--fg)}
+.kpi .v .u{font-size:var(--t-lg);color:var(--fg-3);font-weight:400;margin-left:2px}
+.kpi .ft{margin-top:var(--s-5);display:flex;align-items:center;gap:var(--s-3);font-size:var(--t-xs);color:var(--fg-3)}
+
+
+/* KPI 卡底部 sparkline：让卡片"有话可说"，而不是只有一个孤零零的数字 */
+.kpi .spark{margin-top:var(--s-5);height:34px}
+.kpi .spark svg{display:block;width:100%;height:34px;overflow:visible}
+.kpi .spark .sl{fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;opacity:.85}
+.delta{font-size:var(--t-xs);font-weight:500;display:inline-flex;align-items:center;gap:1px}
+.delta.good{color:var(--ok)}
+.delta.bad{color:var(--bad)}
+.delta.flat{color:var(--fg-3)}
+
+.bar{height:5px;border-radius:2px;background:var(--border);overflow:hidden;width:100%}
+/* ---------- 图表层：这是仪表板的心脏，之前完全缺失 ---------- */
+.chart{position:relative}
+.chart svg{display:block;width:100%;height:280px;overflow:visible}
+.chart .grid-l{stroke:var(--border);stroke-width:1;opacity:.6}
+.chart .axis-y{font-size:var(--t-2xs);fill:var(--fg-4);font-family:var(--font)}
+.chart .axis-x{font-size:var(--t-2xs);fill:var(--fg-4);font-family:var(--font)}
+.chart .ln{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.chart .ln-cyan{stroke:var(--neon);filter:drop-shadow(0 0 4px rgba(0,255,255,.5))}
+.chart .ln-fx{stroke:var(--fuchsia);filter:drop-shadow(0 0 4px rgba(255,0,255,.4))}
+.chart .area-cyan{fill:url(#gCyan)}
+.chart .area-fx{fill:url(#gFx)}
+.chart .bar-ok{fill:var(--ok);opacity:.85}
+.chart .bar-bad{fill:var(--bad);opacity:.9}
+.chart .bar-cache{fill:var(--neon);opacity:.55}
+.chart .bar-in{fill:var(--fuchsia);opacity:.5}
+.chart .dot{fill:var(--neon);filter:drop-shadow(0 0 6px var(--neon))}
+.chart-legend{display:flex;align-items:center;gap:var(--s-6);font-size:var(--t-xs);color:var(--fg-3);
+  text-transform:uppercase;letter-spacing:.1em}
+.chart-legend i{width:10px;height:3px;border-radius:2px;display:inline-block;margin-right:var(--s-2)}
+/* 环形图 */
+.ring{position:relative;display:flex;align-items:center;justify-content:center}
+.ring svg{transform:rotate(-90deg)}
+.ring .trk{fill:none;stroke:var(--border);stroke-width:9}
+.ring .val{fill:none;stroke:var(--ok);stroke-width:9;stroke-linecap:round;
+  filter:drop-shadow(0 0 6px rgba(62,207,117,.5))}
+.ring .mid{position:absolute;text-align:center;line-height:1.2}
+.ring .mid b{display:block;font-size:var(--t-2xl);font-weight:600;letter-spacing:-.03em;color:var(--fg)}
+.ring .mid span{font-size:var(--t-2xs);color:var(--fg-4);text-transform:uppercase;letter-spacing:.12em}
+/* 图例列表：环形图右侧的百分比明细 */
+.legendlist{display:flex;flex-direction:column;gap:var(--s-4)}
+.legendlist .lrow{display:flex;align-items:center;gap:var(--s-3);font-size:var(--t-sm)}
+.legendlist .lrow .sw{width:8px;height:8px;border-radius:1px;flex:0 0 8px}
+.legendlist .lrow .nm{flex:1;color:var(--fg-2);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.legendlist .lrow .vl{font-variant-numeric:tabular-nums;color:var(--fg)}
+
+
+.bar>i{display:block;height:100%;border-radius:2px;background:var(--neon);transition:width var(--dur) var(--ease);max-width:100%}
+.bar>i.ok{background:linear-gradient(90deg,#3ecf75,#22c55e)}
+.bar>i.warn{background:var(--warn)}
+.bar>i.bad{background:var(--bad)}
+
+.note{border:1px solid var(--border-light);border-left:2px solid var(--neon);border-radius:var(--r-sm);
+  background:rgba(0,255,255,.04);padding:var(--s-4) var(--s-5);font-size:var(--t-sm);color:var(--fg-2);line-height:1.75}
+.note.warn{border-left-color:var(--warn);background:rgba(250,204,21,.05)}
+.note b{color:var(--fg);font-weight:500}
+
+.code{background:var(--bg);border:1px solid var(--border-light);border-radius:var(--r-md);overflow:hidden}
+.code .ch{padding:var(--s-3) var(--s-4);border-bottom:1px solid var(--border);font-size:var(--t-xs);
+  letter-spacing:.12em;text-transform:uppercase;color:var(--fg-3);display:flex;align-items:center;gap:var(--s-3)}
+.code pre{margin:0;padding:var(--s-4);font-family:var(--font);font-size:var(--t-sm);line-height:1.8;color:var(--fg);overflow-x:auto}
+.code .k{color:var(--neon)}
+.code .s{color:var(--ok)}
+.code .c{color:var(--fg-4)}
+
+.grid{display:grid;gap:var(--s-5)}
+.row{display:flex;align-items:center;gap:var(--s-4)}
+.grow{flex:1;min-width:0}
+.mut{color:var(--fg-3)}
+.dim{color:var(--fg-2)}
+.tiny{font-size:var(--t-xs)}
+.statusbar{flex:0 0 32px;display:flex;align-items:center;gap:var(--s-6);padding:0 var(--s-7);
+  border-top:1px solid var(--border);background:var(--shell);font-size:var(--t-2xs);color:var(--fg-4);letter-spacing:.05em}
+.statusbar b{color:var(--fg-3);font-weight:400}
+
+/* 响应式：窄屏收紧顶栏与内容内距，保证右侧动作区不被推出 */
+@media (max-width: 1680px){
+  .top{padding-left:var(--s-7);padding-right:var(--s-7);gap:var(--s-5)}
+  .view{padding:var(--s-7)}
+  .top .sub{display:none}
+}
+@media (max-width: 1440px){
+  .top{padding-left:var(--s-6);padding-right:var(--s-6);gap:var(--s-4)}
+  .view{padding:var(--s-6)}
+  .top-actions{gap:var(--s-4)}
+}
+@media (max-width: 1280px){
+  .side{width:200px;flex:0 0 200px}
+  .seg button{padding:var(--s-2) var(--s-3)}
+  .top h1{font-size:var(--t-xl)}
+}
+
+</style>
+</head>
+<body>
+
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="16" cy="8" r="3" fill="#00ffff"/>
+        <circle cx="6" cy="24" r="3" fill="#00ffff"/>
+        <circle cx="26" cy="24" r="3" fill="#00ffff"/>
+        <circle cx="16" cy="16" r="3" fill="#ff00ff"/>
+        <line x1="16" y1="11" x2="16" y2="13" stroke="#00ffff" stroke-width="1.5"/>
+        <line x1="8" y1="22" x2="14" y2="17" stroke="#00ffff" stroke-width="1.5"/>
+        <line x1="24" y1="22" x2="18" y2="17" stroke="#00ffff" stroke-width="1.5"/>
+      </svg>
+      <b class="gradient-neon">AIRouter</b>
+    </div>
+    <nav>
+      <p class="navgrp">Overview</p>
+      <button class="navitem on">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+        用量分析
+      </button>
+      <button class="navitem">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+        请求日志
+      </button>
+      <button class="navitem">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        临时会话
+      </button>
+      <button class="navitem">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+        使用指南
+      </button>
+
+      <p class="navgrp">System</p>
+      <button class="navitem fx">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 4a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1l0-5"/><path d="M3 14h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v12"/></svg>
+        供应商管理
+      </button>
+      <button class="navitem fx">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        供应商类型
+      </button>
+      <button class="navitem fx">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/></svg>
+        智能路由
+      </button>
+      <button class="navitem fx">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="5"/><path d="M11.5 11.5L21 2"/><path d="M16 7l3 3"/></svg>
+        API Keys
+      </button>
+      <button class="navitem fx">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6V4.5a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        系统配置
+      </button>
+    </nav>
+    <div class="sidefoot">
+      127.0.0.1:39000<br>
+      v2.3 · 单人本机
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="top">
+      <div class="top-title">
+        <h1>用量分析</h1>
+        <span class="sub">// 实时查看 API 调用状态、模型健康度和资源消耗</span>
+      </div>
+      <div class="top-actions">
+        <span class="row" style="gap:var(--s-3);font-size:var(--t-sm);color:var(--fg-2);white-space:nowrap">
+          <span class="dot-sq on"></span>实时
+        </span>
+        <div class="seg">
+          <button class="on">今天</button>
+          <button>1天</button>
+          <button>7天</button>
+          <button>30天</button>
+        </div>
+        <button class="btn sm">刷新</button>
+      </div>
+    </header>
+
+    <main class="view">
+      <div class="grid" style="gap:var(--s-8)">
+
+        <!-- 结论条：霓虹左边框 + 状态点，先给判断再给数据 -->
+        <div class="note" style="display:flex;align-items:center;gap:var(--s-5);padding:var(--s-6) var(--s-7)">
+          <span class="dot-sq bad"></span>
+          <div class="grow" style="font-size:var(--t-lg);line-height:1.6">
+            <b>1 个模型处于熔断</b>，SenseChat-Vision 已冻结 5 分钟。请求已自动 fallback 到 DeepSeek-V4-Flash，失败数为 0。
+          </div>
+          <button class="btn sm">去处理 →</button>
+        </div>
+
+        <!-- KPI 四卡：图标底色区分语义，数值 30px -->
+        <div class="grid" style="grid-template-columns:repeat(4,1fr)">
+          <div class="card kpi">
+            <div class="lb">
+              <span class="ico" style="background:rgba(0,255,255,.12)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#00ffff" stroke-width="2"><path d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/></svg>
+              </span>
+              总请求
+            </div>
+            <div class="v">1,482</div>
+            <div class="ft"><span class="delta bad">↑12.4%</span><span>较上周期</span></div>
+            <div class="spark">
+              <svg viewBox="50 0 115 34" preserveAspectRatio="none" aria-hidden="true">
+                <polyline class="sl" stroke="var(--neon)" points="59,26 71,22 83,25 95,17 107,20 119,12 131,15 143,8 155,11"/>
+              </svg>
+            </div>
+          </div>
+
+          <div class="card kpi">
+            <div class="lb">
+              <span class="ico" style="background:rgba(62,207,117,.12)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#3ecf75" stroke-width="2"><path d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+              </span>
+              成功率
+            </div>
+            <div class="v">99.1<span class="u">%</span></div>
+            <div class="ft"><span class="delta good">↓0.3 pt</span><span>较好</span></div>
+            <div class="spark">
+              <svg viewBox="50 0 115 34" preserveAspectRatio="none" aria-hidden="true">
+                <polyline class="sl" stroke="var(--ok)" points="59,10 71,11 83,9 95,13 107,10 119,7 131,8 143,6 155,5"/>
+              </svg>
+            </div>
+          </div>
+
+          <div class="card kpi">
+            <div class="lb">
+              <span class="ico" style="background:rgba(250,204,21,.12)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#facc15" stroke-width="2"><path d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/></svg>
+              </span>
+              Token
+            </div>
+            <div class="v">2.31<span class="u">M</span></div>
+            <div class="ft"><span class="delta bad">↑8.1%</span><span>缓存 66.1%</span></div>
+            <div class="spark">
+              <svg viewBox="50 0 115 34" preserveAspectRatio="none" aria-hidden="true">
+                <polyline class="sl" stroke="var(--fuchsia)" points="59,22 71,18 83,20 95,14 107,17 119,11 131,13 143,8 155,6"/>
+              </svg>
+            </div>
+          </div>
+
+          <div class="card kpi">
+            <div class="lb">
+              <span class="ico" style="background:rgba(96,165,250,.12)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              </span>
+              平均首字节
+            </div>
+            <div class="v">1.24<span class="u">s</span></div>
+            <div class="ft"><span class="delta good">↓6.2%</span><span>P95 1.86s</span></div>
+            <div class="spark">
+              <svg viewBox="50 0 115 34" preserveAspectRatio="none" aria-hidden="true">
+                <polyline class="sl" stroke="#60a5fa" points="59,11 71,15 83,13 95,19 107,16 119,23 131,20 143,25 155,27"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- 图表行：趋势 + 缓存环形。仪表板的心脏，原项目有、我上一版漏了 -->
+        <div class="grid" style="grid-template-columns:1.85fr 1fr">
+          <!-- 左：请求量趋势（堆叠：成功/失败 + 缓存命中折线） -->
+          <div class="card">
+            <div class="hd">
+              <h2>请求趋势</h2>
+              <span class="hint">// 近 24 小时 · 按结果拆分</span>
+              <span class="spacer"></span>
+              <div class="chart-legend">
+                <span><i style="background:var(--ok)"></i>成功</span>
+                <span><i style="background:var(--bad)"></i>失败</span>
+                <span><i style="background:var(--neon)"></i>缓存命中</span>
+              </div>
+            </div>
+            <div class="bd">
+              <div class="chart">
+                <svg viewBox="0 0 760 280" preserveAspectRatio="none" role="img" aria-label="近 24 小时请求量趋势">
+                  <defs>
+                    <linearGradient id="gCyan" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stop-color="#00ffff" stop-opacity="0.22"/>
+                      <stop offset="100%" stop-color="#00ffff" stop-opacity="0"/>
+                    </linearGradient>
+                  </defs>
+                  <!-- 网格线 -->
+                  <g class="grid-l">
+                    <line x1="42" y1="20" x2="752" y2="20"/>
+                    <line x1="42" y1="77" x2="752" y2="77"/>
+                    <line x1="42" y1="134" x2="752" y2="134"/>
+                    <line x1="42" y1="191" x2="752" y2="191"/>
+                    <line x1="42" y1="248" x2="752" y2="248"/>
+                  </g>
+                  <!-- Y 轴刻度 -->
+                  <text class="axis-y" x="34" y="23" text-anchor="end">120</text>
+                  <text class="axis-y" x="34" y="80" text-anchor="end">90</text>
+                  <text class="axis-y" x="34" y="137" text-anchor="end">60</text>
+                  <text class="axis-y" x="34" y="194" text-anchor="end">30</text>
+                  <text class="axis-y" x="34" y="251" text-anchor="end">0</text>
+
+                  <!-- 柱：成功 + 失败堆叠（每小时一柱，24 柱） -->
+                  <!-- 基线 y=200，最大高度 184px 对应 120 请求 -->
+                  <g>
+                    <rect class="bar-ok"  x="52" y="224" width="14" height="24" rx="1"/>
+                    <rect class="bar-ok"  x="81" y="227" width="14" height="21" rx="1"/>
+                    <rect class="bar-ok"  x="110" y="231" width="14" height="17" rx="1"/>
+                    <rect class="bar-ok"  x="139" y="233" width="14" height="15" rx="1"/>
+                    <rect class="bar-ok"  x="168" y="230" width="14" height="18" rx="1"/>
+                    <rect class="bar-ok"  x="197" y="221" width="14" height="27" rx="1"/>
+                    <rect class="bar-ok"  x="226" y="204" width="14" height="44" rx="1"/>
+                    <rect class="bar-ok"  x="255" y="186" width="14" height="62" rx="1"/>
+                    <rect class="bar-ok"  x="284" y="172" width="14" height="76" rx="1"/>
+                    <rect class="bar-ok"  x="313" y="163" width="14" height="85" rx="1"/>
+                    <rect class="bar-ok"  x="342" y="157" width="14" height="91" rx="1"/>
+                    <rect class="bar-ok"  x="371" y="153" width="14" height="95" rx="1"/>
+                    <rect class="bar-ok"  x="400" y="150" width="14" height="98" rx="1"/>
+                    <rect class="bar-ok"  x="429" y="154" width="14" height="94" rx="1"/>
+                    <rect class="bar-ok"  x="458" y="159" width="14" height="89" rx="1"/>
+                    <rect class="bar-ok"  x="487" y="147" width="14" height="101" rx="1"/>
+                    <rect class="bar-ok"  x="516" y="140" width="14" height="108" rx="1"/>
+                    <rect class="bar-ok"  x="545" y="136" width="14" height="112" rx="1"/>
+                    <rect class="bar-ok"  x="574" y="144" width="14" height="104" rx="1"/>
+                    <rect class="bar-ok"  x="603" y="159" width="14" height="89" rx="1"/>
+                    <rect class="bar-ok"  x="632" y="176" width="14" height="72" rx="1"/>
+                    <rect class="bar-ok"  x="661" y="194" width="14" height="54" rx="1"/>
+                    <rect class="bar-ok"  x="690" y="208" width="14" height="40" rx="1"/>
+                    <rect class="bar-ok"  x="719" y="218" width="14" height="30" rx="1"/>
+                    <rect class="bar-bad" x="197" y="218" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="226" y="201" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="255" y="183" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="284" y="169" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="313" y="160" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="342" y="154" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="371" y="150" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="400" y="147" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="458" y="156" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="487" y="144" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="516" y="137" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="545" y="133" width="14" height="3" rx="1"/>
+                    <rect class="bar-bad" x="574" y="141" width="14" height="3" rx="1"/>
+                  </g>
+
+                  <!-- 缓存命中折线（次坐标，语义独立） -->
+                  <path class="area-cyan" d="M59,86 C63.8,85.7 78.3,84.7 88,84 C97.7,83.3 107.3,83.0 117,82 C126.7,81.0 136.3,79.0 146,78 C155.7,77.0 165.3,76.7 175,76 C184.7,75.3 194.3,75.0 204,74 C213.7,73.0 223.3,71.2 233,70 C242.7,68.8 252.3,68.0 262,67 C271.7,66.0 281.3,64.8 291,64 C300.7,63.2 310.3,62.5 320,62 C329.7,61.5 339.3,61.5 349,61 C358.7,60.5 368.3,59.5 378,59 C387.7,58.5 397.3,58.5 407,58 C416.7,57.5 426.3,56.5 436,56 C445.7,55.5 455.3,55.3 465,55 C474.7,54.7 484.3,54.3 494,54 C503.7,53.7 513.3,53.3 523,53 C532.7,52.7 542.3,52.0 552,52 C561.7,52.0 571.3,52.3 581,53 C590.7,53.7 600.3,54.7 610,56 C619.7,57.3 629.3,59.2 639,61 C648.7,62.8 658.3,64.8 668,67 C677.7,69.2 687.3,71.8 697,74 C706.7,76.2 721.2,79.0 726,80 L726,120 L59,120 Z"/>
+                  <path class="ln ln-cyan" d="M59,86 C63.8,85.7 78.3,84.7 88,84 C97.7,83.3 107.3,83.0 117,82 C126.7,81.0 136.3,79.0 146,78 C155.7,77.0 165.3,76.7 175,76 C184.7,75.3 194.3,75.0 204,74 C213.7,73.0 223.3,71.2 233,70 C242.7,68.8 252.3,68.0 262,67 C271.7,66.0 281.3,64.8 291,64 C300.7,63.2 310.3,62.5 320,62 C329.7,61.5 339.3,61.5 349,61 C358.7,60.5 368.3,59.5 378,59 C387.7,58.5 397.3,58.5 407,58 C416.7,57.5 426.3,56.5 436,56 C445.7,55.5 455.3,55.3 465,55 C474.7,54.7 484.3,54.3 494,54 C503.7,53.7 513.3,53.3 523,53 C532.7,52.7 542.3,52.0 552,52 C561.7,52.0 571.3,52.3 581,53 C590.7,53.7 600.3,54.7 610,56 C619.7,57.3 629.3,59.2 639,61 C648.7,62.8 658.3,64.8 668,67 C677.7,69.2 687.3,71.8 697,74 C706.7,76.2 721.2,79.0 726,80"/>
+                  <circle class="dot" cx="726" cy="80" r="3.5"/>
+                  <!-- 中轴：把折线区与柱区分开，避免视觉穿透 -->
+                  <line x1="42" y1="134" x2="752" y2="134" stroke="var(--border-light)" stroke-width="1" stroke-dasharray="3 4" opacity="0.7"/>
+                  <text class="axis-y" x="34" y="58" text-anchor="end" style="fill:var(--neon);opacity:.7">缓存%</text>
+
+                  <!-- X 轴 -->
+                  <text class="axis-x" x="59"  y="268" text-anchor="middle">00</text>
+                  <text class="axis-x" x="146" y="268" text-anchor="middle">03</text>
+                  <text class="axis-x" x="233" y="268" text-anchor="middle">06</text>
+                  <text class="axis-x" x="320" y="268" text-anchor="middle">09</text>
+                  <text class="axis-x" x="407" y="268" text-anchor="middle">12</text>
+                  <text class="axis-x" x="494" y="268" text-anchor="middle">15</text>
+                  <text class="axis-x" x="581" y="268" text-anchor="middle">18</text>
+                  <text class="axis-x" x="668" y="268" text-anchor="middle">21</text>
+                  <text class="axis-x" x="726" y="268" text-anchor="middle">24</text>
+                </svg>
+              </div>
+              <div class="row" style="margin-top:var(--s-6);padding-top:var(--s-5);border-top:1px solid var(--border)">
+                <div class="grow">
+                  <div class="tiny mut">峰值</div>
+                  <div style="font-size:var(--t-lg);font-weight:500">15:00 · 118 次</div>
+                </div>
+                <div class="grow">
+                  <div class="tiny mut">失败集中</div>
+                  <div style="font-size:var(--t-lg);font-weight:500;color:var(--bad)">15:00 · 6 次 5xx</div>
+                </div>
+                <div class="grow">
+                  <div class="tiny mut">缓存命中</div>
+                  <div style="font-size:var(--t-lg);font-weight:500;color:var(--neon)">66.1%</div>
+                </div>
+                <div class="grow">
+                  <div class="tiny mut">平均 QPS</div>
+                  <div style="font-size:var(--t-lg);font-weight:500">0.41</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右：缓存命中率环形 + 结果分布 -->
+          <div class="card">
+            <div class="hd">
+              <h2>缓存命中</h2>
+              <span class="hint">// 省钱的关键指标</span>
+            </div>
+            <div class="bd">
+              <div class="ring" style="margin:var(--s-5) 0 var(--s-7)">
+                <svg width="164" height="164" viewBox="0 0 164 164">
+                  <circle class="trk" cx="82" cy="82" r="68"/>
+                  <circle class="val" cx="82" cy="82" r="68"
+                    stroke-dasharray="427.3" stroke-dashoffset="145.3"/>
+                </svg>
+                <div class="mid">
+                  <b>66.1<span style="font-size:var(--t-lg);color:var(--fg-3)">%</span></b>
+                  <span>命中率</span>
+                </div>
+              </div>
+              <div class="legendlist">
+                <div class="lrow">
+                  <span class="sw" style="background:var(--ok)"></span>
+                  <span class="nm">缓存命中</span>
+                  <span class="vl">1.53M</span>
+                </div>
+                <div class="lrow">
+                  <span class="sw" style="background:var(--neon)"></span>
+                  <span class="nm">普通输入</span>
+                  <span class="vl">612K</span>
+                </div>
+                <div class="lrow">
+                  <span class="sw" style="background:var(--fuchsia)"></span>
+                  <span class="nm">输出</span>
+                  <span class="vl">168K</span>
+                </div>
+              </div>
+              <div class="note" style="margin-top:var(--s-6)">
+                缓存 token 已折回 input 计量，不会出现 <b>&gt;100%</b>。
+                <span class="tiny mut">// FR-17 口径</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 主区两栏 -->
+        <div class="grid" style="grid-template-columns:1.6fr 1fr;align-items:start">
+          <!-- 左栏：模型表 + 快速接入（填空，避免左侧留大片空白） -->
+          <div class="grid" style="gap:var(--s-8);align-content:start">
+          <!-- 左：模型表 -->
+          <div class="card">
+            <div class="hd">
+              <h2>模型状态</h2>
+              <span class="hint">// 熔断与配额</span>
+              <span class="spacer"></span>
+              <span class="tag neon">4 模型</span>
+            </div>
+            <div class="bd flush">
+              <table>
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th>状态</th>
+                    <th class="num">配额</th>
+                    <th class="num">请求</th>
+                    <th class="num">P95</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <div style="color:var(--fg)">DeepSeek-V4-Flash</div>
+                      <div class="tiny mut">modelscope-prod</div>
+                    </td>
+                    <td><span class="tag ok">Active</span></td>
+                    <td class="num">
+                      <div style="margin-bottom:4px">8,900 / 10,000</div>
+                      <div class="bar" style="width:70px;margin-left:auto"><i style="width:11%"></i></div>
+                    </td>
+                    <td class="num">912</td>
+                    <td class="num">432ms</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <div style="color:var(--fg)">DeepSeek-V4-Lite</div>
+                      <div class="tiny mut">modelscope-prod</div>
+                    </td>
+                    <td><span class="tag ok">Active</span></td>
+                    <td class="num">
+                      <div style="margin-bottom:4px">8,900 / 10,000</div>
+                      <div class="bar" style="width:70px;margin-left:auto"><i style="width:11%"></i></div>
+                    </td>
+                    <td class="num">204</td>
+                    <td class="num">398ms</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <div style="color:var(--fg)">SenseChat-5</div>
+                      <div class="tiny mut">sensetime-cn</div>
+                    </td>
+                    <td><span class="tag warn">配额 91%</span></td>
+                    <td class="num">
+                      <div style="margin-bottom:4px;color:var(--warn)">455 / 5,000</div>
+                      <div class="bar" style="width:70px;margin-left:auto"><i class="warn" style="width:91%"></i></div>
+                    </td>
+                    <td class="num">412</td>
+                    <td class="num">688ms</td>
+                  </tr>
+                  <tr style="background:rgba(243,139,168,.06)">
+                    <td>
+                      <div style="color:var(--bad)">SenseChat-Vision</div>
+                      <div class="tiny mut">sensetime-cn</div>
+                    </td>
+                    <td><span class="tag bad">熔断 5m</span></td>
+                    <td class="num">
+                      <div style="margin-bottom:4px">455 / 5,000</div>
+                      <div class="bar" style="width:70px;margin-left:auto"><i class="bad" style="width:91%"></i></div>
+                    </td>
+                    <td class="num">31</td>
+                    <td class="num">—</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 快速接入：把左下角空白用起来，同时是旧系统 Guide 页最高价值的一段 -->
+          <div class="card">
+            <div class="hd">
+              <h2>快速接入</h2>
+              <span class="hint">// 改两处即可</span>
+              <span class="spacer"></span>
+              <span class="tag fx">双协议</span>
+            </div>
+            <div class="bd">
+              <div class="grid" style="grid-template-columns:1fr 1fr;gap:var(--s-7)">
+                <div>
+                  <div class="row" style="margin-bottom:var(--s-4)">
+                    <span class="dot-sq on"></span>
+                    <span style="font-size:var(--t-md);color:var(--fg)">OpenAI 兼容</span>
+                    <span class="tag">末尾带 /v1</span>
+                  </div>
+                  <div class="code">
+                    <div class="ch">bash</div>
+                    <pre><span class="k">export</span> OPENAI_BASE_URL=<span class="s">"http://127.0.0.1:39000/v1"</span>
+<span class="k">export</span> OPENAI_API_KEY=<span class="s">"sk-airouter-..."</span></pre>
+                  </div>
+                </div>
+                <div>
+                  <div class="row" style="margin-bottom:var(--s-4)">
+                    <span class="dot-sq" style="background:var(--fuchsia)"></span>
+                    <span style="font-size:var(--t-md);color:var(--fg)">Anthropic 兼容</span>
+                    <span class="tag fx">根地址不带 /v1</span>
+                  </div>
+                  <div class="code">
+                    <div class="ch">bash</div>
+                    <pre><span class="k">export</span> ANTHROPIC_BASE_URL=<span class="s">"http://127.0.0.1:39000"</span>
+<span class="k">export</span> ANTHROPIC_API_KEY=<span class="s">"sk-airouter-..."</span></pre>
+                  </div>
+                </div>
+              </div>
+              <div class="tiny mut" style="margin-top:var(--s-5)">协议由客户端入口决定，无需额外配置；路径差异是旧系统最常见的对接事故。</div>
+            </div>
+          </div>
+          </div><!-- /左栏 -->
+
+          <!-- 右：配额 + 告警 -->
+          <div class="grid" style="gap:var(--s-8);align-content:start">
+            <div class="card">
+              <div class="hd">
+                <h2>配额与限流</h2>
+                <span class="spacer"></span>
+                <span class="tag">3 账户</span>
+              </div>
+              <div class="bd">
+                <div style="margin-bottom:var(--s-5)">
+                  <div class="row" style="margin-bottom:var(--s-2)">
+                    <span class="grow" style="font-size:var(--t-sm)">sensetime-cn</span>
+                    <span style="font-size:var(--t-xs);color:var(--warn)">91%</span>
+                  </div>
+                  <div class="bar"><i class="warn" style="width:91%"></i></div>
+                  <div class="tiny mut" style="margin-top:3px">固定窗口 5h · 剩 455 次</div>
+                </div>
+                <div style="margin-bottom:var(--s-5)">
+                  <div class="row" style="margin-bottom:var(--s-2)">
+                    <span class="grow" style="font-size:var(--t-sm)">modelscope-prod</span>
+                    <span style="font-size:var(--t-xs);color:var(--fg-3)">11%</span>
+                  </div>
+                  <div class="bar"><i class="ok" style="width:11%"></i></div>
+                  <div class="tiny mut" style="margin-top:3px">header 被动式 · 剩 8,900 次</div>
+                </div>
+                <div>
+                  <div class="row" style="margin-bottom:var(--s-2)">
+                    <span class="grow" style="font-size:var(--t-sm)">cursor-subscription</span>
+                    <span style="font-size:var(--t-xs);color:var(--fg-4)">—</span>
+                  </div>
+                  <div class="bar"><i style="width:0%"></i></div>
+                  <div class="tiny mut" style="margin-top:3px">订阅制 · 上游不提供额度</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="hd">
+                <h2>近期告警</h2>
+                <span class="spacer"></span>
+                <button class="btn sm ghost">全部 →</button>
+              </div>
+              <div class="bd" style="padding:0">
+                <div style="padding:var(--s-4) var(--s-5);border-bottom:1px solid var(--border)">
+                  <div class="row" style="margin-bottom:var(--s-2)">
+                    <span class="tag bad">严重</span>
+                    <span class="grow" style="font-size:var(--t-sm)">SenseChat-Vision 熔断</span>
+                    <span class="tiny mut">12:39</span>
+                  </div>
+                  <div class="tiny mut">连续 5 次 5xx · 已自动 fallback</div>
+                </div>
+                <div style="padding:var(--s-4) var(--s-5);border-bottom:1px solid var(--border)">
+                  <div class="row" style="margin-bottom:var(--s-2)">
+                    <span class="tag warn">警告</span>
+                    <span class="grow" style="font-size:var(--t-sm)">sensetime-cn 配额 91%</span>
+                    <span class="tiny mut">12:31</span>
+                  </div>
+                  <div class="tiny mut">预计 15:40 前后耗尽</div>
+                </div>
+                <div style="padding:var(--s-4) var(--s-5)">
+                  <div class="row" style="margin-bottom:var(--s-2)">
+                    <span class="tag info">提示</span>
+                    <span class="grow" style="font-size:var(--t-sm)">模型目录已刷新</span>
+                    <span class="tiny mut">12:12</span>
+                  </div>
+                  <div class="tiny mut">新增 2 · 下线 1 · 人工项未覆盖</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部：快速接入，旧系统的 Guide 页精华 -->
+        <div class="card">
+          <div class="hd">
+            <h2>快速接入</h2>
+            <span class="hint">// 改 base URL + Key 两处即可</span>
+            <span class="spacer"></span>
+            <span class="tag fx">双协议</span>
+          </div>
+          <div class="bd">
+            <div class="grid" style="grid-template-columns:1fr 1fr">
+              <div>
+                <div class="row" style="margin-bottom:var(--s-3)">
+                  <span class="dot-sq on"></span>
+                  <span style="font-size:var(--t-sm);color:var(--fg)">OpenAI 兼容</span>
+                  <span class="tag">末尾带 /v1</span>
+                </div>
+                <div class="code">
+                  <div class="ch">bash</div>
+                  <pre><span class="k">export</span> OPENAI_BASE_URL=<span class="s">"http://127.0.0.1:39000/v1"</span>
+<span class="k">export</span> OPENAI_API_KEY=<span class="s">"sk-airouter-..."</span>
+
+curl $OPENAI_BASE_URL/chat/completions \
+  -H <span class="s">"Authorization: Bearer $OPENAI_API_KEY"</span> \
+  -d <span class="s">'{"model":"deepseekV4Flash","messages":[...]}'</span></pre>
+                </div>
+              </div>
+              <div>
+                <div class="row" style="margin-bottom:var(--s-3)">
+                  <span class="dot-sq" style="background:var(--fuchsia)"></span>
+                  <span style="font-size:var(--t-sm);color:var(--fg)">Anthropic 兼容</span>
+                  <span class="tag fx">根地址不带 /v1</span>
+                </div>
+                <div class="code">
+                  <div class="ch">bash</div>
+                  <pre><span class="k">export</span> ANTHROPIC_BASE_URL=<span class="s">"http://127.0.0.1:39000"</span>
+<span class="k">export</span> ANTHROPIC_API_KEY=<span class="s">"sk-airouter-..."</span>
+
+claude --model deepseekV4Flash
+<span class="c"># 协议由客户端入口决定，无需配置</span></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </main>
+
+    <div class="statusbar">
+      <span><b>池</b> 3 活跃 / 1 熔断</span>
+      <span><b>日配额</b> 13,355 / 15,000</span>
+      <span class="spacer"></span>
+      <span><b>日志保留</b> 30 天</span>
+      <span><b>正文</b> 不落库</span>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

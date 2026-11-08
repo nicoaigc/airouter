@@ -1,0 +1,321 @@
+<script setup lang="ts">
+/**
+ * 请求日志（对应原型 P6）。
+ *
+ * 关键取舍：**列表里不显示任何请求内容**。这不是 UI 省事，
+ * 而是因为库里根本没有正文字段（D-14 正文零存储）。
+ * 界面能显示的只有画像（消息条数、体积、有没有图片）。
+ *
+ * 这一点必须在使用者面前说清楚，否则他会以为"日志功能不完整"。
+ * 页面顶部那句提示就是干这个用的。
+ */
+import { onMounted, ref, computed } from 'vue';
+import { api, ApiError, type RequestLogRow } from '../api/client';
+import AppButton from '../components/AppButton.vue';
+import DataTable, { type Column } from '../components/DataTable.vue';
+
+const rows = ref<RequestLogRow[]>([]);
+const loading = ref(false);
+const error = ref<string | null>(null);
+
+const filterStatus = ref('');
+const filterError = ref('');
+const detail = ref<RequestLogRow | null>(null);
+
+const columns: Column[] = [
+  { key: 'startedAt', label: '时间', width: '1.4fr' },
+  { key: 'statusCode', label: '状态', width: '80px' },
+  // 列名必须与内容一致：这里显示的是画像里的消息条数，不是模型名。
+  // 日志表没有 model 列（那是分钟聚合的维度），所以不能叫「模型」。
+  { key: 'shapeHint', label: '请求画像', width: '1.2fr' },
+  { key: 'tokens', label: 'TOKEN (入/出)', width: '1.2fr', align: 'right' },
+  { key: 'fallbackCount', label: '降级', width: '70px', align: 'right' },
+  { key: 'latency', label: '耗时', width: '90px', align: 'right' },
+];
+
+async function load(): Promise<void> {
+  loading.value = true;
+  error.value = null;
+  try {
+    rows.value = await api.listLogs({
+      ...(filterStatus.value ? { status: filterStatus.value } : {}),
+      ...(filterError.value ? { errorSource: filterError.value } : {}),
+      limit: 200,
+    });
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.display : String(e);
+  } finally {
+    loading.value = false;
+  }
+}
+
+onMounted(load);
+
+function fmtTime(iso: string): string {
+  // 库里全是 UTC（NFR-07），展示层按时区渲染 —— 这里是唯一做转换的地方
+  const d = new Date(iso);
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hour12: false,
+  });
+}
+
+function latencyOf(r: RequestLogRow): string {
+  if (!r.endedAt) return '—';
+  const ms = new Date(r.endedAt).getTime() - new Date(r.startedAt).getTime();
+  return ms >= 0 ? `${ms} ms` : '—';
+}
+
+/** 画像里的体积信息用于判断"这条请求有多大"，而不是"它说了什么" */
+function shapeOf(r: RequestLogRow): Record<string, unknown> {
+  return (r.requestShape ?? {}) as Record<string, unknown>;
+}
+
+const hasFilters = computed(() => Boolean(filterStatus.value || filterError.value));
+
+/** 状态码配色：区分"正常 / 客户端错 / 服务端错"，比统一灰色有用得多 */
+function statusClass(code: number | null): string {
+  if (code === null) return 'code--muted';
+  if (code >= 200 && code < 300) return 'code--ok';
+  if (code >= 400 && code < 500) return 'code--warn';
+  return 'code--bad';
+}
+
+function clearFilters(): void {
+  filterStatus.value = '';
+  filterError.value = '';
+  void load();
+}
+</script>
+
+<template>
+  <section>
+    <header class="page-head">
+      <div>
+        <h1 class="page-title">请求日志</h1>
+        <p class="page-sub">
+          每条记录对应一次客户端请求。<strong>不含请求与响应正文</strong> ——
+          正文从不落库（D-14），只保留请求画像用于排查。
+        </p>
+      </div>
+      <AppButton variant="ghost" :loading="loading" @click="load">刷新</AppButton>
+    </header>
+
+    <div class="filters">
+      <label class="filter">
+        <span class="filter__label">状态码</span>
+        <select v-model="filterStatus" class="input input--sm" @change="load">
+          <option value="">全部</option>
+          <option value="200">200</option>
+          <option value="400">400</option>
+          <option value="401">401</option>
+          <option value="404">404</option>
+          <option value="429">429</option>
+          <option value="499">499</option>
+          <option value="502">502</option>
+          <option value="503">503</option>
+        </select>
+      </label>
+
+      <label class="filter">
+        <span class="filter__label">错误来源</span>
+        <select v-model="filterError" class="input input--sm" @change="load">
+          <option value="">全部</option>
+          <option value="all_failed">all_failed</option>
+          <option value="model_not_found">model_not_found</option>
+          <option value="no_candidate">no_candidate</option>
+          <option value="bad_request">bad_request</option>
+          <option value="client_aborted">client_aborted</option>
+          <option value="upstream_error">upstream_error</option>
+        </select>
+      </label>
+
+      <AppButton v-if="hasFilters" variant="subtle" @click="clearFilters">清除筛选</AppButton>
+      <span class="filters__count">{{ rows.length }} 条</span>
+    </div>
+
+    <DataTable
+      :columns="columns"
+      :rows="rows"
+      row-key="traceId"
+      :loading="loading"
+      :error="error"
+      empty-text="还没有请求"
+      empty-hint="用客户端的 Key 发一次请求，这里就会出现记录。"
+      @retry="load"
+    >
+      <template #startedAt="{ row }">
+        <span class="mono">{{ fmtTime((row as unknown as RequestLogRow).startedAt) }}</span>
+      </template>
+
+      <template #statusCode="{ row }">
+        <span :class="['code', statusClass((row as unknown as RequestLogRow).statusCode)]">
+          {{ (row as unknown as RequestLogRow).statusCode ?? '—' }}
+        </span>
+      </template>
+
+      <template #shapeHint="{ row }">
+        <span class="mono muted">
+          {{ (shapeOf(row as unknown as RequestLogRow).msgCount ?? '—') }} 条消息
+          <template v-if="shapeOf(row as unknown as RequestLogRow).hasImage"> · 含图</template>
+          <template v-if="Number(shapeOf(row as unknown as RequestLogRow).toolCount ?? 0) > 0">
+            · {{ shapeOf(row as unknown as RequestLogRow).toolCount }} 工具
+          </template>
+        </span>
+      </template>
+
+      <template #tokens="{ row }">
+        <span class="mono">
+          {{ (row as unknown as RequestLogRow).inputTokens }} / {{ (row as unknown as RequestLogRow).outputTokens }}
+        </span>
+      </template>
+
+      <template #fallbackCount="{ row }">
+        <span v-if="(row as unknown as RequestLogRow).fallbackCount > 0" class="warn-count">
+          {{ (row as unknown as RequestLogRow).fallbackCount }}
+        </span>
+        <span v-else class="muted">—</span>
+      </template>
+
+      <template #latency="{ row }">
+        <span class="mono muted">{{ latencyOf(row as unknown as RequestLogRow) }}</span>
+      </template>
+    </DataTable>
+
+    <!-- 详情抽屉 -->
+    <div v-if="detail" class="overlay" @click.self="detail = null">
+      <aside class="drawer" role="dialog" aria-modal="true" aria-label="请求详情">
+        <header class="drawer__head">
+          <div>
+            <h2 class="drawer__title">请求详情</h2>
+            <p class="drawer__sub mono">{{ detail.traceId }}</p>
+          </div>
+          <AppButton variant="ghost" @click="detail = null">关闭</AppButton>
+        </header>
+
+        <div class="drawer__body">
+          <dl class="kv">
+            <dt>时间</dt><dd class="mono">{{ fmtTime(detail.startedAt) }}</dd>
+            <dt>状态码</dt><dd class="mono">{{ detail.statusCode ?? '—' }}</dd>
+            <dt>耗时</dt><dd class="mono">{{ latencyOf(detail) }}</dd>
+            <dt>降级次数</dt><dd class="mono">{{ detail.fallbackCount }}</dd>
+            <dt>错误来源</dt><dd class="mono">{{ detail.errorSource ?? '—' }}</dd>
+            <dt>计量模式</dt><dd class="mono">{{ detail.usageMode }}</dd>
+            <dt>输入 token</dt><dd class="mono">{{ detail.inputTokens }}</dd>
+            <dt>输出 token</dt><dd class="mono">{{ detail.outputTokens }}</dd>
+            <dt>缓存命中</dt><dd class="mono">{{ detail.cachedTokens }}</dd>
+          </dl>
+
+          <h3 class="drawer__section">请求画像</h3>
+          <p class="hint">
+            只记结构与体积，不记内容。想复现问题需要在客户端重发一次。
+          </p>
+          <dl class="kv">
+            <dt>消息条数</dt><dd class="mono">{{ shapeOf(detail).msgCount ?? '—' }}</dd>
+            <dt>角色序列</dt><dd class="mono">{{ shapeOf(detail).roles ?? '—' }}</dd>
+            <dt>请求体积</dt>
+            <dd class="mono">
+              {{ shapeOf(detail).bodyBytes ? `${shapeOf(detail).bodyBytes} B` : '—' }}
+            </dd>
+            <dt>含图片</dt><dd class="mono">{{ shapeOf(detail).hasImage ? '是' : '否' }}</dd>
+            <dt>工具数量</dt><dd class="mono">{{ shapeOf(detail).toolCount ?? '—' }}</dd>
+          </dl>
+        </div>
+      </aside>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s-6);
+  margin-bottom: var(--s-6);
+}
+.page-title { font-size: var(--t-2xl); font-weight: 600; color: var(--fg); }
+.page-sub { font-size: var(--t-sm); color: var(--fg-3); margin-top: var(--s-2); max-width: 640px; line-height: 1.6; }
+.page-sub strong { color: var(--fg-2); font-weight: 600; }
+
+.filters {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--s-4);
+  margin-bottom: var(--s-5);
+}
+.filter { display: flex; flex-direction: column; gap: var(--s-2); }
+.filter__label { font-size: var(--t-2xs); color: var(--fg-4); letter-spacing: 0.06em; }
+
+.input {
+  height: 32px;
+  padding: 0 var(--s-4);
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-light);
+  background: var(--elevated);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: var(--t-sm);
+}
+.input--sm { height: 30px; font-size: var(--t-sm); }
+.input:focus-visible { outline: 2px solid var(--neon); outline-offset: -1px; }
+
+.filters__count { margin-left: auto; font-size: var(--t-sm); color: var(--fg-4); }
+
+.mono { font-family: var(--font); font-size: var(--t-sm); }
+.muted { color: var(--fg-4); }
+
+.code { font-family: var(--font); font-size: var(--t-sm); font-weight: 600; }
+.code--ok { color: var(--ok); }
+.code--warn { color: var(--warn); }
+.code--bad { color: var(--bad); }
+.code--muted { color: var(--fg-4); }
+
+.warn-count { color: var(--warn); font-family: var(--font); font-size: var(--t-sm); }
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 0.6);
+  z-index: 150;
+}
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(560px, 100%);
+  background: var(--card);
+  border-left: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+}
+.drawer__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: var(--s-6);
+  border-bottom: 1px solid var(--border);
+}
+.drawer__title { font-size: var(--t-lg); font-weight: 600; }
+.drawer__sub { font-size: var(--t-xs); color: var(--fg-4); margin-top: var(--s-2); word-break: break-all; }
+.drawer__body { flex: 1; overflow-y: auto; padding: var(--s-6); }
+.drawer__section {
+  font-size: var(--t-md);
+  font-weight: 600;
+  color: var(--fg);
+  margin: var(--s-8) 0 var(--s-3);
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  gap: var(--s-3) var(--s-5);
+  font-size: var(--t-sm);
+}
+.kv dt { color: var(--fg-4); }
+.kv dd { color: var(--fg); margin: 0; word-break: break-all; }
+
+.hint { font-size: var(--t-xs); color: var(--fg-4); line-height: 1.6; margin-bottom: var(--s-4); }
+</style>

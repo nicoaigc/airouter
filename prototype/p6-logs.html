@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIRouter — 用量分析</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    /* ═══════════════════════════════════════════════════
+       Design Tokens — Cyberpunk Neon (Dark)
+       Refined: subtle glow, three-tier depth, scanlines
+       ═══════════════════════════════════════════════════ */
+    :root {
+      --bg: #0a0a0f;
+      --surface: #13131a;
+      --border: #1f1f2e;
+      --border-light: #2a2a3e;
+      --text: #e0e0e0;
+      --text-dim: #8888aa;
+      --text-mute: #555577;
+      --cyan: #00ffff;
+      --fuchsia: #ff00ff;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: 'JetBrains Mono', monospace;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    /* Scanline overlay */
+    body::after {
+      content: '';
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 9999;
+      background: repeating-linear-gradient(
+        0deg,
+        transparent,
+        transparent 2px,
+        rgba(0, 255, 255, 0.015) 2px,
+        rgba(0, 255, 255, 0.015) 4px
+      );
+    }
+
+    /* Status dot */
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      display: inline-block;
+      border-radius: 1px;
+    }
+    .status-dot.active {
+      background: var(--cyan);
+      box-shadow: 0 0 6px var(--cyan);
+      animation: pulse-dot 2s infinite;
+    }
+    .status-dot.inactive { background: var(--border-light); }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+
+    /* Neon glow on hover */
+    .neon-glow {
+      transition: box-shadow 0.3s;
+    }
+    .neon-glow:hover {
+      box-shadow: 0 0 15px rgba(0, 255, 255, 0.1), 0 0 30px rgba(255, 0, 255, 0.05);
+    }
+
+    /* Gradient text */
+    .gradient-neon {
+      background: linear-gradient(to right, var(--cyan), var(--fuchsia));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    /* Sparkline */
+    .sparkline {
+      transition: stroke 0.3s;
+    }
+
+    /* Chart styling */
+    .chart-label text, .chart-label {
+      font-family: 'JetBrains Mono', monospace;
+      fill: var(--text-mute);
+      font-size: 9px;
+    }
+    .chart-grid line {
+      stroke: var(--border);
+      stroke-width: 0.5;
+    }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: var(--border); }
+    ::-webkit-scrollbar-thumb { background: var(--border-light); }
+
+    /* Focus glow */
+    .glow-border:focus-within {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 2px rgba(0, 255, 255, 0.2);
+    }
+
+    /* Range input */
+    input[type="range"] { accent-color: var(--cyan); }
+    input[type="checkbox"] { accent-color: var(--cyan); }
+  </style>
+  <link rel="stylesheet" href="assets/proto.css" />
+</head>
+<body class="antialiased" data-page="logs">
+  <!-- ═══════════════════════════════════════════════════
+       Sidebar
+       ═══════════════════════════════════════════════════ -->
+  <aside class="fixed top-0 left-0 bottom-0 w-60 bg-[#080810] border-r border-[#1f1f2e] flex flex-col z-40">
+    <!-- Logo -->
+    <div class="px-6 py-5 border-b border-[#1f1f2e] flex items-center gap-2">
+      <span class="font-bold tracking-tight text-lg">
+        <span class="gradient-neon">AI</span>
+        <span class="text-[#e0e0e0]">Router</span>
+      </span>
+    </div>
+
+    <!-- Nav -->
+        <nav class="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+
+      <p class="px-3 mb-2 text-[10px] font-medium text-[#555577] uppercase tracking-[0.15em]">Overview</p>
+
+      <a href="p2-dashboard.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#00ffff] hover:bg-[#00ffff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z" />
+        </svg>
+        用量分析
+      </a>
+
+      <a href="p6-logs.html" class="flex items-center gap-3 px-3 py-2 rounded-lg bg-[#00ffff]/10 text-[#00ffff] font-medium neon-glow">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+        </svg>
+        请求日志
+      </a>
+
+      <a href="p10-chat.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#00ffff] hover:bg-[#00ffff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+        </svg>
+        临时会话
+      </a>
+
+      <a href="p1-guide.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#00ffff] hover:bg-[#00ffff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 6.042A8.967 8.967 0 006 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 016 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 016-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0018 18a8.967 8.967 0 00-6 2.292m0-14.25v14.25" />
+        </svg>
+        使用指南
+      </a>
+
+      <p class="px-3 mt-6 mb-2 text-[10px] font-medium text-[#555577] uppercase tracking-[0.15em]">System</p>
+
+      <a href="p3-suppliers.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#ff00ff] hover:bg-[#ff00ff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01" />
+        </svg>
+        供应商管理
+      </a>
+
+      <a href="p4-provider-types.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#ff00ff] hover:bg-[#ff00ff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M6.429 9.75L2.25 12l4.179 2.25m0-4.5l5.571 3 5.571-3m-11.142 0L2.25 7.5 12 2.25l9.75 5.25-4.179 2.25m0 0L21.75 12l-4.179 2.25m0 0l4.179 2.25L12 21.75 2.25 16.5l4.179-2.25m11.142 0l-5.571 3-5.571-3" />
+        </svg>
+        供应商类型
+      </a>
+
+      <a href="p5-routing.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#ff00ff] hover:bg-[#ff00ff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" />
+        </svg>
+        智能路由
+      </a>
+
+      <a href="p8-api-keys.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#ff00ff] hover:bg-[#ff00ff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z" />
+        </svg>
+        API Keys
+      </a>
+
+      <a href="p7-alerts.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#ff00ff] hover:bg-[#ff00ff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M14.857 17.082a23.848 23.848 0 005.454-1.31A8.967 8.967 0 0118 9.75V9A6 6 0 006 9v.75a8.967 8.967 0 01-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 01-5.714 0m5.714 0a3 3 0 11-5.714 0" />
+        </svg>
+        告警
+      </a>
+
+      <a href="p11-catalog.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#ff00ff] hover:bg-[#ff00ff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 12h16.5m-16.5 3.75h16.5M3.75 19.5h16.5M5.625 4.5h12.75a1.875 1.875 0 010 3.75H5.625a1.875 1.875 0 010-3.75z" />
+        </svg>
+        模型目录
+      </a>
+
+      <a href="p12-plugins.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#ff00ff] hover:bg-[#ff00ff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M14.25 6.087c0-.355.186-.676.401-.959.221-.29.349-.634.349-1.003 0-1.036-1.007-1.875-2.25-1.875s-2.25.84-2.25 1.875c0 .369.128.713.349 1.003.215.283.401.604.401.959v0a.64.64 0 01-.657.643 48.39 48.39 0 01-4.163-.3c.186 1.613.293 3.25.315 4.907a.656.656 0 01-.658.663v0c-.355 0-.676-.186-.959-.401a1.647 1.647 0 00-1.003-.349c-1.036 0-1.875 1.007-1.875 2.25s.84 2.25 1.875 2.25c.369 0 .713-.128 1.003-.349.283-.215.604-.401.959-.401v0c.31 0 .555.26.532.57a48.039 48.039 0 01-.642 5.056c1.518.19 3.058.309 4.616.354a.64.64 0 00.657-.643v0c0-.355-.186-.676-.401-.959a1.647 1.647 0 01-.349-1.003c0-1.035 1.008-1.875 2.25-1.875 1.243 0 2.25.84 2.25 1.875 0 .369-.128.713-.349 1.003-.215.283-.4.604-.4.959v0c0 .333.277.599.61.58a48.1 48.1 0 005.427-.63 48.05 48.05 0 00.582-4.717.532.532 0 00-.533-.57v0c-.355 0-.676.186-.959.401-.29.221-.634.349-1.003.349-1.035 0-1.875-1.007-1.875-2.25s.84-2.25 1.875-2.25c.37 0 .713.128 1.003.349.283.215.604.401.96.401v0a.656.656 0 00.658-.663 48.422 48.422 0 00-.37-5.36c-1.886.342-3.81.574-5.766.689a.578.578 0 01-.61-.58v0z" />
+        </svg>
+        插件管理
+      </a>
+
+      <a href="p9-config.html" class="flex items-center gap-3 px-3 py-2 rounded-lg text-[#8888aa] hover:text-[#ff00ff] hover:bg-[#ff00ff]/5 text-sm transition-all duration-200">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M10.5 6h9.75M10.5 6a1.5 1.5 0 11-3 0m3 0a1.5 1.5 0 10-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 01-3 0m3 0a1.5 1.5 0 00-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 01-3 0m3 0a1.5 1.5 0 00-3 0m-9.75 0h9.75" />
+        </svg>
+        系统配置
+      </a>
+
+    </nav>
+
+    <!-- User -->
+    <div class="border-t border-[#1f1f2e] px-3 py-4">
+      <div class="flex items-center gap-3 px-3">
+        <div class="w-7 h-7 rounded-lg bg-[#1f1f2e] border border-[#2a2a3e] flex items-center justify-center text-xs font-medium text-[#e0e0e0]">J</div>
+        <div class="flex-1 min-w-0">
+          <p class="text-sm font-medium text-[#e0e0e0] truncate">本机</p>
+          <p class="text-xs text-[#555577] truncate">127.0.0.1:39000</p>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ═══════════════════════════════════════════════════
+       Main Content
+       ═══════════════════════════════════════════════════ -->
+  <main class="ml-60 min-h-screen">
+
+    <!-- Top Header -->
+    <header class="sticky top-0 z-30 bg-[#080810]/90 backdrop-blur-md border-b border-[#1f1f2e] px-6 md:px-8 py-3">
+      <div class="flex items-center justify-between">
+        <div>
+          <h1 class="text-lg uppercase tracking-wider text-[#e0e0e0]">请求日志 // Logs</h1>
+          <p class="text-xs text-[#555577] mt-0.5">// 查看、筛选和排查所有上游请求记录</p>
+        </div>
+        <div class="flex items-center gap-3">
+          <span class="inline-flex items-center gap-1.5 text-xs text-[#8888aa]">
+            <span class="pulse-live h-2 w-2 rounded-full bg-[#00ffff]"></span>
+            实时
+          </span>
+          <div class="flex items-center gap-1 bg-[#0d0d1a] rounded-lg border border-[#2a2a3e] p-1" data-log-window role="group" aria-label="时间范围">
+            <button data-seg="today" class="px-3 py-1.5 rounded text-[10px] font-medium uppercase tracking-[0.15em] bg-[#1f1f2e] text-[#e0e0e0] transition-all">今天</button>
+            <button data-seg="d1" class="px-3 py-1.5 rounded text-[10px] font-medium uppercase tracking-[0.15em] text-[#8888aa] hover:text-[#00ffff] transition-all">1 天</button>
+            <button data-seg="d7" class="px-3 py-1.5 rounded text-[10px] font-medium uppercase tracking-[0.15em] text-[#8888aa] hover:text-[#00ffff] transition-all">7 天</button>
+          </div>
+          <button data-refresh-logs class="btn btn-primary px-3 py-1.5 rounded-lg bg-[#00ffff]/15 border border-[#00ffff] text-[#00ffff] text-xs font-medium uppercase tracking-[0.1em] hover:bg-[#00ffff]/25 transition-all">↻ 刷新</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Page Content -->
+    <div class="px-6 md:px-8 py-6 space-y-6">
+
+      <!-- 筛选条：一行 flex-wrap，与 demo 的 flex 工具类一致 -->
+      <div class="flex flex-wrap gap-3 mb-5 items-center">
+        <div class="lg:w-96">
+          <div class="flex items-center rounded-lg bg-[#0d0d1a] border border-[#2a2a3e] overflow-hidden h-9">
+            <input data-f="sup" class="flex-1 h-full px-3 bg-transparent text-xs text-[#e0e0e0] placeholder-[#555577] focus:outline-none" placeholder="供应商 / 模型" />
+            <span class="px-2 text-[#555577]">/</span>
+            <input data-f="model" class="flex-1 h-full px-3 bg-transparent text-xs text-[#e0e0e0] placeholder-[#555577] focus:outline-none" placeholder="模型" />
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-xs text-[#8888aa]">状态</span>
+          <div data-pick="status" class="h-9 px-3 flex items-center rounded-lg bg-[#0d0d1a] border border-[#2a2a3e] text-xs text-[#8888aa] min-w-[80px]">全部</div>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-xs text-[#8888aa]">流式</span>
+          <div data-pick="stream" class="h-9 px-3 flex items-center rounded-lg bg-[#0d0d1a] border border-[#2a2a3e] text-xs text-[#8888aa] min-w-[80px]">全部</div>
+        </div>
+        <button data-clear-filters class="h-9 inline-flex items-center gap-1.5 px-3 rounded-lg border border-[#2a2a3e] text-xs text-[#555577] hover:text-[#e0e0e0] hover:border-[#00ffff] transition-colors">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          清除
+        </button>
+      </div>
+
+      <div class="bg-[#13131a] rounded-lg border border-[#1f1f2e] neon-glow">
+        <div class="flex items-center justify-between px-5 py-4 border-b border-[#1f1f2e]">
+          <div>
+            <h3 class="text-sm uppercase tracking-[0.15em] text-[#e0e0e0]">请求记录 // Logs</h3>
+            <p class="text-xs text-[#555577] mt-0.5" data-log-count>// 共 1,482 条 · 保留 30 天 · 正文不落库</p>
+          </div>
+          <div class="flex items-center gap-4 text-xs"><span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded bg-green-400"></span>200</span><span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded bg-yellow-400"></span>429</span><span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded bg-red-400"></span>5xx</span></div>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full" data-log-table>
+            <thead>
+              <tr class="text-[10px] text-[#8888aa] uppercase tracking-[0.15em]">
+                <th class="text-left px-5 py-3 font-medium">时间</th>
+                <th class="text-left px-5 py-3 font-medium">供应商</th>
+                <th class="text-left px-5 py-3 font-medium">实际模型</th>
+                <th class="text-left px-5 py-3 font-medium">路由</th>
+                <th class="text-left px-5 py-3 font-medium">状态</th>
+                <th class="text-right px-5 py-3 font-medium">输入</th>
+                <th class="text-right px-5 py-3 font-medium">缓存命中</th>
+                <th class="text-right px-5 py-3 font-medium">输出</th>
+                <th class="text-right px-5 py-3 font-medium">延迟</th>
+                <th class="text-center px-5 py-3 font-medium">流式</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[#1f1f2e]">
+              <tr data-log-row="0" class="hover:bg-[#0d0d1a] transition-colors cursor-pointer">
+                <td class="px-5 py-3.5 text-xs text-[#555577] font-mono">12:41:08</td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#8888aa]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">M</span>
+                    modelscope-prod
+                  </span>
+                </td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#e0e0e0]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">D</span>
+                    <span class="font-mono truncate inline-block max-w-[180px]">deepseek-v4-flash</span>
+                  </span>
+                </td>
+                <td class="px-5 py-3.5"><span class="font-mono text-xs text-[#555577] truncate inline-block max-w-[140px]">deepseekV4Flash</span></td>
+                <td class="px-5 py-3.5"><span class="text-xs px-2 py-0.5 rounded-full bg-green-500/10 text-green-400 border border-green-500/20 font-medium font-mono">200</span></td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">1,284</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-green-400">2,048</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">412</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">432ms</td>
+                <td class="px-5 py-3.5 text-center">
+                  <span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-mono bg-[#00ffff]/10 text-[#00ffff]">P</span>
+                </td>
+              </tr>
+              <tr data-log-row="1" class="hover:bg-[#0d0d1a] transition-colors cursor-pointer">
+                <td class="px-5 py-3.5 text-xs text-[#555577] font-mono">12:40:55</td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#8888aa]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">M</span>
+                    moyi-ark
+                  </span>
+                </td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#e0e0e0]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">D</span>
+                    <span class="font-mono truncate inline-block max-w-[180px]">deepseek-v3-flash</span>
+                  </span>
+                </td>
+                <td class="px-5 py-3.5"><span class="font-mono text-xs text-[#555577] truncate inline-block max-w-[140px]">deepseekV4Flash</span></td>
+                <td class="px-5 py-3.5"><span class="text-xs px-2 py-0.5 rounded-full bg-green-500/10 text-green-400 border border-green-500/20 font-medium font-mono">200</span></td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">2,011</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#555577]">0</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">168</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">618ms</td>
+                <td class="px-5 py-3.5 text-center">
+                  <span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-mono bg-[#00ffff]/10 text-[#00ffff]">P</span>
+                </td>
+              </tr>
+              <tr data-log-row="2" class="hover:bg-[#0d0d1a] transition-colors cursor-pointer">
+                <td class="px-5 py-3.5 text-xs text-[#555577] font-mono">12:40:31</td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#8888aa]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">S</span>
+                    sensetime-cn
+                  </span>
+                </td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#e0e0e0]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">S</span>
+                    <span class="font-mono truncate inline-block max-w-[180px]">SenseChat-Vision</span>
+                  </span>
+                </td>
+                <td class="px-5 py-3.5"><span class="font-mono text-xs text-[#555577] truncate inline-block max-w-[140px]">sense</span></td>
+                <td class="px-5 py-3.5"><span class="text-xs px-2 py-0.5 rounded-full bg-yellow-500/10 text-yellow-400 border border-yellow-500/20 font-medium font-mono">429</span></td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">856</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#555577]">0</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">0</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">96ms</td>
+                <td class="px-5 py-3.5 text-center">
+                  <span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-mono bg-[#1f1f2e] text-[#555577]">N</span>
+                </td>
+              </tr>
+              <tr data-log-row="3" class="hover:bg-[#0d0d1a] transition-colors cursor-pointer">
+                <td class="px-5 py-3.5 text-xs text-[#555577] font-mono">12:39:47</td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#8888aa]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">M</span>
+                    modelscope-prod
+                  </span>
+                </td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#e0e0e0]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">D</span>
+                    <span class="font-mono truncate inline-block max-w-[180px]">deepseek-v4-flash</span>
+                  </span>
+                </td>
+                <td class="px-5 py-3.5"><span class="font-mono text-xs text-[#555577] truncate inline-block max-w-[140px]">deepseekV4Flash</span></td>
+                <td class="px-5 py-3.5"><span class="text-xs px-2 py-0.5 rounded-full bg-green-500/10 text-green-400 border border-green-500/20 font-medium font-mono">200</span></td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">12,400</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-green-400">8,192</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">2,140</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">1,240ms</td>
+                <td class="px-5 py-3.5 text-center">
+                  <span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-mono bg-[#00ffff]/10 text-[#00ffff]">P</span>
+                </td>
+              </tr>
+              <tr data-log-row="4" class="hover:bg-[#0d0d1a] transition-colors cursor-pointer">
+                <td class="px-5 py-3.5 text-xs text-[#555577] font-mono">12:39:12</td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#8888aa]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">S</span>
+                    sensetime-cn
+                  </span>
+                </td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#e0e0e0]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">S</span>
+                    <span class="font-mono truncate inline-block max-w-[180px]">SenseChat-Vision</span>
+                  </span>
+                </td>
+                <td class="px-5 py-3.5"><span class="font-mono text-xs text-[#555577] truncate inline-block max-w-[140px]">sense</span></td>
+                <td class="px-5 py-3.5"><span class="text-xs px-2 py-0.5 rounded-full bg-red-500/10 text-red-400 border border-red-500/20 font-medium font-mono">503</span></td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">0</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#555577]">0</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">0</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">5,000ms</td>
+                <td class="px-5 py-3.5 text-center">
+                  <span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-mono bg-[#1f1f2e] text-[#555577]">N</span>
+                </td>
+              </tr>
+              <tr data-log-row="5" class="hover:bg-[#0d0d1a] transition-colors cursor-pointer">
+                <td class="px-5 py-3.5 text-xs text-[#555577] font-mono">12:38:58</td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#8888aa]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">M</span>
+                    modelscope-prod
+                  </span>
+                </td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#e0e0e0]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">D</span>
+                    <span class="font-mono truncate inline-block max-w-[180px]">deepseek-v4-lite</span>
+                  </span>
+                </td>
+                <td class="px-5 py-3.5"><span class="font-mono text-xs text-[#555577] truncate inline-block max-w-[140px]">Ling3Flash</span></td>
+                <td class="px-5 py-3.5"><span class="text-xs px-2 py-0.5 rounded-full bg-green-500/10 text-green-400 border border-green-500/20 font-medium font-mono">200</span></td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">640</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-green-400">2,048</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">88</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">398ms</td>
+                <td class="px-5 py-3.5 text-center">
+                  <span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-mono bg-[#00ffff]/10 text-[#00ffff]">P</span>
+                </td>
+              </tr>
+              <tr data-log-row="6" class="hover:bg-[#0d0d1a] transition-colors cursor-pointer">
+                <td class="px-5 py-3.5 text-xs text-[#555577] font-mono">12:38:21</td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#8888aa]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">C</span>
+                    cursor-subscription
+                  </span>
+                </td>
+                <td class="px-5 py-3.5">
+                  <span class="inline-flex items-center gap-1.5 text-xs text-[#e0e0e0]">
+                    <span class="w-4 h-4 rounded bg-[#00ffff]/10 flex items-center justify-center text-[9px] font-bold text-[#00ffff]">C</span>
+                    <span class="font-mono truncate inline-block max-w-[180px]">claude-sonnet-4</span>
+                  </span>
+                </td>
+                <td class="px-5 py-3.5"><span class="font-mono text-xs text-[#555577] truncate inline-block max-w-[140px]">claude-sonnet</span></td>
+                <td class="px-5 py-3.5"><span class="text-xs px-2 py-0.5 rounded-full bg-green-500/10 text-green-400 border border-green-500/20 font-medium font-mono">200</span></td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#555577]">—</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#555577]">—</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">—</td>
+                <td class="px-5 py-3.5 text-right font-mono text-xs text-[#e0e0e0]">890ms</td>
+                <td class="px-5 py-3.5 text-center">
+                  <span class="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-mono bg-[#00ffff]/10 text-[#00ffff]">P</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div data-log-empty style="display:none" class="px-5 py-10 text-center">
+            <p class="text-xs text-[#555577]">没有匹配的请求</p>
+            <p class="text-[11px] text-[#555577] mt-1">放宽条件，或清除筛选后重试</p>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between px-5 py-4 border-t border-[#1f1f2e]">
+          <span class="text-xs text-[#555577]" data-page-info>第 1 / 212 页 · 共 1,482 条</span>
+          <span class="text-xs text-[#555577] ml-3" data-log-shown></span>
+          <div class="flex items-center gap-1">
+            <button class="px-2.5 py-1 rounded text-xs text-[#555577] hover:text-[#e0e0e0] hover:bg-[#1f1f2e] transition-colors">上一页</button>
+            <button data-page-num="1" class="px-2.5 py-1 rounded text-xs bg-[#00ffff]/10 text-[#00ffff] font-medium">1</button>
+            <button data-page-num="2" class="px-2.5 py-1 rounded text-xs text-[#8888aa] hover:text-[#e0e0e0] hover:bg-[#1f1f2e] transition-colors">2</button>
+            <button data-page-num="3" class="px-2.5 py-1 rounded text-xs text-[#8888aa] hover:text-[#e0e0e0] hover:bg-[#1f1f2e] transition-colors">3</button>
+            <button class="px-2.5 py-1 rounded text-xs text-[#555577] hover:text-[#e0e0e0] hover:bg-[#1f1f2e] transition-colors">下一页</button>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- Footer -->
+    <div class="border-t border-[#1f1f2e] mt-12">
+      <div class="px-6 md:px-8 py-6 flex items-center justify-between text-sm text-[#555577]">
+        <span>AIRouter · 本机单实例 · 127.0.0.1:39000</span>
+        <div class="flex items-center gap-4">
+          <span>日志保留 30 天</span>
+          <span>正文不落库</span>
+          <span>v2.3</span>
+        </div>
+      </div>
+    </div>
+  </main>
+
+
+  <script src="assets/proto.core.js"></script>
+  <script src="assets/proto.pages.js"></script>
+  <script src="assets/proto.pages2.js"></script>
+</body>
+</html>

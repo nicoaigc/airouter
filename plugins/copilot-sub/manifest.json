@@ -1,0 +1,20 @@
+{
+  "id": "copilot-sub",
+  "version": "1.0.0",
+  "description": "把 GitHub Copilot 订阅接入为上游（读取本机已登录的凭据文件）",
+  "protocols": ["openai_chat", "anthropic_messages"],
+  "permissions": {
+    "readablePaths": ["~/.config/github-copilot/hosts.json"],
+    "allowedOutboundHosts": ["api.githubcopilot.com"],
+    "mayReadSystemCredentials": true,
+    "mayDecryptSecrets": false
+  },
+  "subscription": {
+    "credentialPath": "~/.config/github-copilot/hosts.json",
+    "credentialSource": { "kind": "json_field", "fieldPath": "github.com.oauth_token" },
+    "baseUrl": "https://api.githubcopilot.com",
+    "protocol": "anthropic_messages",
+    "authStyle": "bearer",
+    "models": [{ "id": "gpt-4o-copilot", "displayName": "GPT-4o (Copilot)" }]
+  }
+}

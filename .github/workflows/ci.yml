@@ -1,0 +1,45 @@
+name: M0 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck (backend tsc + frontend vue-tsc)
+        run: pnpm typecheck
+      - name: Lint
+        run: pnpm lint
+      - name: Unit tests
+        run: pnpm test
+      - name: Local boundary assertions
+        run: pnpm check:boundary
+      - name: Package dependency direction
+        run: pnpm check:packages
+      - name: Single file line budget
+        run: pnpm check:lines
+      - name: Frontend build
+        run: pnpm --filter @airouter/web build
+      - name: Drizzle migration consistency
+        run: pnpm db:check
+      - name: Supply chain (high severity = 0)
+        run: pnpm audit:high
+      - name: SBOM consistency (CycloneDX 1.5, NFR-15)
+        run: pnpm check:sbom
+      # 与本地 check:all 对齐：此前 CI 漏了源码陷阱审计，出现过
+      # 「本地全绿但 CI 没拦住同一类问题」的覆盖缺口。
+      - name: Source traps audit
+        run: pnpm check:traps

@@ -1,0 +1,524 @@
+/**
+ * 管理面 API 客户端。
+ *
+ * 三件事集中在这里，避免散落到各个页面：
+ *
+ * 1. **两个必需的请求头**。管理面写操作要求 `X-Airouter-Local: 1` +
+ *    `Content-Type: application/json`（ADR-014 本机边界）。少一个就 403，
+ *    而 403 的错误信息不会告诉你少了哪个头 —— 所以必须在客户端统一补。
+ * 2. **错误体解析**。后端统一返回 `{ error: { code, message, trace_id } }`。
+ *    页面需要能区分「字段校验失败」和「服务不可用」，因此这里把 code
+ *    与 fields 都提取出来，而不是只 throw 一个 Error。
+ * 3. **trace_id 透出**。出问题时使用者要把 trace_id 贴给我看，
+ *    所以错误对象里必须带着它。
+ */
+
+/** 与后端 ERROR_CODES 对齐的常用码（只列前端需要分支处理的） */
+export type ApiErrorCode =
+  | 'invalid_request'
+  | 'not_found'
+  | 'duplicate'
+  | 'forbidden'
+  | 'storage_unavailable'
+  | 'model_not_found'
+  | 'internal_error'
+  | string;
+
+export interface ApiFieldError {
+  path: string;
+  message: string;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: ApiErrorCode;
+  readonly traceId: string;
+  readonly fields: ApiFieldError[];
+
+  constructor(
+    status: number,
+    code: ApiErrorCode,
+    message: string,
+    traceId: string,
+    fields: ApiFieldError[] = []
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.traceId = traceId;
+    this.fields = fields;
+  }
+
+  /** 面向用户的单行说明：优先展示字段级错误，那比"invalid request body"有用得多 */
+  get display(): string {
+    if (this.fields.length > 0) {
+      return this.fields.map((f) => `${f.path}: ${f.message}`).join('；');
+    }
+    return this.message;
+  }
+}
+
+const BASE = '/api/v1/admin';
+
+interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  body?: unknown;
+  /** 查询参数；undefined / null 的项会被跳过 */
+  query?: Record<string, string | number | undefined | null>;
+}
+
+function buildQuery(query?: Record<string, string | number | undefined | null>): string {
+  if (!query) return '';
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(query)) {
+    if (v === undefined || v === null || v === '') continue;
+    parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+  }
+  return parts.length > 0 ? `?${parts.join('&')}` : '';
+}
+
+export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const method = opts.method ?? 'GET';
+  const headers: Record<string, string> = {
+    // Host 由浏览器填（本就是本机地址），这里必须补的是另外两个
+    'X-Airouter-Local': '1',
+    'Content-Type': 'application/json',
+  };
+
+  const res = await fetch(`${BASE}${path}${buildQuery(opts.query)}`, {
+    method,
+    headers,
+    ...(opts.body === undefined ? {} : { body: JSON.stringify(opts.body) }),
+  });
+
+  // 204 或空体：DELETE 可能返回空
+  const text = await res.text();
+  if (!res.ok) {
+    let code: ApiErrorCode = 'internal_error';
+    let message = `请求失败（HTTP ${res.status}）`;
+    let traceId = String(res.headers.get('X-Trace-Id') ?? '');
+    let fields: ApiFieldError[] = [];
+    try {
+      const parsed = JSON.parse(text) as {
+        error?: { code?: string; message?: string; trace_id?: string; details?: { fields?: ApiFieldError[] } };
+      };
+      if (parsed.error) {
+        code = parsed.error.code ?? code;
+        message = parsed.error.message ?? message;
+        traceId = parsed.error.trace_id ?? traceId;
+        fields = parsed.error.details?.fields ?? [];
+      }
+    } catch {
+      // 非 JSON 错误体（如代理返回的 HTML）：保留原始文本前 200 字，便于排查
+      if (text) message = `${message}: ${text.slice(0, 200)}`;
+    }
+    throw new ApiError(res.status, code, message, traceId, fields);
+  }
+
+  if (!text) return undefined as T;
+  return JSON.parse(text) as T;
+}
+
+/* ── 与后端契约对齐的类型（手写，不引 zod 到前端以免包体变大） ── */
+
+export interface AccountRow {
+  accountPk: string;
+  name: string;
+  providerType: string;
+  openaiBaseUrl: string | null;
+  anthropicBaseUrl: string | null;
+  anthropicAuthStyle: string | null;
+  anthropicStreamProtocol: string | null;
+  status: string;
+  keyCount: number;
+}
+
+export interface AccountKeyView {
+  keyPk: string;
+  accountPk: string;
+  masked: string;
+  alias: string | null;
+  status: string;
+  sortOrder: number;
+  fingerprint: string;
+}
+
+export interface AliasRow {
+  alias: string;
+  status: string;
+  bindingCount: number;
+}
+
+export interface BindingView {
+  bindingPk: string;
+  alias: string;
+  accountPk: string;
+  accountName: string;
+  realModel: string;
+  priority: number;
+  status: string;
+}
+
+export interface ClientKeyView {
+  clientKeyPk: string;
+  name: string;
+  status: string;
+  scopes: string[];
+}
+
+export interface ClientKeyCreated extends ClientKeyView {
+  secret: string;
+}
+
+export interface RequestLogRow {
+  traceId: string;
+  startedAt: string;
+  endedAt: string | null;
+  statusCode: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  fallbackCount: number;
+  errorSource: string | null;
+  usageMode: string;
+  requestShape: Record<string, unknown> | null;
+}
+
+export interface StatsResponse {
+  from: string;
+  to: string;
+  /**
+   * 请求总数：**含失败**。取自 request_logs 明细，不是用量聚合表。
+   *
+   * 恒等式：success + failed + unknownSuccess === requests
+   */
+  requests: number;
+  success: number;
+  /** 失败数（4xx/5xx）。原先没有这个字段 —— 因为失败根本不进聚合表。 */
+  failed: number;
+  /**
+   * 迁移前写入、没有 is_success 的历史行。
+   * 不进成功率分母，单独暴露以免读者不知道百分比覆盖了哪些数据。
+   */
+  unknownSuccess: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  avgLatencyMs: number | null;
+  successRate: number | null;
+  byUsageMode: Array<{ mode: string; requests: number; inputTokens: number; outputTokens: number }>;
+}
+
+export interface SuccessTimelinePoint {
+  minute: string;
+  success: number;
+  failed: number;
+  /** 该分钟桶的成功率；null 表示该分钟没有可判定的请求 */
+  successRate: number | null;
+}
+
+/* ── 告警（FR-20）：查询派生，无状态机、无"已恢复"概念 ── */
+
+export type AlertSeverity = 'critical' | 'warning' | 'info';
+
+export interface DerivedAlert {
+  kind: string;
+  severity: AlertSeverity;
+  message: string;
+  scope: { from: string; to: string };
+  hint?: string;
+}
+
+export interface AlertsResponse {
+  from: string;
+  to: string;
+  alerts: DerivedAlert[];
+  summary: { total: number; critical: number; warning: number; info: number };
+  basis: {
+    totalRequests: number;
+    successRate: number | null;
+    byStatus: Array<{ statusCode: number | null; count: number }>;
+  };
+}
+
+/* ── 配置迁移（FR-06）── */
+
+/**
+ * 导出包。页面只做「原样回传」，不逐项解释字段 ——
+ * 逐项解析等于在前端复制一份服务端契约，改动必然漂移。
+ */
+export interface ExportBundle {
+  formatVersion: number;
+  exportedAt: string;
+  schemaHint: string;
+  accounts: Array<Record<string, unknown>>;
+  aliases: Array<Record<string, unknown>>;
+  providerTypes?: Array<Record<string, unknown>>;
+}
+
+export interface ImportConflict {
+  kind: string;
+  key: string;
+  reason: string;
+}
+
+export interface ImportPlan {
+  accountsToAdd: { active: number; disabled: number };
+  aliasesToAdd: number;
+  bindingsToAdd: number;
+  providerTypesToAdd: number;
+  conflicts: ImportConflict[];
+  skipped: ImportConflict[];
+  summary: string;
+}
+
+export interface DryRunResult {
+  dryRun: true;
+  summary: string;
+  plan: ImportPlan;
+  accountsNeedingKeys: Array<{ name: string; keyCount: number }>;
+  containsNoSecrets: boolean;
+}
+
+export interface ApplyResponse {
+  dryRun: false;
+  summary: string;
+  applied: {
+    accountsCreated: number;
+    aliasesCreated: number;
+    bindingsCreated: number;
+    providerTypesCreated: number;
+    bindingsSkipped: Array<{ alias: string; accountName: string; reason: string }>;
+  };
+  conflicts: ImportConflict[];
+  skipped: ImportConflict[];
+  accountsNeedingKeys: Array<{ name: string; keyCount: number }>;
+}
+
+/* ── 操作留痕 / 保留期 ── */
+
+export interface OperationTrace {
+  tracePk: string;
+  action: string;
+  target: string;
+  result: string;
+  atUtc: string;
+}
+
+export interface RetentionStatus {
+  retentionDays: number;
+  maxLogRows: number;
+  totalLogs: number;
+  totalStats: number;
+  /** 日志行数已超过硬上限：真告警，说明清理速度追不上写入速度 */
+  overRowLimit: boolean;
+  /** 决定本次截止点的是时间阈值还是行数阈值 */
+  triggeredBy: 'time' | 'rows';
+  cutoff: string;
+  timeCutoff: string;
+  rowCutoff: string | null;
+  expiredLogs: number;
+  expiredStats: number;
+}
+
+export interface RetentionCleanup {
+  retentionDays: number;
+  cutoff: string;
+  timeCutoff: string;
+  rowCutoff: string | null;
+  triggeredBy: 'time' | 'rows';
+  logsDeleted: number;
+  statsDeleted: number;
+  truncated: boolean;
+  durationMs: number;
+}
+
+/* ── 模型目录（FR-27/28）── */
+
+export interface CatalogRowView {
+  catalogPk: string;
+  realModel: string;
+  displayName: string;
+  source: string;
+  status: string;
+  lastSeenAt: string;
+  accountName?: string;
+}
+
+/** refresh 的 results 元素形状不统一：前置失败分支缺 added/conflicts/latencyMs，故全部可选。 */
+export interface CatalogRefreshItem {
+  accountPk: string;
+  accountName?: string;
+  ok: boolean;
+  added?: number;
+  unavailable?: number;
+  unchanged?: number;
+  conflicts?: string[];
+  errorCode?: string | null;
+  message?: string | null;
+  latencyMs?: number;
+  runPk?: string | null;
+}
+
+export interface CatalogRefreshResponse {
+  results: CatalogRefreshItem[];
+  summary: { total: number; ok: number; failed: number };
+}
+
+export interface SyncRunView {
+  runPk: string;
+  accountPk: string;
+  startedAt: string;
+  endedAt: string | null;
+  result: string;
+  added: number;
+  unavailable: number;
+  unchanged: number;
+  errorCode: string | null;
+}
+
+/* ── 插件（FR-23/24/25）── */
+
+export interface PluginSummary {
+  id: string;
+  version: string;
+  enabled: boolean;
+  protocols: string[];
+  permissions: {
+    readablePaths: string[];
+    allowedOutboundHosts: string[];
+    mayDecryptSecrets: boolean;
+    mayReadSystemCredentials: boolean;
+  };
+  fingerprint: string | null;
+  autoDiscovery: boolean;
+}
+
+export interface PluginEnableResult {
+  pluginId: string;
+  enabled: boolean;
+  accountPk: string;
+  protocol: string;
+  modelsAvailable: string[];
+  nextStep: string;
+}
+
+export interface PluginDisableResult {
+  pluginId: string;
+  enabled: boolean;
+  accountDisabled: boolean;
+  note: string;
+}
+
+export interface RateLimitState {
+  strategies: Array<{
+    typeKey: string;
+    strategy: string;
+    windowSeconds: number;
+    maxRequests: number;
+    windowHuman: string;
+  }>;
+  skipped: Array<{ typeKey: string; reason: string }>;
+  active: boolean;
+}
+
+/* ── 端点封装：把 path 拼装收在一处，页面不直接写 URL ── */
+
+export const api = {
+  /* 供应商 */
+  listSuppliers: () => request<AccountRow[]>('/suppliers'),
+  createSupplier: (body: Record<string, unknown>) =>
+    request<AccountRow>('/suppliers', { method: 'POST', body }),
+  patchSupplier: (id: string, body: Record<string, unknown>) =>
+    request<AccountRow>(`/suppliers/${id}`, { method: 'PATCH', body }),
+  enableSupplier: (id: string) => request<AccountRow>(`/suppliers/${id}/enable`, { method: 'POST' }),
+  disableSupplier: (id: string) => request<AccountRow>(`/suppliers/${id}/disable`, { method: 'POST' }),
+  deleteSupplier: (id: string) =>
+    request<{ deleted: boolean; removedBindings: number }>(`/suppliers/${id}`, { method: 'DELETE' }),
+
+  /* 上游 Key */
+  listKeys: (accountPk: string) => request<AccountKeyView[]>(`/suppliers/${accountPk}/keys`),
+  addKey: (accountPk: string, body: Record<string, unknown>) =>
+    request<AccountKeyView>(`/suppliers/${accountPk}/keys`, { method: 'POST', body }),
+  enableKey: (keyPk: string) => request<AccountKeyView[]>(`/keys/${keyPk}/enable`, { method: 'POST' }),
+  disableKey: (keyPk: string) => request<AccountKeyView[]>(`/keys/${keyPk}/disable`, { method: 'POST' }),
+  deleteKey: (keyPk: string) => request<{ deleted: boolean }>(`/keys/${keyPk}`, { method: 'DELETE' }),
+
+  /* 别名与绑定 */
+  listAliases: () => request<AliasRow[]>('/aliases'),
+  createAlias: (body: Record<string, unknown>) => request<AliasRow>('/aliases', { method: 'POST', body }),
+  deleteAlias: (alias: string) =>
+    request<{ deleted: boolean; removedBindings: number }>(`/aliases/${encodeURIComponent(alias)}`, { method: 'DELETE' }),
+  listBindings: (alias: string) =>
+    request<BindingView[]>(`/aliases/${encodeURIComponent(alias)}/bindings`),
+  addBinding: (alias: string, body: Record<string, unknown>) =>
+    request<BindingView>(`/aliases/${encodeURIComponent(alias)}/bindings`, { method: 'POST', body }),
+  reorderBindings: (alias: string, order: string[]) =>
+    request<BindingView[]>(`/aliases/${encodeURIComponent(alias)}/bindings/reorder`, {
+      method: 'POST',
+      body: { order },
+    }),
+  deleteBinding: (bindingPk: string) =>
+    request<{ deleted: boolean }>(`/bindings/${bindingPk}`, { method: 'DELETE' }),
+
+  /* 客户端 Key */
+  listClientKeys: () => request<ClientKeyView[]>('/client-keys'),
+  createClientKey: (body: Record<string, unknown>) =>
+    request<ClientKeyCreated>('/client-keys', { method: 'POST', body }),
+  disableClientKey: (id: string) => request<ClientKeyView>(`/client-keys/${id}/disable`, { method: 'POST' }),
+  enableClientKey: (id: string) => request<ClientKeyView>(`/client-keys/${id}/enable`, { method: 'POST' }),
+  deleteClientKey: (id: string) => request<{ deleted: boolean }>(`/client-keys/${id}`, { method: 'DELETE' }),
+
+  /* 供应商类型 */
+  listProviderTypes: () => request<Array<Record<string, unknown>>>('/provider-types'),
+
+  /* 日志与统计 */
+  listLogs: (q?: Record<string, string | number | undefined>) =>
+    request<RequestLogRow[]>('/logs', { query: q }),
+  stats: (q?: Record<string, string | number | undefined>) =>
+    request<StatsResponse>('/stats', { query: q }),
+
+  /* 告警（GET /alerts 对非法日期会静默回退默认窗口，故前端自己先校验） */
+  alerts: (q?: Record<string, string | number | undefined>) =>
+    request<AlertsResponse>('/alerts', { query: q }),
+
+  /* 配置迁移：dry-run 与 apply 是两个独立端点，不用布尔参数切换 */
+  exportConfig: () => request<ExportBundle>('/config/export'),
+  importDryRun: (bundle: ExportBundle) =>
+    request<DryRunResult>('/config/import/dry-run', { method: 'POST', body: bundle }),
+  importApply: (bundle: ExportBundle) =>
+    request<ApplyResponse>('/config/import/apply', { method: 'POST', body: bundle }),
+
+  /* 操作留痕 / 保留期 */
+  operationTraces: (limit = 50) =>
+    request<{ data: OperationTrace[] }>('/operation-traces', { query: { limit } }),
+  retention: () => request<RetentionStatus>('/retention'),
+  cleanupRetention: (days?: number) =>
+    request<RetentionCleanup>('/retention/cleanup', {
+      method: 'POST', query: { retentionDays: days },
+    }),
+
+  /* 模型目录 */
+  catalog: (q?: Record<string, string | number | undefined>) =>
+    request<{ data: CatalogRowView[]; mode: string }>('/model-catalog', { query: q }),
+  refreshCatalog: (accountPk?: string) =>
+    request<CatalogRefreshResponse>('/model-catalog/refresh', {
+      method: 'POST', query: { accountPk },
+    }),
+  catalogSyncRuns: (limit = 20) =>
+    request<{ data: SyncRunView[] }>('/model-catalog/sync-runs', { query: { limit } }),
+
+  /* 插件：启用必须逐项确认清单声明的可读路径，缺一条服务端就拒绝 */
+  plugins: () => request<{ data: PluginSummary[] }>('/plugins'),
+  enablePlugin: (id: string, acknowledgedPaths: string[]) =>
+    request<PluginEnableResult>(`/plugins/${encodeURIComponent(id)}/enable`, {
+      method: 'POST', body: { acknowledgedPaths },
+    }),
+  disablePlugin: (id: string) =>
+    request<PluginDisableResult>(`/plugins/${encodeURIComponent(id)}/disable`, { method: 'POST' }),
+
+  /* 限流策略 */
+  rateLimit: () => request<RateLimitState>('/rate-limit'),
+  reloadRateLimit: () => request<{ reloaded: number }>('/rate-limit/reload', { method: 'POST' }),
+};

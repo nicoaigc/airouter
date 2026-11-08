@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方向 B · 仪表盘 — AIRouter</title>
+<style>
+/* ============================================================
+   方向 B · 仪表（Instrument）
+   ------------------------------------------------------------
+   核心主张：单人排障时，眼睛先找「哪里不对」，再看数据。
+   所以：不用深色，用一个偏暖的深灰纸面；不用细线，
+   用「大色块 + 大字号」直接把状态映在墙上。
+   关键取舍：一屏只放 6 个东西，其余全部推入二级。
+   ============================================================ */
+:root{
+  --paper:#12100E;      /* 暖深灰，不是纯黑 —— 长时间看不刺眼 */
+  --paper-2:#191612;
+  --paper-3:#221E19;
+  --rule:#2E2922;
+  --rule-2:#3D362C;
+  --ink:#F5F1EA;
+  --ink-2:#B5AB9C;
+  --ink-3:#7D7466;
+  --ink-4:#544D43;
+  --go:#3ED598;         /* 在跑 */
+  --hold:#F0B429;       /* 将尽 */
+  --stop:#F45B69;       /* 停了 */
+  --brand:#E8823C;      /* 唯一品牌色：暖橙，与纸面同色系 */
+  --ui:Inter,system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+  --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--paper);color:var(--ink);
+  font-family:var(--ui);font-size:13px;line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+  font-variant-numeric:tabular-nums;
+  overflow:hidden;display:flex;
+}
+::selection{background:#E8823C44}
+
+/* ---------- 左侧窄带：只有目标与计数，不叫「导航」---------- */
+.spine{
+  width:64px;flex:0 0 64px;
+  background:var(--paper-2);
+  border-right:1px solid var(--rule);
+  display:flex;flex-direction:column;align-items:center;
+  padding:16px 0;gap:4px;
+}
+.spine .mark{
+  width:30px;height:30px;border-radius:8px;
+  background:var(--brand);color:#12100E;
+  display:flex;align-items:center;justify-content:center;
+  font-weight:700;font-size:14px;letter-spacing:-.04em;
+  margin-bottom:14px;
+}
+.spine .it{
+  width:40px;height:38px;border-radius:8px;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+  color:var(--ink-4);cursor:pointer;position:relative;
+  transition:background .12s,color .12s;
+}
+.spine .it:hover{background:var(--paper-3);color:var(--ink-2)}
+.spine .it.on{background:var(--paper-3);color:var(--brand)}
+.spine .it.on::before{
+  content:'';position:absolute;left:-12px;top:11px;bottom:11px;width:2px;
+  background:var(--brand);border-radius:2px;
+}
+.spine .it .g{font-size:14px;line-height:1}
+.spine .it .l{font-size:8px;letter-spacing:.02em}
+.spine .spacer{flex:1}
+
+/* ---------- 主画布 ---------- */
+.canvas{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+
+/* 标题条：大字 + 一句人话总结 */
+.head{
+  padding:26px 34px 20px;
+  display:flex;align-items:flex-end;gap:24px;
+  flex:0 0 auto;
+}
+.head .h-main{flex:1;min-width:0}
+.head h1{
+  font-size:26px;font-weight:600;letter-spacing:-.035em;
+  line-height:1.15;margin-bottom:7px;
+}
+.head h1 em{
+  font-style:normal;color:var(--brand);
+}
+.head .sub{font-size:13px;color:var(--ink-3);line-height:1.5}
+.head .sub b{color:var(--ink-2);font-weight:500}
+.head .stamp{
+  font-family:var(--mono);font-size:10px;color:var(--ink-4);
+  text-align:right;flex:0 0 auto;line-height:1.8;
+}
+.head .stamp .live{
+  display:inline-flex;align-items:center;gap:5px;
+  color:var(--go);
+}
+.head .stamp .live i{
+  width:5px;height:5px;border-radius:50%;background:var(--go);
+  animation:blink 2s ease-in-out infinite;
+}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.25}}
+
+/* ---------- 三块大砖：这是全部的一级信息 ---------- */
+.slabs{
+  display:grid;
+  grid-template-columns:1.35fr 1fr 1fr;
+  gap:1px;
+  background:var(--rule);
+  border-top:1px solid var(--rule);
+  border-bottom:1px solid var(--rule);
+  flex:0 0 auto;
+}
+.slab{
+  background:var(--paper);
+  padding:24px 30px 22px;
+  position:relative;
+  overflow:hidden;
+}
+/* 大砖用「左侧色带」表状态，而不是整块染色 —— 保住可读性 */
+.slab::before{
+  content:'';position:absolute;left:0;top:0;bottom:0;width:3px;
+  background:var(--ink-4);
+}
+.slab.go::before{background:var(--go)}
+.slab.hold::before{background:var(--hold)}
+.slab.stop::before{background:var(--stop)}
+
+.slab .lbl{
+  font-size:10px;letter-spacing:.13em;text-transform:uppercase;
+  color:var(--ink-4);font-weight:600;margin-bottom:14px;
+}
+.slab .big{
+  font-size:52px;font-weight:600;letter-spacing:-.045em;line-height:.95;
+  margin-bottom:8px;
+}
+.slab .big .u{font-size:20px;font-weight:500;color:var(--ink-3);letter-spacing:-.02em;margin-left:3px}
+.slab.go .big{color:var(--go)}
+.slab.hold .big{color:var(--hold)}
+.slab.stop .big{color:var(--stop)}
+.slab .note{font-size:11.5px;color:var(--ink-3);line-height:1.6}
+.slab .note b{color:var(--ink-2);font-weight:500}
+
+/* 大砖里的小横向条：用于配额 */
+.slab .rib{
+  display:flex;height:5px;border-radius:3px;overflow:hidden;
+  background:var(--paper-3);margin-top:14px;
+}
+.slab .rib i{display:block;height:100%}
+
+/* ---------- 下方：两栏，左「在哪烧」右「烧得对不对」 ---------- */
+.below{
+  flex:1;min-height:0;
+  display:grid;grid-template-columns:1.35fr 1fr;
+  gap:1px;background:var(--rule);
+  overflow:hidden;
+}
+.pane{
+  background:var(--paper);
+  display:flex;flex-direction:column;overflow:hidden;
+}
+.pane .ph{
+  display:flex;align-items:center;gap:10px;
+  padding:15px 30px;flex:0 0 auto;
+}
+.pane .ph .t{font-size:12px;font-weight:600;letter-spacing:-.005em}
+.pane .ph .c{font-family:var(--mono);font-size:10px;color:var(--ink-4)}
+.pane .ph .spacer{flex:1}
+.pane .pb{flex:1;overflow-y:auto;padding:0 30px 22px}
+
+/* 分布条：不是柱状图，是「一条按比例切开的横带」 */
+.dist{display:flex;flex-direction:column;gap:0;margin-top:4px}
+.drow{
+  display:grid;
+  grid-template-columns:1fr 62px 54px;
+  align-items:center;gap:12px;
+  padding:11px 0;border-bottom:1px solid var(--rule);
+}
+.drow:last-child{border-bottom:0}
+.drow .nm{
+  font-family:var(--mono);font-size:11.5px;color:var(--ink);
+  display:flex;align-items:center;gap:7px;min-width:0;
+}
+.drow .nm .dt{width:5px;height:5px;border-radius:50%;flex:0 0 5px}
+.drow .track{height:8px;border-radius:4px;background:var(--paper-3);overflow:hidden;position:relative}
+.drow .track i{display:block;height:100%;border-radius:4px}
+.drow .pct{font-family:var(--mono);font-size:10.5px;color:var(--ink-3);text-align:right}
+.drow .num{font-family:var(--mono);font-size:11px;color:var(--ink-2);text-align:right}
+
+/* 事件条：时间轴上的一根根针，表示这小时发生过什么 */
+.timeline{margin-top:18px}
+.timeline .tl-h{
+  display:flex;justify-content:space-between;
+  font-family:var(--mono);font-size:9px;color:var(--ink-4);
+  margin-bottom:7px;
+}
+.ticks{
+  display:flex;align-items:flex-end;gap:2px;height:64px;
+  padding-bottom:1px;border-bottom:1px solid var(--rule);
+}
+.ticks i{flex:1;border-radius:1px 1px 0 0;background:var(--ink-4);min-height:2px}
+.ticks i.err{background:var(--stop)}
+.ticks i.warn{background:var(--hold)}
+
+/* 右栏：告警不是列表，是「三条带原因的话」 */
+.inc{
+  padding:13px 0;border-bottom:1px solid var(--rule);
+  display:flex;gap:11px;
+}
+.inc:last-child{border-bottom:0}
+.inc .bar{
+  width:2px;flex:0 0 2px;border-radius:2px;background:var(--ink-4);
+}
+.inc.stop .bar{background:var(--stop)}
+.inc.hold .bar{background:var(--hold)}
+.inc .c{flex:1;min-width:0}
+.inc .what{font-size:12.5px;font-weight:500;line-height:1.45;margin-bottom:3px}
+.inc.stop .what{color:var(--stop)}
+.inc .why{font-size:11px;color:var(--ink-3);line-height:1.6}
+.inc .when{font-family:var(--mono);font-size:9.5px;color:var(--ink-4);margin-top:5px}
+
+/* 底部：一条命令提示，暗示「这是给人用的机器」 */
+.foot{
+  flex:0 0 30px;
+  border-top:1px solid var(--rule);
+  display:flex;align-items:center;gap:18px;
+  padding:0 30px;
+  font-family:var(--mono);font-size:10px;color:var(--ink-4);
+}
+.foot .spacer{flex:1}
+.foot b{color:var(--ink-3);font-weight:400}
+</style>
+</head>
+<body>
+
+<div class="spine">
+  <div class="mark">A</div>
+  <div class="it on"><span class="g">◉</span><span class="l">总览</span></div>
+  <div class="it"><span class="g">≡</span><span class="l">日志</span></div>
+  <div class="it"><span class="g">◇</span><span class="l">账户</span></div>
+  <div class="it"><span class="g">⇄</span><span class="l">路由</span></div>
+  <div class="it"><span class="g">⊞</span><span class="l">扩展</span></div>
+  <div class="spacer"></div>
+  <div class="it"><span class="g">?</span><span class="l">指南</span></div>
+</div>
+
+<div class="canvas">
+
+  <div class="head">
+    <div class="h-main">
+      <h1>今天 1,482 次请求，<em>1 个账户在熔断</em></h1>
+      <div class="sub">
+        成功 1,469 · 失败 13 · 平均首字节 <b>1.24 s</b> · 缓存命中 <b>66.1%</b>
+      </div>
+    </div>
+    <div class="stamp">
+      <div class="live"><i></i>LIVE</div>
+      <div>12:41:08</div>
+      <div>127.0.0.1:39000</div>
+    </div>
+  </div>
+
+  <!-- 三块大砖 -->
+  <div class="slabs">
+    <div class="slab stop">
+      <div class="lbl">账户健康</div>
+      <div class="big">1<span class="u">/ 4 熔断</span></div>
+      <div class="note">
+        sensetime-cn 已冻结 5 分钟<br>
+        <b>请求已自动切到 modelscope-prod</b>，无失败
+      </div>
+    </div>
+    <div class="slab hold">
+      <div class="lbl">配额余量</div>
+      <div class="big">89<span class="u">%</span></div>
+      <div class="note">sensetime-cn 剩 455 / 5,000<br>约 <b>3 小时</b>后耗尽</div>
+      <div class="rib">
+        <i style="width:89%;background:var(--hold)"></i>
+        <i style="width:11%;background:var(--paper-3)"></i>
+      </div>
+    </div>
+    <div class="slab go">
+      <div class="lbl">成功率 · 24h</div>
+      <div class="big">99.1<span class="u">%</span></div>
+      <div class="note">SLO 99.0% · <b>达标</b><br>较昨日 +0.2 pt</div>
+      <div class="rib">
+        <i style="width:99.1%;background:var(--go)"></i>
+        <i style="width:0.9%;background:var(--stop)"></i>
+      </div>
+    </div>
+  </div>
+
+  <div class="below">
+    <!-- 左：请求都烧在哪 -->
+    <div class="pane">
+      <div class="ph">
+        <span class="t">请求分布</span>
+        <span class="c">按模型 · 24h</span>
+        <span class="spacer"></span>
+        <span class="c">1,482 req</span>
+      </div>
+      <div class="pb">
+        <div class="dist">
+          <div class="drow">
+            <span class="nm"><span class="dt" style="background:var(--brand)"></span>DeepSeek-V4-Flash</span>
+            <div class="track"><i style="width:61%;background:var(--brand)"></i></div>
+            <span class="pct">61%</span>
+            <span class="num">912</span>
+          </div>
+          <div class="drow">
+            <span class="nm"><span class="dt" style="background:var(--go)"></span>SenseChat-5</span>
+            <div class="track"><i style="width:28%;background:var(--go)"></i></div>
+            <span class="pct">28%</span>
+            <span class="num">412</span>
+          </div>
+          <div class="drow">
+            <span class="nm"><span class="dt" style="background:var(--ink-3)"></span>DeepSeek-V4-Lite</span>
+            <div class="track"><i style="width:14%;background:var(--ink-3)"></i></div>
+            <span class="pct">14%</span>
+            <span class="num">204</span>
+          </div>
+          <div class="drow">
+            <span class="nm"><span class="dt" style="background:var(--stop)"></span>SenseChat-Vision</span>
+            <div class="track"><i style="width:2%;background:var(--stop)"></i></div>
+            <span class="pct">2%</span>
+            <span class="num">31</span>
+          </div>
+          <div class="drow">
+            <span class="nm"><span class="dt" style="background:var(--ink-4)"></span>ling-3-flash</span>
+            <div class="track"><i style="width:3%;background:var(--ink-4)"></i></div>
+            <span class="pct">3%</span>
+            <span class="num">41</span>
+          </div>
+        </div>
+
+        <div class="timeline">
+          <div class="tl-h"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>现在</span></div>
+          <div class="ticks">
+            <i style="height:18%"></i><i style="height:24%"></i><i style="height:16%"></i><i style="height:30%"></i>
+            <i style="height:35%"></i><i style="height:27%"></i><i style="height:42%"></i><i style="height:38%"></i>
+            <i style="height:47%"></i><i style="height:41%"></i><i style="height:52%"></i><i style="height:46%"></i>
+            <i style="height:56%"></i><i style="height:49%"></i><i style="height:60%"></i><i style="height:54%"></i>
+            <i class="warn" style="height:63%"></i><i style="height:57%"></i><i style="height:67%"></i><i style="height:60%"></i>
+            <i class="err" style="height:71%"></i><i style="height:64%"></i><i style="height:75%"></i><i style="height:85%"></i>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右：出了什么事 -->
+    <div class="pane">
+      <div class="ph">
+        <span class="t">发生了什么</span>
+        <span class="c">近 1 小时</span>
+        <span class="spacer"></span>
+        <span class="c" style="color:var(--stop)">3 条</span>
+      </div>
+      <div class="pb">
+        <div class="inc stop">
+          <span class="bar"></span>
+          <div class="c">
+            <div class="what">SenseChat-Vision 熔断</div>
+            <div class="why">连续 5 次 5xx，按策略冻结。请求已流转到 DeepSeek-V4-Flash，失败数 0。</div>
+            <div class="when">12:39 · 5 分钟后自动半开探测</div>
+          </div>
+        </div>
+        <div class="inc hold">
+          <span class="bar"></span>
+          <div class="c">
+            <div class="what">sensetime-cn 配额 91%</div>
+            <div class="why">固定窗口 5 小时，剩 455 次。耗尽后该 Key 自动排除，不影响其它候选。</div>
+            <div class="when">12:31 · 预计 15:40 前后耗尽</div>
+          </div>
+        </div>
+        <div class="inc">
+          <span class="bar"></span>
+          <div class="c">
+            <div class="what">模型目录已刷新</div>
+            <div class="why">modelscope-prod 新增 2 个模型，下线 1 个。人工绑定未被覆盖。</div>
+            <div class="when">12:12 · 手动触发</div>
+          </div>
+        </div>
+
+        <div style="margin-top:22px;padding-top:18px;border-top:1px solid var(--rule)">
+          <div style="font-size:10px;letter-spacing:.13em;text-transform:uppercase;color:var(--ink-4);margin-bottom:11px">今日用量</div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:8px">
+            <span style="color:var(--ink-3)">Token 总量</span>
+            <span style="font-family:var(--mono)">2.31 M</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:8px">
+            <span style="color:var(--ink-3)">其中缓存命中</span>
+            <span style="font-family:var(--mono);color:var(--go)">1.53 M · 66.1%</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:12px">
+            <span style="color:var(--ink-3)">未计量（订阅型）</span>
+            <span style="font-family:var(--mono);color:var(--ink-4)">41 req · unknown</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span><b>池</b> 3 活跃 / 1 熔断</span>
+    <span><b>日配额</b> 13,355 / 15,000</span>
+    <span class="spacer"></span>
+    <span><b>⌘K</b> 跳转</span>
+    <span><b>⌘R</b> 刷新</span>
+  </div>
+
+</div>
+
+</body>
+</html>

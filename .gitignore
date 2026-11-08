@@ -1,0 +1,23 @@
+# 密钥与本机配置一律不入库（NFR-02 / NFR-15）
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+
+# 依赖与产物
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# 本机运行痕迹
+logs/
+data/
+.workbuddy/
+.DS_Store
+
+# 本地验证过程的临时产物（截图 / 一次性脚本），保留在本机但不入库
+.tmp-shot3/
+.tmp_dash.js

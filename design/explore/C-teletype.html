@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方向 C · 电文 — AIRouter</title>
+<style>
+/* ============================================================
+   方向 C · 电文（Teletype）
+   ------------------------------------------------------------
+   核心主张：这个产品的用户是开发者。他读得懂密集信息，
+   也讨厌被当成需要哄的用户。所以——
+   · 全站只有两种颜色：纸白与墨黑。红色只留给「已经坏了」。
+   · 不用卡片、不用阴影、不用圆角。分隔只靠横线与缩进。
+   · 排版像一份排版精良的打印报表：字距、行距、对齐就是全部设计。
+   · 信息密度极大，但用留白切成可读的段。
+   ============================================================ */
+:root{
+  --paper:#FAF8F4;     /* 微暖纸白，打印感 */
+  --paper-2:#F2EEE7;
+  --rule:#D8D1C5;
+  --rule-2:#C4BAAB;
+  --ink:#1A1917;
+  --ink-2:#4A4740;
+  --ink-3:#7A7369;
+  --ink-4:#A39C90;
+  --sig:#C0392B;       /* 唯一的颜色：故障 */
+  --ui:Inter,system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+  --mono:ui-monospace,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--paper);color:var(--ink);
+  font-family:var(--ui);font-size:13px;line-height:1.55;
+  -webkit-font-smoothing:antialiased;
+  font-variant-numeric:tabular-nums;
+  overflow-y:auto;
+}
+::selection{background:#C0392B22}
+
+/* 版面：居中窄栏，两侧留白 —— 像报告，不像控制台 */
+.sheet{
+  max-width:1080px;
+  margin:0 auto;
+  padding:0 40px 80px;
+}
+
+/* ---------- 报头 ---------- */
+.masthead{
+  padding:44px 0 0;
+  border-bottom:3px solid var(--ink);
+  margin-bottom:0;
+}
+.masthead .top{
+  display:flex;align-items:baseline;gap:14px;
+  padding-bottom:14px;
+}
+.masthead h1{
+  font-size:15px;font-weight:700;letter-spacing:.24em;text-transform:uppercase;
+}
+.masthead .ver{
+  font-family:var(--mono);font-size:10px;color:var(--ink-4);letter-spacing:.05em;
+}
+.masthead .spacer{flex:1}
+.masthead .meta{
+  font-family:var(--mono);font-size:10px;color:var(--ink-3);letter-spacing:.04em;
+  text-align:right;line-height:1.7;
+}
+
+/* 头条：用报纸的方式写最重要的一句话 */
+.lede{
+  padding:26px 0 22px;
+  border-bottom:1px solid var(--rule);
+  display:grid;
+  grid-template-columns:1fr 190px;
+  gap:40px;
+  align-items:end;
+}
+.lede .l-main h2{
+  font-size:30px;font-weight:600;line-height:1.18;letter-spacing:-.03em;
+  margin-bottom:12px;
+}
+.lede .l-main h2 mark{
+  background:none;color:var(--sig);
+  border-bottom:2px solid var(--sig);
+  padding-bottom:1px;
+}
+.lede .l-main p{
+  font-size:13.5px;color:var(--ink-2);line-height:1.7;max-width:56ch;
+}
+.lede .l-side{
+  border-left:2px solid var(--ink);
+  padding-left:16px;
+}
+.lede .l-side .k{
+  font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-4);
+  margin-bottom:5px;font-weight:600;
+}
+.lede .l-side .v{
+  font-family:var(--mono);font-size:26px;font-weight:600;letter-spacing:-.04em;
+  line-height:1.1;margin-bottom:10px;
+}
+.lede .l-side .v.bad{color:var(--sig)}
+.lede .l-side .x{font-size:11px;color:var(--ink-3);line-height:1.6}
+
+/* ---------- 数据行：罕见地用「表格式排版」而不是表格 ---------- */
+.figures{
+  display:grid;
+  grid-template-columns:repeat(5,1fr);
+  border-bottom:1px solid var(--rule);
+}
+.fig{
+  padding:20px 0 18px;
+  border-right:1px solid var(--rule);
+  padding-right:18px;
+}
+.fig:last-child{border-right:0}
+.fig:not(:first-child){padding-left:18px}
+.fig .k{
+  font-size:9px;letter-spacing:.14em;text-transform:uppercase;
+  color:var(--ink-4);font-weight:600;margin-bottom:9px;
+  white-space:nowrap;
+}
+.fig .v{
+  font-family:var(--mono);font-size:27px;font-weight:600;
+  letter-spacing:-.045em;line-height:1;
+}
+.fig .v small{font-size:12px;font-weight:400;color:var(--ink-3);letter-spacing:0;margin-left:2px}
+.fig .d{
+  font-family:var(--mono);font-size:10px;color:var(--ink-3);margin-top:7px;
+}
+.fig .d.bad{color:var(--sig)}
+
+/* ---------- 正文两栏：像报告分栏 ---------- */
+.columns{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:0;
+  border-bottom:1px solid var(--rule);
+}
+.col{
+  padding:30px 0;
+}
+.col:first-child{padding-right:34px;border-right:1px solid var(--rule)}
+.col:last-child{padding-left:34px}
+
+.sechead{
+  display:flex;align-items:baseline;gap:10px;
+  padding-bottom:10px;border-bottom:2px solid var(--ink);
+  margin-bottom:16px;
+}
+.sechead h3{
+  font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;
+}
+.sechead .n{
+  font-family:var(--mono);font-size:10px;color:var(--ink-4);
+}
+.sechead .spacer{flex:1}
+.sechead .note{font-size:10.5px;color:var(--ink-3);font-family:var(--mono)}
+
+/* 账户逐条：编号 + 名称 + 数据 + 状态字，用悬挂缩进对齐 */
+.acct{
+  display:grid;
+  grid-template-columns:22px 1fr auto;
+  gap:0 10px;
+  padding:11px 0;
+  border-bottom:1px dotted var(--rule-2);
+  align-items:baseline;
+}
+.acct:last-child{border-bottom:0}
+.acct .no{
+  font-family:var(--mono);font-size:9.5px;color:var(--ink-4);
+}
+.acct .nm{
+  font-family:var(--mono);font-size:12px;font-weight:500;letter-spacing:-.01em;
+}
+.acct .sub{
+  grid-column:2;
+  font-size:10.5px;color:var(--ink-3);line-height:1.55;margin-top:2px;
+}
+.acct .st{
+  font-family:var(--mono);font-size:9.5px;letter-spacing:.06em;text-transform:uppercase;
+  white-space:nowrap;text-align:right;
+}
+.acct .st.go{color:var(--ink-2)}
+.acct .st.stop{color:var(--sig);font-weight:600}
+.acct .st.off{color:var(--ink-4)}
+
+/* 配额：用文字表示，不用进度条 —— 更精确，也更克制 */
+.qbar{
+  grid-column:2;display:flex;align-items:center;gap:8px;margin-top:6px;
+}
+.qbar .t{
+  flex:1;height:3px;background:var(--paper-2);
+  border:1px solid var(--rule);border-radius:0;
+}
+.qbar .t i{display:block;height:100%;background:var(--ink-3)}
+.qbar .t i.stop{background:var(--sig)}
+.qbar .n{font-family:var(--mono);font-size:9.5px;color:var(--ink-4);flex:0 0 auto}
+
+/* 事件：编号 + 时间 + 内容，像事故报告 */
+.log{
+  padding:11px 0;border-bottom:1px dotted var(--rule-2);
+  display:grid;grid-template-columns:46px 1fr;gap:0 12px;
+}
+.log:last-child{border-bottom:0}
+.log .t{font-family:var(--mono);font-size:10px;color:var(--ink-4);padding-top:2px}
+.log .b .h{
+  font-size:12.5px;font-weight:600;line-height:1.4;margin-bottom:3px;
+}
+.log.crit .b .h{color:var(--sig)}
+.log .b .p{font-size:11px;color:var(--ink-2);line-height:1.65}
+.log .b .m{
+  font-family:var(--mono);font-size:9.5px;color:var(--ink-4);margin-top:4px;
+}
+
+/* 趋势：用 ASCII 式的横排针，极简 */
+.spark-wrap{margin-top:18px}
+.spark-lbl{
+  display:flex;justify-content:space-between;
+  font-family:var(--mono);font-size:9px;color:var(--ink-4);
+  margin-bottom:6px;letter-spacing:.05em;
+}
+.spark{
+  display:flex;align-items:flex-end;gap:1px;height:44px;
+  border-bottom:1px solid var(--ink);
+}
+.spark i{flex:1;background:var(--ink-4);min-height:1px}
+.spark i.hi{background:var(--ink)}
+.spark i.crit{background:var(--sig)}
+
+/* 尾部：脚注样式，放技术细节 */
+.colophon{
+  padding:22px 0 0;
+  display:flex;gap:34px;
+  font-family:var(--mono);font-size:9.5px;color:var(--ink-4);line-height:1.9;
+}
+.colophon .c{flex:1}
+.colophon b{
+  display:block;font-size:9px;letter-spacing:.14em;text-transform:uppercase;
+  color:var(--ink-3);margin-bottom:4px;font-weight:600;
+}
+</style>
+</head>
+<body>
+
+<div class="sheet">
+
+  <!-- 报头 -->
+  <header class="masthead">
+    <div class="top">
+      <h1>AIRouter</h1>
+      <span class="ver">v2.3 · 127.0.0.1:39000</span>
+      <span class="spacer"></span>
+      <div class="meta">
+        2026-11-05 周四<br>
+        今日 00:00 起 · UTC+8
+      </div>
+    </div>
+  </header>
+
+  <!-- 头条 -->
+  <section class="lede">
+    <div class="l-main">
+      <h2>1,482 次调用里，<mark>一个账户在熔断</mark>，但它没有影响任何一次请求。</h2>
+      <p>
+        sensetime-cn 在 12:39 连续收到 5 次 5xx，按策略冻结 5 分钟。
+        该别名下的第二个候选 modelscope-prod 接管了全部流量，
+        失败数为 0。这是 fallback 应该有的样子。
+      </p>
+    </div>
+    <div class="l-side">
+      <div class="k">熔断时长</div>
+      <div class="v bad">4:32</div>
+      <div class="x">剩余，之后半开探测</div>
+    </div>
+  </section>
+
+  <!-- 关键数字 -->
+  <section class="figures">
+    <div class="fig">
+      <div class="k">请求 · 24h</div>
+      <div class="v">1,482</div>
+      <div class="d">+12.4% 较昨日</div>
+    </div>
+    <div class="fig">
+      <div class="k">成功率</div>
+      <div class="v">99.1<small>%</small></div>
+      <div class="d">SLO 99.0 · 达标</div>
+    </div>
+    <div class="fig">
+      <div class="k">Token</div>
+      <div class="v">2.31<small>M</small></div>
+      <div class="d">缓存命中 66.1%</div>
+    </div>
+    <div class="fig">
+      <div class="k">首字节 P95</div>
+      <div class="v">1.86<small>s</small></div>
+      <div class="d">−6.2% 变快</div>
+    </div>
+    <div class="fig">
+      <div class="k">未计量</div>
+      <div class="v">41</div>
+      <div class="d bad">订阅型 · unknown</div>
+    </div>
+  </section>
+
+  <!-- 两栏 -->
+  <div class="columns">
+
+    <!-- 左：账户 -->
+    <div class="col">
+      <div class="sechead">
+        <h3>账户</h3>
+        <span class="n">04</span>
+        <span class="spacer"></span>
+        <span class="note">3 活跃</span>
+      </div>
+
+      <div class="acct">
+        <span class="no">01</span>
+        <span class="nm">modelscope-prod</span>
+        <span class="st go">Active</span>
+        <span class="sub">2 keys · 1,116 req · 99.7% · header 被动式</span>
+        <div class="qbar">
+          <span class="t"><i style="width:11%"></i></span>
+          <span class="n">8,900 / 10,000</span>
+        </div>
+      </div>
+
+      <div class="acct">
+        <span class="no">02</span>
+        <span class="nm">sensetime-cn</span>
+        <span class="st stop">Circuit</span>
+        <span class="sub">2 keys · 443 req · 91.5% · 固定窗口 5h<br>冻结于 12:39，5 分钟后半开探测</span>
+        <div class="qbar">
+          <span class="t"><i class="stop" style="width:91%"></i></span>
+          <span class="n">455 / 5,000</span>
+        </div>
+      </div>
+
+      <div class="acct">
+        <span class="no">03</span>
+        <span class="nm">moyi-ark</span>
+        <span class="st off">Disabled</span>
+        <span class="sub">1 key · 未使用 · 上游未配置</span>
+      </div>
+
+      <div class="acct">
+        <span class="no">04</span>
+        <span class="nm">cursor-subscription</span>
+        <span class="st go">Plugin</span>
+        <span class="sub">订阅型 · 上游不返回额度与 usage<br>41 次请求标 <span style="font-family:var(--mono)">unknown</span>，不计入精确用量</span>
+      </div>
+
+      <div class="spark-wrap">
+        <div class="spark-lbl">
+          <span>请求量 · 24 桶</span>
+          <span>峰 62 · 均 41</span>
+        </div>
+        <div class="spark">
+          <i style="height:29%"></i><i style="height:38%"></i><i style="height:25%"></i><i style="height:46%"></i>
+          <i style="height:55%"></i><i style="height:42%"></i><i class="hi" style="height:65%"></i><i class="hi" style="height:59%"></i>
+          <i class="hi" style="height:73%"></i><i class="hi" style="height:63%"></i><i class="hi" style="height:79%"></i><i class="hi" style="height:71%"></i>
+          <i class="hi" style="height:86%"></i><i class="hi" style="height:75%"></i><i class="hi" style="height:92%"></i><i class="hi" style="height:83%"></i>
+          <i class="hi" style="height:96%"></i><i class="hi" style="height:88%"></i><i class="hi" style="height:100%"></i><i class="hi" style="height:92%"></i>
+          <i class="crit" style="height:100%"></i>
+        </div>
+        <div class="spark-lbl" style="margin-top:5px">
+          <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>现在</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右：事件 -->
+    <div class="col">
+      <div class="sechead">
+        <h3>事件</h3>
+        <span class="n">03</span>
+        <span class="spacer"></span>
+        <span class="note">近 1 小时</span>
+      </div>
+
+      <div class="log crit">
+        <span class="t">12:39</span>
+        <div class="b">
+          <div class="h">SenseChat-Vision 触发熔断</div>
+          <div class="p">
+            连续 5 次上游 5xx。按 <span style="font-family:var(--mono)">fixed_window</span> 策略冻结，
+            同别名的第二个候选接管，客户端未感知失败。
+          </div>
+          <div class="m">error_source=upstream_5xx · 自动恢复 12:44</div>
+        </div>
+      </div>
+
+      <div class="log">
+        <span class="t">12:31</span>
+        <div class="b">
+          <div class="h">sensetime-cn 配额已达 91%</div>
+          <div class="p">
+            固定窗口 5 小时，剩 455 次。耗尽后该 Key 自动移出候选，
+            候选数从 2 变 1，无需重启。
+          </div>
+          <div class="m">预计 15:40 前后耗尽</div>
+        </div>
+      </div>
+
+      <div class="log">
+        <span class="t">12:12</span>
+        <div class="b">
+          <div class="h">模型目录刷新完成</div>
+          <div class="p">
+            modelscope-prod 新增 2 个模型、下线 1 个。
+            人工绑定的 4 条记录未被覆盖，冲突项已进复核队列。
+          </div>
+          <div class="m">手动触发 · 耗时 1.24s · 只增不删</div>
+        </div>
+      </div>
+
+      <div style="margin-top:22px;padding-top:16px;border-top:2px solid var(--ink)">
+        <div class="sechead" style="border-bottom-width:1px;margin-bottom:12px">
+          <h3>用量</h3>
+        </div>
+        <div style="font-family:var(--mono);font-size:11px;line-height:2.1;color:var(--ink-2)">
+          <div style="display:flex;justify-content:space-between">
+            <span style="color:var(--ink-3)">input</span><span>1.44 M</span>
+          </div>
+          <div style="display:flex;justify-content:space-between">
+            <span style="color:var(--ink-3)">output</span><span>0.87 M</span>
+          </div>
+          <div style="display:flex;justify-content:space-between">
+            <span style="color:var(--ink-3)">cached</span><span>1.53 M</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;border-top:1px dotted var(--rule-2);padding-top:5px;margin-top:5px">
+            <span style="color:var(--ink-3)">estimated</span><span>0 req</span>
+          </div>
+          <div style="display:flex;justify-content:space-between">
+            <span style="color:var(--ink-3)">unknown</span><span style="color:var(--sig)">41 req</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 脚注 -->
+  <div class="colophon">
+    <div class="c">
+      <b>存储</b>
+      请求与响应正文不落库（D-14）。<br>
+      每条日志仅保留整数画像，&lt; 512 B。
+    </div>
+    <div class="c">
+      <b>保留</b>
+      request_logs 30 天<br>
+      request_stats_minute 180 天
+    </div>
+    <div class="c">
+      <b>边界</b>
+      仅监听 127.0.0.1<br>
+      管理面写操作需自定义头
+    </div>
+    <div class="c">
+      <b>版本</b>
+      AIRouter v2.3<br>
+      schema 0000 · 12 表
+    </div>
+  </div>
+
+</div>
+
+</body>
+</html>

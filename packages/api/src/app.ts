@@ -1,0 +1,413 @@
+import Fastify, { LogController, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import { ERROR_CODES, errorBody, type ReadyPayload } from '@airouter/contracts';
+import {
+  createPluginRegistry,
+  DEFAULT_PLUGIN_DIR,
+  loadPluginsFromDir,
+  type PluginRegistry,
+} from '@airouter/plugins';
+import { loadRateLimitStrategies, type Database, type RetentionPolicy } from '@airouter/storage';
+import { IdempotencyCache, RateLimiter } from '@airouter/core';
+import type { CircuitBreaker, RouteOrdering } from '@airouter/core';
+import type { deliver, StreamOpenOptions, StreamOpenResult } from '@airouter/upstream';
+import { registerAdminRoutes } from './admin-routes';
+import { registerDataPlane } from './chat-routes';
+import { registerAnthropicRoutes } from './anthropic-routes';
+import { registerLocalBoundary } from './local-boundary';
+import { registerObservabilityRoutes } from './observability-routes';
+import { registerPortabilityRoutes } from './portability-routes';
+import { registerCatalogRoutes } from './catalog-routes';
+import { registerPluginRoutes } from './plugin-routes';
+import { traceIdFor } from './trace';
+import { createLegacyMarker } from './legacy-paths';
+
+export interface BuildAppOptions {
+  plugins?: PluginRegistry;
+  /** M0 未接数据库；M1 起由 storage 注入真实探针。 */
+  readiness?: { database: () => Promise<boolean> };
+  /**
+   * 数据库句柄。**不传则管理面读写端点不注册**（返回 503），
+   * 而不是注册一堆一点就 500 的路由。
+   *
+   * 用「不注册」而不是「注册后返回 503」的区别：前者在 `/ready`
+   * 已报 degraded 的前提下，让路由表本身如实反映能力；
+   * 后者会让人看到 40 多个端点都存在，误以为只是"暂时故障"。
+   */
+  database?: Database;
+  /**
+   * 数据面投递实现。**仅供测试注入**：生产代码绝不该替换它，
+   * 否则 SSRF 校验与超时会被静默绕过。做成可选参数是为了让
+   * "第 1 个候选返回 5xx"这类场景能被稳定复现 —— 靠真实上游做不到。
+   */
+  deliverImpl?: typeof deliver;
+  /** 流式打开（含首 chunk 探测）注入点，理由同上 */
+  openStreamImpl?: (o: StreamOpenOptions) => Promise<StreamOpenResult>;
+  /** 选路策略，默认 priority（主备语义） */
+  strategy?: RouteOrdering;
+  /** 熔断器，默认每进程一个 */
+  breaker?: CircuitBreaker;
+  /** 每 Key 每窗口的配额；不传即不限制 */
+  quota?: { windowSeconds: number; maxRequests: number };
+  /**
+   * 限流器（FR-13）。不传则从数据库加载策略后自动建一个。
+   *
+   * 允许注入是为了让测试能塞一个假时钟快进窗口，
+   * 而不必真等 5 小时。
+   */
+  limiter?: RateLimiter;
+  /**
+   * 幂等缓存（FR-22）。不传则用默认配置建一个。
+   *
+   * 默认 TTL 5 分钟（与 PRD 验收条件一致）、上限 1000 条。
+   * **只存内存不落库** —— D-14 的正文零存储是 Must 级约束，
+   * 不能为了一个 Should 级功能破例（取舍详见 core/idempotency.ts）。
+   */
+  idempotency?: IdempotencyCache;
+  /** 目录拉取的 fetch 注入点，仅供测试 */
+  catalogFetchImpl?: typeof fetch;
+  /** 插件读取凭据的 home 目录，仅供测试（默认 os.homedir()） */
+  pluginHomeDir?: string;
+  /** 插件清单目录，默认仓库根的 plugins/ */
+  pluginDir?: string;
+  /**
+   * 日志保留与容量策略。由服务入口从 AppConfig 注入，让「自动清理」与
+   * 管理面「立即清理」用同一套阈值；不传则用 storage 层默认值（8 天 / 5 万行）。
+   */
+  retention?: RetentionPolicy;
+  /**
+   * 日志开关。默认关闭（测试里不想要噪音），
+   * 但**服务入口必须传 true** —— 否则启动信息、监听地址、
+   * 密钥存储方式这些排障第一手信息全都看不到。
+   * 这是实测发现的：logger:false 让 `app.log.info` 静默丢弃。
+   */
+  logger?: boolean;
+  /**
+   * 是否输出 Fastify 的**每请求**生命周期日志（incoming request / request completed）。
+   *
+   * 默认关闭。实测：单请求 2 行 / 377 B，30 min 压测基线 241.2 RPS 下
+   * 折合 **312 MB/小时**；只要部署层把 stdout 重定向到文件（systemd、
+   * docker 日志驱动、`> app.log`），约 1.6 小时就能写出 500 MB。
+   * 这是与 `request_logs` 表**独立**的第二条膨胀路径，两者都要堵。
+   *
+   * 关掉它不损失可观测性：每条请求的状态码、耗时、错误来源、请求画像
+   * 本来就会写入 `request_logs`；管理面操作另有 `operation_traces` 留痕。
+   * 应用级启动信息、`app.log.error` 不受影响，仍会正常输出。
+   *
+   * 用 Fastify 5.12 的 `LogController` 而不是已废弃的顶层
+   * `disableRequestLogging`（后者在 fastify@6 会被移除）。
+   */
+  logRequests?: boolean;
+  /**
+   * 仅供测试注入：把 logger 输出导向内存，让「每请求日志确实被关闭」
+   * 成为一条可执行断言，而不是只写在注释里的约定。生产不传，走 stdout。
+   */
+  loggerStream?: { write: (msg: string) => void };
+}
+
+/*
+ * 曾有一个 `notImplemented(phase)` 助手，为未实现的端点返回 501 占位。
+ * 它随「所有 M2 端点补齐」而退役 —— 留着它只会让下一个实现端点的人
+ * 顺手再写一个占位，而不是去接真实逻辑。
+ */
+
+export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
+  /**
+   * FR-19：旧路径在路由匹配前重写到规范路径，弃用头在 onRequest 统一加。
+   * 详见 legacy-paths.ts —— 特别是 /api/v1/admin 不得被重写的安全约束。
+   */
+  const legacy = createLegacyMarker();
+  const loggerOption = options.logger === true && options.loggerStream
+    ? { level: 'info' as const, stream: options.loggerStream }
+    : (options.logger ?? false);
+  const app = Fastify({
+    logger: loggerOption,
+    bodyLimit: 1_048_576,
+    rewriteUrl: legacy.rewriteUrl,
+    // 每请求日志是服务日志膨胀的唯一大头；默认关闭，见 BuildAppOptions.logRequests。
+    // 保留 logger 本身，启动信息 / 应用级 error / janitor 告警照常输出。
+    logController: new LogController({
+      disableRequestLogging: options.logRequests !== true,
+    }),
+  });
+  const registry = options.plugins ?? createPluginRegistry();
+
+  /**
+   * 从本机目录加载插件清单（FR-23）。
+   *
+   * 为什么在 buildApp 里加载而不是在服务入口：
+   * 管理面 `/plugins` 端点读的是这个 registry，如果加载发生在
+   * 注册路由之后，第一个 `/plugins` 请求会返回空列表 ——
+   * "插件明明放着却不出现"，而重启一次又好了（取决于加载时机）。
+   *
+   * 加载失败不阻断启动：一个坏清单不该让网关起不来。
+   * 但**必须记日志**，否则"我的插件为什么没出现"无从查起。
+   */
+  const pluginDir = options.pluginDir ?? DEFAULT_PLUGIN_DIR;
+  const pluginLoad = await loadPluginsFromDir(registry, pluginDir);
+  if (pluginLoad.loaded.length > 0) {
+    app.log.info({ loaded: pluginLoad.loaded, dir: pluginDir }, '[plugins] 已加载插件清单');
+  }
+  if (pluginLoad.rejected.length > 0) {
+    /**
+     * 用 warn 而不是 error：插件清单坏了不影响核心转发（FR-23 明确要求
+     * "其它供应商能力不受影响"）。但必须是 warn —— 用 info 会被日志级别过滤掉。
+     */
+    app.log.warn({ rejected: pluginLoad.rejected }, '[plugins] 部分插件清单被拒绝');
+  }
+
+  /**
+   * 允许 `application/json` + 空 body。
+   *
+   * 这不是放宽校验，而是修两个会让正常调用失败、且报错指向错地方的缺陷：
+   *
+   * 1. `DELETE /api/v1/admin/keys/{id}` 本就不需要 body，但调用方常会
+   *    顺手带上 `Content-Type: application/json` → Fastify 默认抛 400
+   *    `Body cannot be empty ...`，于是必须传个 `{}` 才能删。
+   * 2. `POST /suppliers/{id}/disable` 这类「动作型」端点同理：动作本身
+   *    没有参数，body 为空是正常形态。
+   *
+   * 为什么这不降低安全性：`X-Airouter-Local` 与 `application/json` 两个
+   * 要求一个没减（见 local-boundary.ts），跨站请求照样被 403。
+   * 空 body 与 null 都归一为 undefined，由各 handler 的 zod 校验兜底 ——
+   * 该报「name required」的地方仍会报，只是不再报在传输层。
+   */
+  app.addContentTypeParser(
+    'application/json',
+    { parseAs: 'string' },
+    (_req, body: string, done) => {
+      if (body === '' || body === undefined) return done(null, undefined);
+      try {
+        done(null, JSON.parse(body));
+        return undefined;
+      } catch {
+        const err = new Error('invalid JSON body') as Error & { statusCode: number };
+        err.statusCode = 400;
+        done(err, undefined);
+        return undefined;
+      }
+    },
+  );
+
+  // NFR-09：trace_id 同时进响应头，便于不解析 body 也对上日志。
+  // FR-19：命中旧路径时补弃用头，规范路径不补（口径见 PRD FR-19）。
+  app.addHook('onRequest', async (req, reply) => {
+    reply.header('X-Trace-Id', traceIdFor(req));
+    if (legacy.marker.get(req.raw)) {
+      reply.header('Deprecation', 'true');
+      reply.header('Sunset', 'AIRouter v2.0');
+    }
+  });
+
+  registerLocalBoundary(app);
+
+  app.setErrorHandler((err, req, reply) => {
+    const e = err as { statusCode?: number; message?: string };
+    const candidate = e.statusCode ?? 500;
+    const status = candidate >= 400 && candidate < 600 ? candidate : 500;
+    // 4xx 是调用方错误，回显 message 有助排障；5xx 可能夹带 SQL / 路径 / 上游主机，
+    // 一律替换为固定文案，细节只进服务端日志（NFR-02 / 02 §5.2 details 禁含敏感信息）。
+    const message = status >= 500 ? 'internal error' : (e.message ?? 'invalid request');
+    reply.code(status).send(errorBody(
+      status >= 500 ? ERROR_CODES.INTERNAL_ERROR : ERROR_CODES.INVALID_REQUEST,
+      message,
+      traceIdFor(req),
+    ));
+  });
+
+  app.setNotFoundHandler((req, reply) => {
+    reply.code(404).send(errorBody(
+      ERROR_CODES.NOT_FOUND,
+      `route ${req.method} ${req.url.split('?')[0] ?? req.url} not found`,
+      traceIdFor(req),
+    ));
+  });
+
+  app.get('/health', () => ({ status: 'ok' as const }));
+
+  // NFR-09：/health 与 /ready 语义分离。/ready 必须反映依赖真实可用性，
+  // 依赖不可用时返回 503 degraded，不得在 DB 未连接时仍报 ready。
+  //
+  // M1 起 PostgreSQL 是本应用的必需品（密钥、路由、日志全在库里），
+  // 因此 `not_configured` 不再是"合法的无库模式"，而是**配置缺失**——
+  // 同样按 degraded 处理。否则调度方会把流量打给一个根本服务不了的服务，
+  // 这正是 RV-17 要消除的那类谎报。
+  app.get('/ready', async (_req, reply): Promise<ReadyPayload | void> => {
+    let database: ReadyPayload['checks']['database'] = 'not_configured';
+    if (options.readiness) {
+      /**
+       * 探针**自己抛异常**时必须归为 unavailable，不能漏成 500。
+       *
+       * 这里踩过一次：把 `h.db.ping()` 写成不存在的成员，`/ready` 直接 500。
+       * 后果不只是"状态错"—— 500 与 503 在调度方的语义完全不同：
+       * 503 degraded 是"别给我流量，我依赖挂了"；500 是"我这个服务有 bug"。
+       * 探针本身出错恰恰属于前者（连不上库），报 500 会把排查方向
+       * 从"数据库连接"引到"应用代码",方向错得非常贵。
+       */
+      try {
+        database = (await options.readiness.database()) ? 'ok' : 'unavailable';
+      } catch {
+        database = 'unavailable';
+      }
+    }
+    const ready = database === 'ok';
+    const payload: ReadyPayload = {
+      status: ready ? 'ready' : 'degraded',
+      checks: { database, plugins: 'registry_loaded' },
+    };
+    if (!ready) return reply.code(503).send(payload);
+    return payload;
+  });
+
+  // 数据面：无匿名放行（FR-02）；v2.2 的 /v1/models 会合并已启用插件上报的模型，
+  // 当前插件默认全停，故返回空目录。
+  const listModels = (req: FastifyRequest, reply: FastifyReply) => {
+    const auth = req.headers.authorization;
+    if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) {
+      return reply.code(401).send(errorBody(
+        ERROR_CODES.CLIENT_KEY_MISSING,
+        'client key required',
+        traceIdFor(req),
+      ));
+    }
+    return reply.send({ object: 'list', data: [] });
+  };
+  app.get('/v1/models', listModels);
+
+  /**
+   * 数据面 · 转发（M1）：有库才注册，理由同管理面 ——
+   * 无库时连客户端 Key 都没法校验，注册了也只能返回 503。
+   */
+  if (options.database) {
+    /**
+     * 限流策略从 provider_types 表加载（FR-13 的"表驱动"）。
+     *
+     * 为什么在 buildApp 里同步加载而不是惰性：策略是启动必需配置，
+     * 惰性加载会让"第一个请求"承担一次额外查询，且策略错了要等
+     * 第一个请求才暴露。启动时就加载，问题停在启动阶段。
+     *
+     * 加载失败不阻断启动（返回空策略 = 不限流）：
+     * 一条坏配置让整个网关起不来，比"暂时没限流"糟糕得多。
+     */
+    const limiter = options.limiter ?? new RateLimiter();
+    if (!options.limiter) {
+      try {
+        const { loaded, skipped } = await loadRateLimitStrategies(options.database);
+        limiter.load(loaded.map((l) => l.config));
+        if (skipped.length > 0) {
+          app.log.warn({ skipped }, '[rate-limit] 部分策略配置非法，已跳过');
+        }
+        if (loaded.length > 0) {
+          app.log.info({ count: loaded.length }, '[rate-limit] 策略已加载');
+        }
+      } catch (err) {
+        app.log.warn({ error: (err as Error).message }, '[rate-limit] 策略加载失败，本次启动不限流');
+      }
+    }
+    /**
+     * 暴露热重建入口：改完 provider_types 后调 `app.reloadRateLimit()` 即生效，
+     * 不重启。计数桶刻意不清空（见 rate-limit.ts 头注释）。
+     */
+    app.decorate('reloadRateLimit', async () => {
+      const { loaded } = await loadRateLimitStrategies(options.database!);
+      limiter.load(loaded.map((l) => l.config));
+      return loaded.length;
+    });
+
+    /**
+     * 幂等缓存。**只在内存里**，进程退出即失效。
+     *
+     * 为什么不做成可持久化：D-14 硬禁止响应正文落库。
+     * 幂等重放需要正文，所以只能在内存 ------ 这是约束下的唯一解，
+     * 不是"暂未实现"。重启后同一空键会真的重新转发一次，
+     * 这个窗口（TTL 内）比"所有响应体永久躺在库里"的代价小得多。
+     */
+    const idemCache = options.idempotency ?? new IdempotencyCache({
+      ttlSeconds: 300,
+      maxEntries: 1000,
+    });
+
+    registerDataPlane(app, {
+      database: options.database,
+      ...(options.deliverImpl ? { deliverImpl: options.deliverImpl } : {}),
+      ...(options.openStreamImpl ? { openStreamImpl: options.openStreamImpl } : {}),
+      ...(options.strategy ? { strategy: options.strategy } : {}),
+      ...(options.breaker ? { breaker: options.breaker } : {}),
+      ...(options.quota ? { quota: options.quota } : {}),
+      limiter,
+      idempotency: idemCache,
+    });
+
+    /**
+     * Anthropic 协议入口（FR-08）。
+     *
+     * 与 OpenAI 入口**共用同一个 breaker 实例**：熔断状态是按
+     * `(key_pk, model)` 计的，同一个上游 Key 从两条协议入口打过去
+     * 是同一个故障域。各自一个实例会让"OpenAI 侧已熔断、
+     * Anthropic 侧还在打"，等于熔断白做。
+     */
+    registerAnthropicRoutes(app, {
+      database: options.database,
+      ...(options.deliverImpl ? { deliverImpl: options.deliverImpl } : {}),
+      ...(options.openStreamImpl ? { openStreamImpl: options.openStreamImpl } : {}),
+      ...(options.strategy ? { strategy: options.strategy } : {}),
+      ...(options.breaker ? { breaker: options.breaker } : {}),
+      ...(options.quota ? { quota: options.quota } : {}),
+      limiter,
+      idempotency: idemCache,
+    });
+  } else {
+    app.post('/v1/messages', (_req, reply) =>
+      reply.code(503).send(errorBody(
+        ERROR_CODES.STORAGE_UNAVAILABLE,
+        'database not configured; anthropic plane unavailable',
+        traceIdFor(_req),
+      ))
+    );
+    app.post('/v1/chat/completions', (_req, reply) =>
+      reply.code(503).send(errorBody(
+        ERROR_CODES.STORAGE_UNAVAILABLE,
+        'database not configured; data plane unavailable',
+        traceIdFor(_req),
+      ))
+    );
+    /**
+     * 无库时仍提供插件**只读列表**。
+     *
+     * 它读的是内存 registry，不需要数据库 ——
+     * 而"我装了哪些插件、它们要读什么"恰恰是无库时唯一还能回答的问题。
+     * 启停用需要写库（要建账户），所以那些端点在这条分支里确实不可用。
+     */
+    app.get('/api/v1/admin/plugins', () => ({ data: registry.summaries() }));
+  }
+
+  /**
+   * 管理面 · 配置域（M1）：供应商 / Key / 别名 / 绑定 / 客户端 Key / 供应商类型。
+   *
+   * 无库时不注册，改由统一的 503 兜底回答，原因见 BuildAppOptions.database 的注释。
+   */
+  if (options.database) {
+    registerAdminRoutes(app, options.database);
+    registerObservabilityRoutes(app, options.database, options.retention);
+    registerPortabilityRoutes(app, options.database);
+    registerCatalogRoutes(app, {
+      database: options.database,
+      ...(options.catalogFetchImpl ? { fetchImpl: options.catalogFetchImpl } : {}),
+    });
+    registerPluginRoutes(app, {
+      database: options.database,
+      registry,
+      ...(options.pluginHomeDir ? { homeDir: options.pluginHomeDir } : {}),
+    });
+  } else {
+    // 兜底放在最后注册：有库时真实路由优先，无库时明确说"没配库"而不是 404
+    app.all('/api/v1/admin/*', (_req, reply) =>
+      reply.code(503).send(errorBody(
+        ERROR_CODES.STORAGE_UNAVAILABLE,
+        'database not configured; admin API unavailable',
+        traceIdFor(_req),
+      ))
+    );
+  }
+
+  return app;
+}

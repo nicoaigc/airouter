@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方向 A · 驾驶舱 — AIRouter</title>
+<style>
+/* ============================================================
+   方向 A · 驾驶舱（Cockpit）
+   ------------------------------------------------------------
+   核心主张：这不是「管理后台」，是一台正在运行的机器。
+   因此：没有侧栏导航、没有卡片、没有 <table>。
+   屏幕被切成四个连续区域，靠留白与发丝线分隔，不靠边框。
+   数字是唯一的主角，标签永远是它下面的小字。
+   ============================================================ */
+:root{
+  --ink:#07090D;
+  --ink-2:#0B0E14;
+  --ink-3:#101419;
+  --hair:#1A1F27;
+  --hair-2:#262D38;
+  --fg:#F0F4FA;
+  --fg-2:#98A4B4;
+  --fg-3:#5F6B7C;
+  --fg-4:#404A57;
+  --live:#5EEAD4;      /* 唯一的高亮：活着 */
+  --hot:#FF7A6B;       /* 危险 */
+  --warm:#FFC24B;      /* 将尽 */
+  --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+  --ui:Inter,system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--ink); color:var(--fg);
+  font-family:var(--ui); font-size:13px; line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+  font-variant-numeric:tabular-nums;
+  display:flex; flex-direction:column; overflow:hidden;
+}
+::selection{background:#5EEAD433}
+
+/* ---------- 顶栏：不是标题栏，是仪表读数条 ---------- */
+.vitals{
+  display:flex; align-items:stretch;
+  border-bottom:1px solid var(--hair);
+  background:var(--ink-2);
+  flex:0 0 auto;
+  height:64px;
+}
+.vitals .brand{
+  display:flex; align-items:center; gap:9px;
+  padding:0 20px 0 18px;
+  border-right:1px solid var(--hair);
+  flex:0 0 auto;
+}
+.vitals .brand .pulse{
+  width:6px;height:6px;border-radius:50%;
+  background:var(--live);
+  box-shadow:0 0 0 0 #5EEAD466;
+  animation:beat 2.4s ease-out infinite;
+}
+@keyframes beat{
+  0%{box-shadow:0 0 0 0 #5EEAD666}
+  70%{box-shadow:0 0 0 7px #5EEAD400}
+  100%{box-shadow:0 0 0 0 #5EEAD400}
+}
+.vitals .brand b{font-size:13px;font-weight:600;letter-spacing:-.01em}
+.vitals .brand span{font-size:10px;color:var(--fg-4);font-family:var(--mono)}
+
+/* 读数单元：数字大、标签极小，横向用发丝线切开 */
+.read{
+  display:flex; flex-direction:column; justify-content:center;
+  padding:0 22px;
+  border-right:1px solid var(--hair);
+  min-width:112px;
+}
+.read .k{
+  font-size:9.5px; letter-spacing:.11em; text-transform:uppercase;
+  color:var(--fg-4); font-weight:500; margin-bottom:3px;
+}
+.read .v{
+  font-size:19px; font-weight:600; letter-spacing:-.03em;
+  line-height:1;
+}
+.read .v small{font-size:10px;font-weight:400;color:var(--fg-3);margin-left:2px;letter-spacing:0}
+.read.hot .v{color:var(--hot)}
+
+.vitals .spacer{flex:1}
+.vitals .clock{
+  display:flex;align-items:center;gap:6px;
+  padding:0 18px; font-family:var(--mono); font-size:10.5px; color:var(--fg-3);
+  border-left:1px solid var(--hair);
+}
+
+/* ---------- 主体四区 ---------- */
+.body{display:flex;flex:1;min-height:0}
+
+/* 左：账户健康轨（窄，纯列表，无卡片） */
+.rail{
+  width:232px;flex:0 0 232px;
+  border-right:1px solid var(--hair);
+  background:var(--ink-2);
+  display:flex;flex-direction:column;
+  overflow-y:auto;
+}
+.rail .rh{
+  padding:14px 16px 8px;
+  font-size:9.5px;letter-spacing:.11em;text-transform:uppercase;
+  color:var(--fg-4);font-weight:500;
+  display:flex;align-items:center;
+}
+.rail .rh .n{margin-left:auto;font-family:var(--mono);letter-spacing:0;color:var(--fg-3)}
+
+.acct{
+  padding:11px 16px;
+  border-bottom:1px solid var(--hair);
+  cursor:pointer;position:relative;
+  transition:background .12s;
+}
+.acct:hover{background:var(--ink-3)}
+.acct.on{background:var(--ink-3)}
+.acct.on::before{
+  content:'';position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--live);
+}
+.acct.dead::before{background:var(--hot)}
+.acct .row1{display:flex;align-items:center;gap:7px;margin-bottom:5px}
+.acct .nm{font-size:12.5px;font-weight:500;letter-spacing:-.005em;flex:1;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct .st{width:5px;height:5px;border-radius:50%;flex:0 0 5px}
+.acct .st.ok{background:var(--live)}
+.acct .st.warn{background:var(--warm)}
+.acct .st.bad{background:var(--hot)}
+.acct .meta{
+  display:flex;align-items:center;gap:8px;
+  font-family:var(--mono);font-size:10px;color:var(--fg-4);
+}
+/* 配额：极细的一条，2px，只表达比例 */
+.acct .q{height:2px;background:var(--hair-2);margin-top:7px;border-radius:2px;overflow:hidden}
+.acct .q i{display:block;height:100%;background:var(--fg-4);border-radius:2px}
+.acct .q i.warn{background:var(--warm)}
+.acct .q i.bad{background:var(--hot)}
+.acct.dead .nm{color:var(--fg-2)}
+.acct .badge-hot{
+  font-size:9px;font-family:var(--mono);letter-spacing:.04em;
+  color:var(--hot);border:1px solid #FF7A6B4D;border-radius:3px;
+  padding:0 4px;line-height:1.6;
+}
+
+/* 中：实时流。不是表格，是「事件流」 */
+.stream{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--ink)}
+.sh{
+  display:flex;align-items:center;gap:10px;
+  padding:11px 18px;border-bottom:1px solid var(--hair);
+  flex:0 0 auto;
+}
+.sh .t{font-size:12px;font-weight:600;letter-spacing:-.005em}
+.sh .c{font-family:var(--mono);font-size:10px;color:var(--fg-4)}
+.sh .spacer{flex:1}
+.filter{
+  display:flex;gap:1px;
+  border:1px solid var(--hair-2);border-radius:5px;overflow:hidden;
+}
+.filter button{
+  padding:3px 9px;font-size:10.5px;color:var(--fg-3);background:transparent;border:0;cursor:pointer;
+  font-family:var(--mono);
+}
+.filter button+button{border-left:1px solid var(--hair-2)}
+.filter button.on{background:var(--hair-2);color:var(--fg)}
+.filter button:hover:not(.on){background:var(--ink-3);color:var(--fg-2)}
+
+.feed{flex:1;overflow-y:auto;padding-bottom:8px}
+.ev{
+  display:grid;
+  grid-template-columns:52px 20px 1fr 74px 64px;
+  align-items:center;gap:10px;
+  padding:7px 18px;
+  font-size:11.5px;
+  border-bottom:1px solid #12161C;
+  cursor:pointer;
+  transition:background .1s;
+}
+.ev:hover{background:var(--ink-3)}
+.ev.on{background:var(--ink-3)}
+.ev.err{background:#170F11}
+.ev.err:hover{background:#1D1215}
+.ev .tm{font-family:var(--mono);font-size:10px;color:var(--fg-4)}
+.ev .dot{width:4px;height:4px;border-radius:50%;justify-self:center}
+.ev.ok .dot{background:var(--live)}
+.ev.err .dot{background:var(--hot)}
+.ev.warn .dot{background:var(--warm)}
+.ev .main{min-width:0;display:flex;align-items:baseline;gap:8px;overflow:hidden}
+.ev .alias{font-family:var(--mono);font-size:11px;color:var(--fg);white-space:nowrap}
+.ev .arrow{color:var(--fg-4);font-size:9px}
+.ev .real{font-size:10.5px;color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ev .tok{font-family:var(--mono);font-size:10px;color:var(--fg-3);text-align:right}
+.ev .lat{font-family:var(--mono);font-size:10px;color:var(--fg-4);text-align:right}
+.ev .lat.slow{color:var(--warm)}
+.ev .flow{
+  font-size:9px;font-family:var(--mono);color:var(--fg-4);
+  border:1px solid var(--hair-2);border-radius:2px;padding:0 3px;line-height:1.5;
+}
+
+/* 右：检视器（默认空，选中后填入；空态本身是设计的一部分） */
+.inspect{
+  width:340px;flex:0 0 340px;
+  border-left:1px solid var(--hair);
+  background:var(--ink-2);
+  display:flex;flex-direction:column;
+  overflow:hidden;
+}
+.ih{
+  display:flex;align-items:center;gap:8px;
+  padding:13px 16px;border-bottom:1px solid var(--hair);
+  flex:0 0 auto;
+}
+.ih .t{font-size:11.5px;font-weight:600}
+.ih .id{font-family:var(--mono);font-size:9.5px;color:var(--fg-4)}
+.ib{flex:1;overflow-y:auto;padding:16px}
+
+/* 空态：一句话说清「这里会发生什么」，不是「暂无数据」 */
+.inspect .blank{
+  height:100%;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:10px;
+  text-align:center;padding:0 30px;
+}
+.inspect .blank .g{
+  width:36px;height:36px;border-radius:50%;
+  border:1px dashed var(--hair-2);
+  display:flex;align-items:center;justify-content:center;
+  color:var(--fg-4);font-size:14px;
+}
+.inspect .blank p{font-size:11px;color:var(--fg-4);line-height:1.7}
+
+/* 检视器内部：键值用发丝线分隔，不用表 */
+.spec{display:flex;flex-direction:column;gap:0}
+.spec .r{
+  display:flex;align-items:baseline;gap:10px;
+  padding:8px 0;border-bottom:1px solid var(--hair);
+  font-size:11.5px;
+}
+.spec .r:last-child{border-bottom:0}
+.spec .r dt{width:82px;flex:0 0 82px;color:var(--fg-4);font-size:10.5px}
+.spec .r dd{flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;color:var(--fg-2);word-break:break-all}
+
+/* 链路：纵向时间轴，是「检视器」里最有信息量的部分 */
+.chain{margin-top:18px}
+.chain .ct{
+  font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--fg-4);margin-bottom:9px;font-weight:500;
+}
+.chain .step{
+  display:flex;gap:9px;padding:5px 0;position:relative;
+}
+.chain .step::before{
+  content:'';position:absolute;left:2.5px;top:14px;bottom:-5px;width:1px;background:var(--hair-2);
+}
+.chain .step:last-child::before{display:none}
+.chain .step .d{
+  width:6px;height:6px;border-radius:50%;flex:0 0 6px;margin-top:5px;
+  background:var(--hair-2);position:relative;z-index:1;
+}
+.chain .step.ok .d{background:var(--live)}
+.chain .step.bad .d{background:var(--hot)}
+.chain .step .b{flex:1;min-width:0}
+.chain .step .n{
+  font-family:var(--mono);font-size:9.5px;color:var(--fg-3);
+  letter-spacing:.02em;
+}
+.chain .step .x{font-size:10.5px;color:var(--fg-2);margin-top:1px}
+
+/* 底部状态行：像 IDE，给键盘入口，也是「这是一台机器」的语气 */
+.status{
+  height:26px;flex:0 0 26px;
+  display:flex;align-items:center;gap:16px;
+  padding:0 14px;
+  border-top:1px solid var(--hair);
+  background:var(--ink-2);
+  font-family:var(--mono);font-size:10px;color:var(--fg-4);
+}
+.status .seg{display:flex;align-items:center;gap:5px}
+.status .seg b{color:var(--fg-3);font-weight:400}
+.status .spacer{flex:1}
+.kbd{
+  border:1px solid var(--hair-2);border-radius:3px;
+  padding:0 4px;line-height:1.5;font-size:9px;color:var(--fg-3);
+}
+</style>
+</head>
+<body>
+
+<!-- 顶栏 = 读数条，不是标题栏 -->
+<div class="vitals">
+  <div class="brand">
+    <span class="pulse"></span>
+    <b>AIRouter</b>
+    <span>127.0.0.1:39000</span>
+  </div>
+
+  <div class="read">
+    <div class="k">请求 / 24h</div>
+    <div class="v">1,482</div>
+  </div>
+  <div class="read">
+    <div class="k">成功率</div>
+    <div class="v">99.1<small>%</small></div>
+  </div>
+  <div class="read">
+    <div class="k">Token</div>
+    <div class="v">2.31<small>M</small></div>
+  </div>
+  <div class="read">
+    <div class="k">首字节 P95</div>
+    <div class="v">1.86<small>s</small></div>
+  </div>
+  <div class="read hot">
+    <div class="k">熔断</div>
+    <div class="v">1</div>
+  </div>
+
+  <div class="spacer"></div>
+  <div class="clock">
+    <span style="color:var(--live)">●</span>
+    <span>LIVE</span>
+    <span style="color:var(--fg-4)">·</span>
+    <span>12:41:08</span>
+  </div>
+</div>
+
+<div class="body">
+
+  <!-- 左：账户健康轨 -->
+  <div class="rail">
+    <div class="rh">账户 <span class="n">3 / 4 活跃</span></div>
+
+    <div class="acct on">
+      <div class="row1">
+        <span class="st ok"></span>
+        <span class="nm">modelscope-prod</span>
+      </div>
+      <div class="meta">
+        <span>2 keys</span><span style="color:var(--hair-2)">|</span>
+        <span>1,116 req</span><span style="color:var(--hair-2)">|</span>
+        <span>99.7%</span>
+      </div>
+      <div class="q"><i style="width:11%"></i></div>
+    </div>
+
+    <div class="acct dead">
+      <div class="row1">
+        <span class="st bad"></span>
+        <span class="nm">sensetime-cn</span>
+        <span class="badge-hot">熔断 5m</span>
+      </div>
+      <div class="meta">
+        <span>2 keys</span><span style="color:var(--hair-2)">|</span>
+        <span>443 req</span><span style="color:var(--hair-2)">|</span>
+        <span>91.5%</span>
+      </div>
+      <div class="q"><i class="warn" style="width:91%"></i></div>
+    </div>
+
+    <div class="acct">
+      <div class="row1">
+        <span class="st ok"></span>
+        <span class="nm">moyi-ark</span>
+      </div>
+      <div class="meta">
+        <span>1 key</span><span style="color:var(--hair-2)">|</span>
+        <span>—</span><span style="color:var(--hair-2)">|</span>
+        <span>已停用</span>
+      </div>
+      <div class="q"><i style="width:0%"></i></div>
+    </div>
+
+    <div class="acct">
+      <div class="row1">
+        <span class="st ok"></span>
+        <span class="nm">cursor-subscription</span>
+      </div>
+      <div class="meta">
+        <span>插件</span><span style="color:var(--hair-2)">|</span>
+        <span>—</span><span style="color:var(--hair-2)">|</span>
+        <span>无额度信息</span>
+      </div>
+      <div class="q"><i style="width:0%"></i></div>
+    </div>
+
+    <div class="rh" style="margin-top:6px">别名 <span class="n">3</span></div>
+    <div class="acct">
+      <div class="row1"><span class="nm" style="font-family:var(--mono);font-size:11px">deepseekV4Flash</span></div>
+      <div class="meta"><span>2 候选</span><span style="color:var(--hair-2)">|</span><span>1,218 req</span></div>
+    </div>
+    <div class="acct">
+      <div class="row1"><span class="nm" style="font-family:var(--mono);font-size:11px">sense</span></div>
+      <div class="meta"><span>2 候选</span><span style="color:var(--hair-2)">|</span><span>223 req</span></div>
+    </div>
+    <div class="acct">
+      <div class="row1"><span class="nm" style="font-family:var(--mono);font-size:11px">Ling3Flash</span></div>
+      <div class="meta"><span>1 候选</span><span style="color:var(--hair-2)">|</span><span>41 req</span></div>
+    </div>
+  </div>
+
+  <!-- 中：实时流 -->
+  <div class="stream">
+    <div class="sh">
+      <span class="t">实时请求</span>
+      <span class="c">a1c9f3e2 起</span>
+      <span class="spacer"></span>
+      <div class="filter">
+        <button class="on">全部 1482</button>
+        <button>错误 13</button>
+        <button>慢 4</button>
+      </div>
+    </div>
+
+    <div class="feed" id="feed"></div>
+  </div>
+
+  <!-- 右：检视器 -->
+  <div class="inspect">
+    <div class="ih">
+      <span class="t" id="iTitle">检视器</span>
+      <span class="id" id="iId"></span>
+    </div>
+    <div class="ib" id="inspectBody">
+      <div class="blank">
+        <div class="g">↖</div>
+        <p>点左侧任意一条请求<br>这里显示它的完整链路</p>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- 底部状态行 -->
+<div class="status">
+  <div class="seg"><b>池</b> 3 活跃 / 1 熔断</div>
+  <div class="seg"><b>日配额</b> 13,355 / 15,000</div>
+  <div class="spacer"></div>
+  <div class="seg"><span class="kbd">⌘K</span> 跳转</div>
+  <div class="seg"><span class="kbd">↑↓</span> 选择</div>
+  <div class="seg"><span class="kbd">Esc</span> 关闭检视器</div>
+</div>
+
+<script>
+const DATA = [
+  { t:'12:41:08', alias:'deepseekV4Flash', real:'DeepSeek-V4-Flash', acc:'modelscope-prod', code:200, tok:'1.2k → 908', lat:'3.8s', flow:'stream' },
+  { t:'12:40:55', alias:'deepseekV4Flash', real:'DeepSeek-V4-Flash', acc:'modelscope-prod', code:200, tok:'2.0k → 1.4k', lat:'4.2s', flow:'stream' },
+  { t:'12:40:31', alias:'sense', real:'SenseChat-5', acc:'sensetime-cn', code:200, tok:'— → —', lat:'2.1s', flow:'stream' },
+  { t:'12:40:02', alias:'deepseekV4Flash', real:'deepseek-v4-flash', acc:'sensetime-cn', code:200, tok:'856 → 402', lat:'1.4s', flow:'json' },
+  { t:'12:39:47', alias:'deepseekV4Flash', real:'DeepSeek-V4-Flash', acc:'modelscope-prod', code:200, tok:'640 → 1.1k', lat:'5.1s', flow:'stream' },
+  { t:'12:39:02', alias:'sense', real:'cursor-gpt-4o', acc:'cursor-sub', code:429, tok:'— → —', lat:'0.3s', flow:'stream' },
+  { t:'12:38:40', alias:'Ling3Flash', real:'ling-3-flash', acc:'moyi-ark', code:503, tok:'— → —', lat:'5.0s', flow:'json' },
+  { t:'12:38:11', alias:'deepseekV4Flash', real:'DeepSeek-V4-Flash', acc:'modelscope-prod', code:200, tok:'1.8k → 2.2k', lat:'6.4s', flow:'stream' },
+  { t:'12:37:55', alias:'sense', real:'SenseChat-5', acc:'sensetime-cn', code:200, tok:'412 → 288', lat:'1.8s', flow:'stream' },
+  { t:'12:37:20', alias:'deepseekV4Flash', real:'DeepSeek-V4-Flash', acc:'modelscope-prod', code:200, tok:'980 → 640', lat:'2.9s', flow:'stream' },
+];
+
+const feed = document.getElementById('feed');
+const iBody = document.getElementById('inspectBody');
+const iTitle = document.getElementById('iTitle');
+const iId = document.getElementById('iId');
+
+feed.innerHTML = DATA.map((r, i) => {
+  const bad = r.code >= 400;
+  const slow = parseFloat(r.lat) >= 5;
+  return `<div class="ev ${bad ? 'err' : slow ? 'warn' : 'ok'} ${i === 0 ? 'on' : ''}" data-i="${i}">
+    <span class="tm">${r.t}</span>
+    <span class="dot"></span>
+    <span class="main">
+      <span class="alias">${r.alias}</span>
+      <span class="arrow">→</span>
+      <span class="real">${r.real}</span>
+      ${r.flow === 'stream' ? '<span class="flow">SSE</span>' : ''}
+    </span>
+    <span class="tok">${r.tok}</span>
+    <span class="lat ${slow ? 'slow' : ''}">${r.lat}</span>
+  </div>`;
+}).join('');
+
+function inspect(i) {
+  const r = DATA[i];
+  const bad = r.code >= 400;
+  iTitle.textContent = bad ? '失败请求' : '请求详情';
+  iId.textContent = `#${String(i + 1).padStart(4, '0')}`;
+
+  const chain = [
+    ['ok', 'RECEIVED', '收到请求'],
+    ['ok', 'BOUNDARY', '本机边界通过 · Host 匹配'],
+    ['ok', 'KEY_OK', '客户端 Key 校验通过'],
+    ['ok', 'ROUTED', `别名 ${r.alias} → ${r.real}`],
+    ...(bad ? [['bad', 'UPSTREAM', `上游 ${r.code}`]] : []),
+    [bad ? 'bad' : 'ok', bad ? 'FAILED' : 'FIRST_CHUNK', bad ? '终态记 1 条日志' : '首字节已返回'],
+  ];
+
+  iBody.innerHTML = `
+    <dl class="spec">
+      <div class="r"><dt>状态</dt><dd style="color:${bad ? 'var(--hot)' : 'var(--live)'}">HTTP ${r.code}</dd></div>
+      <div class="r"><dt>模型</dt><dd>${r.real}</dd></div>
+      <div class="r"><dt>账户</dt><dd>${r.acc}</dd></div>
+      <div class="r"><dt>Token</dt><dd>${r.tok}</dd></div>
+      <div class="r"><dt>耗时</dt><dd>${r.lat}</dd></div>
+      <div class="r"><dt>协议</dt><dd>${r.flow === 'stream' ? 'SSE 流式' : 'JSON'}</dd></div>
+      <div class="r"><dt>用量口径</dt><dd>${r.tok === '— → —' ? 'unknown · 不计量' : 'native · 精确'}</dd></div>
+    </dl>
+
+    <div class="chain">
+      <div class="ct">链路</div>
+      ${chain.map(([k, n, x]) => `<div class="step ${k}">
+        <span class="d"></span>
+        <span class="b"><span class="n">${n}</span><div class="x">${x}</div></span>
+      </div>`).join('')}
+    </div>
+
+    <div class="chain">
+      <div class="ct">正文</div>
+      <div style="font-size:10.5px;color:var(--fg-3);line-height:1.75">
+        请求与响应正文<strong style="color:var(--fg-2)">不落库</strong>。
+        只保留整数画像：12 条消息 · 单条最大 4.0 KB · 无图片 · 无工具定义。
+      </div>
+    </div>`;
+}
+
+feed.addEventListener('click', (e) => {
+  const el = e.target.closest('.ev');
+  if (!el) return;
+  feed.querySelectorAll('.ev').forEach((x) => x.classList.remove('on'));
+  el.classList.add('on');
+  inspect(+el.dataset.i);
+});
+
+inspect(0);
+
+// 时钟
+let sec = 8;
+setInterval(() => {
+  sec = (sec + 1) % 60;
+  document.querySelector('.clock span:last-child').textContent = `12:41:${String(sec).padStart(2, '0')}`;
+}, 1000);
+</script>
+</body>
+</html>

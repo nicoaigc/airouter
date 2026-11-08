@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设计方向对照 — AIRouter</title>
+<style>
+:root{
+  --ink:#08090C;--ink2:#0D0F14;--ink3:#12151B;
+  --rule:#1E222A;--rule2:#2A3038;
+  --fg:#EFF3F9;--fg2:#9BA6B6;--fg3:#606B7B;--fg4:#424B58;
+  --a:#5EEAD4;--b:#E8823C;--c:#C0392B;
+  --ui:Inter,system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;
+  --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  background:var(--ink);color:var(--fg);
+  font-family:var(--ui);font-size:13px;line-height:1.6;
+  -webkit-font-smoothing:antialiased;
+  padding:56px 40px 80px;overflow-y:auto;
+}
+.wrap{max-width:1180px;margin:0 auto}
+
+.head{margin-bottom:44px;padding-bottom:24px;border-bottom:1px solid var(--rule)}
+.head .eyebrow{
+  font-family:var(--mono);font-size:10px;letter-spacing:.16em;
+  text-transform:uppercase;color:var(--fg4);margin-bottom:14px;
+}
+.head h1{font-size:32px;font-weight:600;letter-spacing:-.035em;line-height:1.2;margin-bottom:12px}
+.head p{font-size:14px;color:var(--fg2);max-width:74ch;line-height:1.75}
+
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-bottom:52px}
+.card{
+  background:var(--ink2);border:1px solid var(--rule);border-radius:12px;
+  overflow:hidden;display:flex;flex-direction:column;
+  transition:border-color .18s,transform .18s;
+}
+.card:hover{border-color:var(--rule2);transform:translateY(-2px)}
+.card .preview{
+  height:170px;position:relative;overflow:hidden;
+  border-bottom:1px solid var(--rule);
+}
+/* 三个缩略线框：用纯 CSS 画出各方向的骨架差异 */
+.wf{position:absolute;inset:14px;display:flex;flex-direction:column;gap:3px}
+
+/* A：顶栏读数 + 三栏 */
+.wf-a .top{height:14px;background:#191F28;border-radius:2px;display:flex;gap:2px;padding:2px}
+.wf-a .top i{flex:1;background:#252E3A;border-radius:1px}
+.wf-a .top i:first-child{flex:0 0 22%}
+.wf-a .mid{flex:1;display:flex;gap:3px}
+.wf-a .mid .l{width:22%;background:#141A22;border-radius:2px;display:flex;flex-direction:column;gap:2px;padding:3px}
+.wf-a .mid .l i{height:6px;background:#1E2733;border-radius:1px}
+.wf-a .mid .c{flex:1;background:#0E1218;border-radius:2px;display:flex;flex-direction:column;gap:2px;padding:3px}
+.wf-a .mid .c i{height:4px;background:#1A222C;border-radius:1px}
+.wf-a .mid .r{width:30%;background:#141A22;border-radius:2px}
+
+/* B：窄轴 + 三块大砖 */
+.wf-b{flex-direction:row;gap:3px}
+.wf-b .spine{width:10%;background:#1E1A14;border-radius:2px}
+.wf-b .main{flex:1;display:flex;flex-direction:column;gap:3px}
+.wf-b .hd{height:20px;background:#241E17;border-radius:2px}
+.wf-b .slabs{height:34px;display:flex;gap:2px}
+.wf-b .slabs i{flex:1;border-radius:2px;background:#2A2219}
+.wf-b .slabs i:nth-child(1){background:#3A1F1F}
+.wf-b .slabs i:nth-child(2){background:#3A2E14}
+.wf-b .slabs i:nth-child(3){background:#173026}
+.wf-b .two{flex:1;display:flex;gap:2px}
+.wf-b .two i{flex:1;background:#1A1611;border-radius:2px}
+
+/* C：报头 + 头条 + 五数字 + 两栏 */
+.wf-c{gap:4px}
+.wf-c .mast{height:12px;background:#D8D1C5;border-radius:1px}
+.wf-c .lede{height:26px;background:#EFEAE1;border-radius:1px;display:flex;gap:3px;padding:3px}
+.wf-c .lede i:first-child{flex:1;background:#B8AFA0;border-radius:1px}
+.wf-c .lede i:last-child{width:22%;background:#C0392B;border-radius:1px}
+.wf-c .figs{height:16px;display:flex;gap:1px}
+.wf-c .figs i{flex:1;background:#E5DFD5;border-radius:1px}
+.wf-c .cols{flex:1;display:flex;gap:3px}
+.wf-c .cols i{flex:1;background:#EFEAE1;border-radius:1px}
+
+.card .body{padding:18px 20px 20px;flex:1;display:flex;flex-direction:column}
+.card .tag{
+  font-family:var(--mono);font-size:9px;letter-spacing:.12em;text-transform:uppercase;
+  margin-bottom:8px;display:flex;align-items:center;gap:7px;
+}
+.card .tag .d{width:6px;height:6px;border-radius:50%}
+.card.a .tag{color:var(--a)}.card.a .tag .d{background:var(--a)}
+.card.b .tag{color:var(--b)}.card.b .tag .d{background:var(--b)}
+.card.c .tag{color:var(--c)}.card.c .tag .d{background:var(--c)}
+.card h2{font-size:17px;font-weight:600;letter-spacing:-.02em;margin-bottom:8px}
+.card .claim{font-size:12.5px;color:var(--fg2);line-height:1.7;margin-bottom:14px;flex:1}
+.card .meta{
+  font-family:var(--mono);font-size:10px;color:var(--fg4);
+  padding-top:12px;border-top:1px solid var(--rule);line-height:1.9;
+}
+.card .meta b{color:var(--fg3);font-weight:400}
+.card a{
+  display:block;margin-top:14px;text-align:center;
+  padding:9px;border-radius:7px;font-size:12px;font-weight:500;
+  text-decoration:none;border:1px solid var(--rule2);
+  color:var(--fg);background:var(--ink3);
+  transition:background .15s,border-color .15s;
+}
+.card a:hover{background:#1A1F27;border-color:#3A4250}
+
+/* 对照表 */
+.compare{width:100%;border-collapse:collapse;font-size:12.5px;margin-bottom:44px}
+.compare th{
+  text-align:left;font-weight:500;font-size:10px;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--fg4);padding:10px 14px;border-bottom:1px solid var(--rule);
+}
+.compare td{padding:13px 14px;border-bottom:1px solid var(--rule);vertical-align:top;line-height:1.65}
+.compare td:first-child{color:var(--fg3);font-size:11.5px;width:150px}
+.compare .ca{color:var(--a)}.compare .cb{color:var(--b)}.compare .cc{color:var(--c)}
+.compare tr:last-child td{border-bottom:0}
+
+.note{
+  background:var(--ink2);border:1px solid var(--rule);border-left:2px solid var(--fg4);
+  border-radius:8px;padding:18px 22px;font-size:12.5px;color:var(--fg2);line-height:1.8;
+}
+.note b{color:var(--fg)}
+.note .h{
+  font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;
+  color:var(--fg4);margin-bottom:9px;
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="head">
+    <div class="eyebrow">AIRouter · 设计方向探索</div>
+    <h1>三个方向，同一份数据，三种不同的「这是什么」</h1>
+    <p>
+      之前两次我都困在产品原型那套容器里：侧栏 + 顶栏 + 卡片网格 + 表格。
+      那不是设计，是把一个管理后台整理干净。这一次不给方案，给三个**互斥的判断**——
+      它们对「这个产品是什么」给出了不同的答案。选一个方向，再谈细节。
+    </p>
+  </div>
+
+  <div class="cards">
+    <div class="card a">
+      <div class="preview">
+        <div class="wf wf-a">
+          <div class="top"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="mid">
+            <div class="l"><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="c"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="r"></div>
+          </div>
+        </div>
+      </div>
+      <div class="body">
+        <div class="tag"><span class="d"></span>方向 A</div>
+        <h2>驾驶舱</h2>
+        <div class="claim">
+          它是一台**正在运行的机器**，不是一个后台。
+          没有卡片、没有表格：左轨看账户，中间是实时事件流，右侧是检视器（像 IDE）。
+          数字在顶栏，标签永远是小字。
+        </div>
+        <div class="meta">
+          <b>骨架</b> 四区连续 · 零卡片<br>
+          <b>语气</b> 监控室 / 值班台<br>
+          <b>最强处</b> 实时性与「摸得到」的反馈
+        </div>
+        <a href="./A-cockpit.html">打开方向 A →</a>
+      </div>
+    </div>
+
+    <div class="card b">
+      <div class="preview">
+        <div class="wf wf-b">
+          <div class="spine"></div>
+          <div class="main">
+            <div class="hd"></div>
+            <div class="slabs"><i></i><i></i><i></i></div>
+            <div class="two"><i></i><i></i></div>
+          </div>
+        </div>
+      </div>
+      <div class="body">
+        <div class="tag"><span class="d"></span>方向 B</div>
+        <h2>仪表</h2>
+        <div class="claim">
+          它是一块**挂在墙上的仪表盘**。暖深灰纸面，不是纯黑。
+          一屏只有三块大砖 + 两栏，其余全部推到二级。
+          大字直接写在墙上，52px 的「1/4 熔断」不需要任何解释。
+        </div>
+        <div class="meta">
+          <b>骨架</b> 窄轴 · 三砖 · 两栏<br>
+          <b>语气</b> 设备面板 / 工业<br>
+          <b>最强处</b> 三秒内知道「有没有事」
+        </div>
+        <a href="./B-instrument.html">打开方向 B →</a>
+      </div>
+    </div>
+
+    <div class="card c">
+      <div class="preview">
+        <div class="wf wf-c">
+          <div class="mast"></div>
+          <div class="lede"><i></i><i></i></div>
+          <div class="figs"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="cols"><i></i><i></i></div>
+        </div>
+      </div>
+      <div class="body">
+        <div class="tag"><span class="d"></span>方向 C</div>
+        <h2>电文</h2>
+        <div class="claim">
+          它是一份**排版精良的报表**。纸白、墨黑，全站只有一种颜色（故障红）。
+          不用卡片、不用阴影、不用圆角——分隔只靠横线与缩进。
+          信息密度很大，因为读者是开发者，不需要被哄。
+        </div>
+        <div class="meta">
+          <b>骨架</b> 报头 · 头条 · 五数字 · 两栏<br>
+          <b>语气</b> 印刷品 / 技术文档<br>
+          <b>最强处</b> 可读性、可打印、久看不累
+        </div>
+        <a href="./C-teletype.html">打开方向 C →</a>
+      </div>
+    </div>
+  </div>
+
+  <table class="compare">
+    <thead>
+      <tr>
+        <th>对照维度</th>
+        <th class="ca">A · 驾驶舱</th>
+        <th class="cb">B · 仪表</th>
+        <th class="cc">C · 电文</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>核心隐喻</td>
+        <td>正在跑的进程</td>
+        <td>墙上的设备</td>
+        <td>一份报告</td>
+      </tr>
+      <tr>
+        <td>首个问题</td>
+        <td>「刚刚发生了什么」</td>
+        <td>「现在有没有事」</td>
+        <td>「今天整体如何」</td>
+      </tr>
+      <tr>
+        <td>信息密度</td>
+        <td>高（事件流常驻）</td>
+        <td>低（一屏六件事）</td>
+        <td>中高（分段留白）</td>
+      </tr>
+      <tr>
+        <td>卡片 / 表格</td>
+        <td>0 卡片 · 0 表格</td>
+        <td>0 卡片 · 0 表格</td>
+        <td>0 卡片 · 0 表格（用排版替代）</td>
+      </tr>
+      <tr>
+        <td>导航形态</td>
+        <td>左侧账户轨（内容即导航）</td>
+        <td>64px 图标轴</td>
+        <td>顶部报头，无侧栏</td>
+      </tr>
+      <tr>
+        <td>颜色用量</td>
+        <td>1 高亮 + 2 语义</td>
+        <td>3 语义 + 1 品牌橙</td>
+        <td>99% 黑白 + 1 故障红</td>
+      </tr>
+      <tr>
+        <td>画布</td>
+        <td>冷黑 #07090D</td>
+        <td>暖深灰 #12100E</td>
+        <td>暖纸白 #FAF8F4</td>
+      </tr>
+      <tr>
+        <td>最适合</td>
+        <td>边跑边看，调试为主</td>
+        <td>开着不关，扫一眼就走</td>
+        <td>长文阅读、复盘、打印</td>
+      </tr>
+      <tr>
+        <td>最大风险</td>
+        <td>事件流多了会眼花</td>
+        <td>大砖占空间，二级页多</td>
+        <td>显得「不像能操作的东西」</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <div class="h">我倾向哪个，为什么</div>
+    <p>
+      <b>A · 驾驶舱</b>。理由不是它好看，而是它最贴合这个产品的**真实工作方式**：
+      单人网关的日常是「发起请求 → 看它有没有正常返回 → 出问题翻日志」。
+      A 把这个循环压到一屏：左侧选中账户，中间看流，右侧看这一条的链路。
+      它把「日志」从二级页面提到了主视野，这是 B 和 C 都没做到的。
+    </p>
+    <p style="margin-top:10px">
+      但 A 也有明确弱点：<b>它不适合「一周复盘」这类低频高价值的场景</b>，
+      那种场景 C 更好。所以真实的产品形态可能是 <b>A 为默认 + C 作为「导出/报告」视图</b>，
+      而不是三选一。这条要你来定，因为它是产品判断，不是设计判断。
+    </p>
+  </div>
+
+</div>
+</body>
+</html>

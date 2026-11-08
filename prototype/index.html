@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIRouter · 原型索引</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    /* ═══════════════════════════════════════════════════
+       Design Tokens — Cyberpunk Neon (Dark)
+       Refined: subtle glow, three-tier depth, scanlines
+       ═══════════════════════════════════════════════════ */
+    :root {
+      --bg: #0a0a0f;
+      --surface: #13131a;
+      --border: #1f1f2e;
+      --border-light: #2a2a3e;
+      --text: #e0e0e0;
+      --text-dim: #8888aa;
+      --text-mute: #555577;
+      --cyan: #00ffff;
+      --fuchsia: #ff00ff;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: 'JetBrains Mono', monospace;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    /* Scanline overlay */
+    body::after {
+      content: '';
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 9999;
+      background: repeating-linear-gradient(
+        0deg,
+        transparent,
+        transparent 2px,
+        rgba(0, 255, 255, 0.015) 2px,
+        rgba(0, 255, 255, 0.015) 4px
+      );
+    }
+
+    /* Status dot */
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      display: inline-block;
+      border-radius: 1px;
+    }
+    .status-dot.active {
+      background: var(--cyan);
+      box-shadow: 0 0 6px var(--cyan);
+      animation: pulse-dot 2s infinite;
+    }
+    .status-dot.inactive { background: var(--border-light); }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+
+    /* Neon glow on hover */
+    .neon-glow {
+      transition: box-shadow 0.3s;
+    }
+    .neon-glow:hover {
+      box-shadow: 0 0 15px rgba(0, 255, 255, 0.1), 0 0 30px rgba(255, 0, 255, 0.05);
+    }
+
+    /* Gradient text */
+    .gradient-neon {
+      background: linear-gradient(to right, var(--cyan), var(--fuchsia));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    /* Sparkline */
+    .sparkline {
+      transition: stroke 0.3s;
+    }
+
+    /* Chart styling */
+    .chart-label text, .chart-label {
+      font-family: 'JetBrains Mono', monospace;
+      fill: var(--text-mute);
+      font-size: 9px;
+    }
+    .chart-grid line {
+      stroke: var(--border);
+      stroke-width: 0.5;
+    }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: var(--border); }
+    ::-webkit-scrollbar-thumb { background: var(--border-light); }
+
+    /* Focus glow */
+    .glow-border:focus-within {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 2px rgba(0, 255, 255, 0.2);
+    }
+
+    /* Range input */
+    input[type="range"] { accent-color: var(--cyan); }
+    input[type="checkbox"] { accent-color: var(--cyan); }
+  </style>
+  <link rel="stylesheet" href="assets/proto.css" />
+</head>
+<body class="antialiased">
+
+  <div class="min-h-screen flex items-center justify-center px-6 py-12">
+    <div class="w-full max-w-5xl">
+
+      <div class="mb-10">
+        <div class="flex items-center gap-2 mb-3">
+          <span class="font-bold tracking-tight text-lg">
+            <span class="gradient-neon">AI</span><span class="text-[#e0e0e0]">Router</span>
+          </span>
+          <span class="text-[10px] px-1.5 py-0.5 rounded bg-[#00ffff]/10 text-[#00ffff] border border-[#00ffff]/20 font-mono">v0.4</span>
+        </div>
+        <h1 class="text-2xl font-bold text-[#e0e0e0] tracking-tight">交互原型 // Prototype</h1>
+        <p class="text-sm text-[#8888aa] mt-2">12 页 · 像素级复刻原项目 demo 的 DOM 与 Tailwind 类名，仅替换业务内容</p>
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 mt-4 text-xs text-[#555577]">
+          <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-sm bg-[#00ffff]"></span>侧栏可互相跳转</span>
+          <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-sm bg-[#ff00ff]"></span>抽屉 / 弹窗 / 吐司全部可用</span>
+          <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-sm bg-[#4ade80]"></span>键盘可达（Tab / Enter / Esc）</span>
+          <span>骨架类名与原 demo 一致（<code class="font-mono text-[#8888aa]">pnpm check:clone</code>）</span>
+          <span>交互经真浏览器校验（<code class="font-mono text-[#8888aa]">pnpm check:interaction</code>）</span>
+        </div>
+        <div class="mt-4 rounded-lg border border-[#00ffff]/20 bg-[#00ffff]/5 px-4 py-3">
+          <p class="text-xs text-[#8888aa] leading-relaxed">
+            <span class="text-[#00ffff]">// 怎么试</span>
+            每页都能直接点：切 Tab、拖动排序、开抽屉、筛选日志、发送消息、授权插件。
+            写操作只在内存生效，<span class="text-[#e0e0e0]">刷新即还原</span>（右下角 ↺ 可手动重置）。
+          </p>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+      <a href="p1-guide.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P1</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">使用指南 <span class="text-[#555577] font-mono text-xs">// Guide</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">五 Tab 接入文档 · 双协议路径差异</p>
+      </a>
+      <a href="p2-dashboard.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P2</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">用量分析 <span class="text-[#555577] font-mono text-xs">// Monitor</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">首屏给结论 · 趋势与缓存 · 模型状态表</p>
+      </a>
+      <a href="p3-suppliers.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P3</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">供应商管理 <span class="text-[#555577] font-mono text-xs">// Suppliers</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">熔断红标 · 配额余量 · 双协议地址</p>
+      </a>
+      <a href="p4-provider-types.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P4</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">供应商类型 <span class="text-[#555577] font-mono text-xs">// Provider Types</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">限流策略 · 6 个 header 名可配 · 目录刷新</p>
+      </a>
+      <a href="p5-routing.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P5</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">智能路由 <span class="text-[#555577] font-mono text-xs">// Routing</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">别名 · 拖动排序 · 候选展开数</p>
+      </a>
+      <a href="p6-logs.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P6</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">请求日志 <span class="text-[#555577] font-mono text-xs">// Logs</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">三条件筛选 · 10 列 · 分页</p>
+      </a>
+      <a href="p7-alerts.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P7</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">告警 <span class="text-[#555577] font-mono text-xs">// Alerts</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">级别筛选 · 跳转对应页</p>
+      </a>
+      <a href="p8-api-keys.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P8</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">API Keys <span class="text-[#555577] font-mono text-xs">// Keys</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">创建时仅一次明文 · 三直达入口</p>
+      </a>
+      <a href="p9-config.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P9</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">系统配置 <span class="text-[#555577] font-mono text-xs">// Config</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">本机绑定 · 保留策略 · 导入 dry-run</p>
+      </a>
+      <a href="p10-chat.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P10</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">临时会话 <span class="text-[#555577] font-mono text-xs">// Chat</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">流式输出 · 思考折叠 · 参数侧栏</p>
+      </a>
+      <a href="p11-catalog.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P11</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">模型目录 <span class="text-[#555577] font-mono text-xs">// Catalog</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">刷新留痕 · 冲突需复核 · 只读于选路</p>
+      </a>
+      <a href="p12-plugins.html" class="block bg-[#13131a] rounded-lg border border-[#1f1f2e] p-5 neon-glow hover:border-[#00ffff]/50 transition-colors">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-[10px] font-mono text-[#555577]">P12</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#555577" stroke-width="2"><path d="M7 17L17 7M17 7H8M17 7v9"/></svg>
+        </div>
+        <p class="text-sm font-medium text-[#e0e0e0]">插件管理 <span class="text-[#555577] font-mono text-xs">// Plugins</span></p>
+        <p class="text-xs text-[#8888aa] mt-1.5 leading-relaxed">默认全停 · 逐项授权 · 进程内执行警示</p>
+      </a>
+      </div>
+
+      <div class="mt-10 pt-6 border-t border-[#1f1f2e] flex items-center justify-between text-xs text-[#555577]">
+        <span>AIRouter · 本机单实例 · 127.0.0.1:39000</span>
+        <span>P13 迁移视图按 M3 判断只做占位，不进侧栏</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="assets/proto.core.js"></script>
+</body>
+</html>

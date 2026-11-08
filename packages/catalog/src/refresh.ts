@@ -1,0 +1,176 @@
+/**
+ * 目录刷新的编排（FR-27 / FR-28）。
+ *
+ * 把三件事串起来：拉取（catalog）→ 合并（catalog）→ 落库（storage）。
+ * 为什么单独一个编排文件而不是塞进路由：
+ *
+ *  1. 它需要**单个账户**的完整上下文（base_url、认证风格、密钥），
+ *     而这些在路由层是散落的。
+ *  2. 失败路径必须**记录 sync_run**，而不只是返回错误 ——
+ *     否则"从来没刷新过"与"每次刷新都失败"在界面上看起来一样。
+ *  3. 它是**后台任务**（NFR-19），不该被 HTTP 请求的生命周期绑住。
+ *
+ * ── 失败时的三件必须做的事 ──
+ *  ① 保留上一版目录（**绝不清空**）
+ *  ② 记一条 result=failed 的 sync_run，带明确 errorCode
+ *  ③ 把错误码原样返回给调用方，不要改写成"刷新失败"——那样无从排查
+ */
+import { fetchModelCatalog, mergeCatalog, type CatalogFetchError } from '@airouter/catalog';
+import type { CatalogRow } from '@airouter/contracts';
+import {
+  applyCatalogMerge,
+  listCatalogOfAccount,
+  recordSyncRun,
+  type Database,
+} from '@airouter/storage';
+
+export interface RefreshAccountCatalogOptions {
+  db: Database;
+  accountPk: string;
+  baseUrl: string;
+  authStyle: 'bearer' | 'x-api-key';
+  secret: string;
+  now?: () => Date;
+  /** 注入点：测试不给真实网络 */
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface RefreshResult {
+  accountPk: string;
+  ok: boolean;
+  added: number;
+  unavailable: number;
+  unchanged: number;
+  /** 人工行与上游冲突的模型 id（需复核） */
+  conflicts: string[];
+  errorCode: CatalogFetchError | null;
+  message: string | null;
+  latencyMs: number;
+  runPk: string | null;
+}
+
+/**
+ * 刷新单个账户的目录。
+ *
+ * 返回值不抛异常：一次刷新失败是**正常业务事件**（上游可能临时挂了），
+ * 用异常表达会让批量刷新时一个账户失败就中断全部。
+ */
+export async function refreshAccountCatalog(
+  opts: RefreshAccountCatalogOptions,
+): Promise<RefreshResult> {
+  const now = opts.now ?? (() => new Date());
+  const startedAt = now();
+
+  /* ── 1. 拉取 ── */
+  const fetched = await fetchModelCatalog({
+    baseUrl: opts.baseUrl,
+    authStyle: opts.authStyle,
+    secret: opts.secret,
+    ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+  });
+
+  if (!fetched.ok || !fetched.modelIds) {
+    /**
+     * 失败：**不动目录**，只记 sync_run。
+     *
+     * 这里不能"清空再写" —— 一次网络抖动就会让使用者看到
+     * "模型全没了"，而实际上什么都没变。
+     */
+    const endedAt = now();
+    let runPk: string | null = null;
+    try {
+      runPk = await recordSyncRun(opts.db, {
+        accountPk: opts.accountPk,
+        startedAt,
+        endedAt,
+        result: 'failed',
+        added: 0,
+        unavailable: 0,
+        unchanged: 0,
+        errorCode: fetched.errorCode ?? 'unknown',
+      });
+    } catch {
+      // 记录失败不该让"刷新失败"变成"刷新抛异常"
+    }
+
+    return {
+      accountPk: opts.accountPk,
+      ok: false,
+      added: 0,
+      unavailable: 0,
+      unchanged: 0,
+      conflicts: [],
+      errorCode: fetched.errorCode ?? null,
+      message: fetched.message ?? null,
+      latencyMs: fetched.latencyMs,
+      runPk,
+    };
+  }
+
+  /* ── 2. 合并（纯函数，不碰库）── */
+  const existing = await listCatalogOfAccount(opts.db, opts.accountPk);
+
+  /**
+   * `mergeCatalog` 期望 `CatalogRow[]`（含 catalogPk 与 accountPk）。
+   * 从库里读出来的行已经带了 catalogPk，直接映射即可 ——
+   * **不要重新生成**，否则 upsert 会插出重复行（唯一键会让它变成
+   * onConflictDoUpdate 走 status 分支，看起来能跑但丢了人工标记）。
+   */
+  const existingRows: CatalogRow[] = existing.map((r) => ({
+    catalogPk: r.catalogPk,
+    accountPk: opts.accountPk,
+    realModel: r.realModel,
+    displayName: r.displayName,
+    source: r.source as CatalogRow['source'],
+    status: r.status as CatalogRow['status'],
+    lastSeenAt: r.lastSeenAt,
+  }));
+
+  const merged = mergeCatalog({
+    existing: existingRows,
+    fetchedIds: fetched.modelIds,
+    accountPk: opts.accountPk,
+    atUtc: now(),
+  });
+
+  /* ── 3. 落库 ── */
+  await applyCatalogMerge(opts.db, opts.accountPk, merged.rows.map((r) => ({
+    realModel: r.realModel,
+    displayName: r.displayName,
+    source: r.source,
+    status: r.status,
+    lastSeenAt: r.lastSeenAt,
+  })));
+
+  const endedAt = now();
+  let runPk: string | null = null;
+  try {
+    runPk = await recordSyncRun(opts.db, {
+      accountPk: opts.accountPk,
+      startedAt,
+      endedAt,
+      result: 'ok',
+      added: merged.added,
+      unavailable: merged.unavailable,
+      unchanged: merged.unchanged,
+      errorCode: null,
+    });
+  } catch {
+    // 记录失败不影响目录已经落库的事实
+  }
+
+  return {
+    accountPk: opts.accountPk,
+    ok: true,
+    added: merged.added,
+    unavailable: merged.unavailable,
+    unchanged: merged.unchanged,
+    conflicts: merged.conflicts,
+    errorCode: null,
+    message: null,
+    latencyMs: fetched.latencyMs,
+    runPk,
+  };
+}

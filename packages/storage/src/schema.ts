@@ -1,0 +1,223 @@
+/**
+ * PRD §10.1 核心实体（v2.2）。唯一事实源；迁移由 drizzle-kit generate 生成。
+ * 时间全部 timestamptz / UTC（ADR-005）；密钥只存密文 / 哈希（NFR-02）。
+ */
+import {
+  bigint, boolean, doublePrecision, index, integer, jsonb,
+  pgTable, text, timestamp, uniqueIndex, uuid,
+} from 'drizzle-orm/pg-core';
+
+// schema.ts 会被 drizzle-kit 单独打包，故不引入任何 workspace 运行时/类型依赖。
+type UsageMode = 'native' | 'estimated' | 'unknown';
+
+const utc = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
+
+export const accounts = pgTable('accounts', {
+  accountPk: uuid('account_pk').primaryKey().defaultRandom(),
+  name: text('name').notNull(),
+  providerType: text('provider_type').notNull(),
+  openaiBaseUrl: text('openai_base_url'),
+  anthropicBaseUrl: text('anthropic_base_url'),
+  anthropicAuthStyle: text('anthropic_auth_style'),
+  anthropicStreamProtocol: text('anthropic_stream_protocol'),
+  status: text('status').notNull().default('active'),
+});
+
+export const accountApiKeys = pgTable('account_api_keys', {
+  keyPk: uuid('key_pk').primaryKey().defaultRandom(),
+  // 评审 RV-15：原 schema 全表无外键，删账户后 Key / 绑定 / 目录会留成孤儿。
+  // 删除策略取 cascade：账户消失时其 Key 与绑定必须一并消失，避免选中已删账户。
+  accountPk: uuid('account_pk').notNull()
+    .references(() => accounts.accountPk, { onDelete: 'cascade' }),
+  /**
+   * v2.4 / D-17：**明文存储**（需求方 2026-11-06「密钥不加密都可以，本身就是自己用」）。
+   *
+   * 列名从 `secret_ciphertext` 改为 `secret_plain`，因为存明文却叫 ciphertext
+   * 是最容易误导后来者的名字 —— 它会让人以为"已经加密了，可以放心"。
+   * 宁可名字刺眼，也不要假的安全感。
+   *
+   * 因此配套约束更严：本列**绝不允许**出现在任何 API 响应、日志、导出中
+   * （FR-03 的脱敏部分一条不放松）。读取只走 pickActiveKey()，
+   * 且调用点必须紧邻上游投递，不得缓存、不得进错误体。
+   */
+  secretPlain: text('secret_plain').notNull(),
+  alias: text('alias'),
+  status: text('status').notNull().default('active'),
+  sortOrder: integer('sort_order').notNull().default(0),
+  fingerprint: text('fingerprint').notNull(),
+}, (t) => [index('account_api_keys_account_idx').on(t.accountPk)]);
+
+export const clientApiKeys = pgTable('client_api_keys', {
+  clientKeyPk: uuid('client_key_pk').primaryKey().defaultRandom(),
+  name: text('name').notNull(),
+  // 评审 RV-20：哈希必须唯一，否则同一明文可登记成多条，用量归属会产生歧义。
+  secretHash: text('secret_hash').notNull(),
+  status: text('status').notNull().default('active'),
+  scopes: jsonb('scopes').$type<string[]>().notNull().default([]),
+}, (t) => [uniqueIndex('client_api_keys_secret_hash_unique').on(t.secretHash)]);
+
+export const providerTypes = pgTable('provider_types', {
+  typeKey: text('type_key').primaryKey(),
+  strategyType: text('strategy_type').notNull(),
+  config: jsonb('config').$type<Record<string, unknown>>(),
+  builtIn: boolean('built_in').notNull().default(false),
+});
+
+export const modelAliases = pgTable('model_aliases', {
+  alias: text('alias').primaryKey(),
+  status: text('status').notNull().default('active'),
+});
+
+export const aliasBindings = pgTable('alias_bindings', {
+  bindingPk: uuid('binding_pk').primaryKey().defaultRandom(),
+  alias: text('alias').notNull().references(() => modelAliases.alias, { onDelete: 'cascade' }),
+  accountPk: uuid('account_pk').notNull().references(() => accounts.accountPk, { onDelete: 'cascade' }),
+  realModel: text('real_model').notNull(),
+  priority: integer('priority').notNull().default(0),
+  status: text('status').notNull().default('active'),
+}, (t) => [uniqueIndex('alias_bindings_unique').on(t.alias, t.accountPk, t.realModel)]);
+
+export const requestLogs = pgTable('request_logs', {
+  traceId: text('trace_id').primaryKey(),
+  startedAt: utc('started_at').notNull(),
+  firstChunkAt: utc('first_chunk_at'),
+  endedAt: utc('ended_at'),
+  statusCode: integer('status_code'),
+  inputTokens: integer('input_tokens').notNull().default(0),
+  outputTokens: integer('output_tokens').notNull().default(0),
+  cachedTokens: integer('cached_tokens').notNull().default(0),
+  keyPk: uuid('key_pk'),
+  clientKeyPk: uuid('client_key_pk'),
+  fallbackCount: integer('fallback_count').notNull().default(0),
+  errorSource: text('error_source'),
+  /**
+   * 是否成功（2xx）。
+   *
+   * 为什么要有这个冗余列，而不是靠 `status_code between 200 and 299` 现算：
+   * 成功率是**分钟级**指标，要靠它聚合出时间序列。用表达式计算无法建
+   * 普通索引，每次按窗口扫明细表；而 `request_logs` 保留 30 天、
+   * 量级几十万行，仪表盘每分钟刷新时全扫会很痛。
+   *
+   * 允许为 null：M1 之前写入的历史行没有这个值，聚合时视为未知而非失败 ——
+   * 把 null 当失败会让历史口径突然变差，比缺失更有害。
+   */
+  isSuccess: boolean('is_success'),
+  converterVersion: text('converter_version'),
+  idempotencyKey: text('idempotency_key'),
+  usageMode: text('usage_mode').$type<UsageMode>().notNull().default('native'),
+  pluginId: text('plugin_id'),
+  /**
+   * v2.3 / D-14 / FR-29：请求画像。正文零存储后的排查补偿。
+   * 只允许整数与枚举（消息数、角色序列、体积、工具名、特性位），
+   * 单条上限 512 B；**不得写入任何消息文本、工具参数值或图片数据**。
+   * 全表也刻意不提供 request_body / response_body 列，且不预留。
+   */
+  requestShape: jsonb('request_shape').$type<Record<string, unknown>>(),
+}, (t) => [
+  index('request_logs_started_idx').on(t.startedAt),
+  /**
+   * 成功率聚合专用：(started_at, is_success) 复合索引。
+   *
+   * 聚合查询形如「某窗口内 group by 分钟, is_success」，
+   * 复合索引可让整个扫描只走索引不回表 —— 这正是把它做成冗余列的目的。
+   */
+  index('request_logs_success_idx').on(t.startedAt, t.isSuccess),
+]);
+
+export const requestStatsMinute = pgTable('request_stats_minute', {
+  bucketUtc: utc('bucket_utc').notNull(),
+  model: text('model').notNull(),
+  accountPk: uuid('account_pk').notNull(),
+  clientKeyPk: uuid('client_key_pk').notNull(),
+  keyPk: uuid('key_pk').notNull(),
+  usageMode: text('usage_mode').$type<UsageMode>().notNull().default('native'),
+  requests: bigint('requests', { mode: 'number' }).notNull().default(0),
+  success: bigint('success', { mode: 'number' }).notNull().default(0),
+  inputTokens: bigint('input_tokens', { mode: 'number' }).notNull().default(0),
+  outputTokens: bigint('output_tokens', { mode: 'number' }).notNull().default(0),
+  cachedTokens: bigint('cached_tokens', { mode: 'number' }).notNull().default(0),
+  latencySum: doublePrecision('latency_sum').notNull().default(0),
+  latencyCount: bigint('latency_count', { mode: 'number' }).notNull().default(0),
+}, (t) => [uniqueIndex('request_stats_minute_unique').on(
+  t.bucketUtc, t.model, t.accountPk, t.clientKeyPk, t.keyPk, t.usageMode,
+)]);
+
+/**
+ * 配额预占（FR-15 硬预占）——与分钟聚合是两套东西。
+ *
+ * 为什么必须单独一张表：`request_stats_minute` 是**请求结束后**才写的
+ * （它记的是"实际发生了多少用量"）。而配额要在**请求发出前**判断，
+ * 那时聚合表里还没有这一次。用聚合表做预占，等于永远慢一拍。
+ *
+ * 唯一键 (key_pk, window_start) 让"检查+预占"能用一条 UPSERT 完成 ——
+ * 这是硬预占的关键：分成 select 再 update 两步，N 个并发会互相覆盖。
+ */
+export const quotaReservations = pgTable('quota_reservations', {
+  reservationPk: uuid('reservation_pk').primaryKey().defaultRandom(),
+  keyPk: uuid('key_pk').notNull(),
+  /** 窗口起点（按窗口长度对齐后的绝对时间） */
+  windowStart: utc('window_start').notNull(),
+  /** 该窗口已预占的请求数 */
+  reserved: bigint('reserved', { mode: 'number' }).notNull().default(0),
+}, (t) => [uniqueIndex('quota_reservations_unique').on(t.keyPk, t.windowStart)]);
+
+/** v2.1：取代 audit_logs，单人应用无 actor 维度。 */
+export const operationTraces = pgTable('operation_traces', {
+  tracePk: uuid('trace_pk').primaryKey().defaultRandom(),
+  action: text('action').notNull(),
+  target: text('target').notNull(),
+  result: text('result').notNull(),
+  atUtc: utc('at_utc').notNull(),
+});
+
+/** v2.2：默认全停；清单指纹用于启动校验。 */
+export const pluginRegistry = pgTable('plugin_registry', {
+  pluginId: text('plugin_id').primaryKey(),
+  version: text('version').notNull(),
+  permissions: jsonb('permissions').$type<Record<string, unknown>>().notNull(),
+  enabled: boolean('enabled').notNull().default(false),
+  fingerprint: text('fingerprint'),
+  enabledAt: utc('enabled_at'),
+});
+
+/** v2.2：只读于选路，(account_pk, real_model) 唯一，只增不删。 */
+export const modelCatalog = pgTable('model_catalog', {
+  catalogPk: uuid('catalog_pk').primaryKey().defaultRandom(),
+  accountPk: uuid('account_pk').notNull().references(() => accounts.accountPk, { onDelete: 'cascade' }),
+  realModel: text('real_model').notNull(),
+  displayName: text('display_name').notNull(),
+  source: text('source').notNull().default('discovered'),
+  status: text('status').notNull().default('active'),
+  lastSeenAt: utc('last_seen_at').notNull(),
+  meta: jsonb('meta').$type<Record<string, unknown>>(),
+}, (t) => [uniqueIndex('model_catalog_unique').on(t.accountPk, t.realModel)]);
+
+/** v2.2：每次刷新留痕；不记响应正文。 */
+export const modelCatalogSyncRuns = pgTable('model_catalog_sync_runs', {
+  runPk: uuid('run_pk').primaryKey().defaultRandom(),
+  accountPk: uuid('account_pk').notNull().references(() => accounts.accountPk, { onDelete: 'cascade' }),
+  startedAt: utc('started_at').notNull(),
+  endedAt: utc('ended_at'),
+  result: text('result').notNull().default('ok'),
+  added: integer('added').notNull().default(0),
+  unavailable: integer('unavailable').notNull().default(0),
+  unchanged: integer('unchanged').notNull().default(0),
+  errorCode: text('error_code'),
+}, (t) => [index('model_catalog_sync_runs_started_idx').on(t.startedAt)]);
+
+export const schema = {
+  accounts,
+  accountApiKeys,
+  clientApiKeys,
+  providerTypes,
+  modelAliases,
+  aliasBindings,
+  requestLogs,
+  requestStatsMinute,
+  operationTraces,
+  pluginRegistry,
+  modelCatalog,
+  modelCatalogSyncRuns,
+};
+
+export const EXPECTED_TABLES = Object.keys(schema);
