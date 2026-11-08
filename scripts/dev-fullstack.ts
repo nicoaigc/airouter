@@ -1,71 +1,139 @@
 /**
- * 全栈本地启动：后端（PGlite 内存库）+ 前端 dev server。
+ * 本地全栈启动：后端（PGlite）+ 前端 dev server。
  *
- * 用途有两个：
- *  1. 手动看界面：`pnpm dev:full` 然后开 127.0.0.1:39001
- *  2. 给 `scripts/verify/web-e2e.mjs` 提供可复现的测试环境（需加 `--seed`）
+ * 三种模式，按「数据要不要留」选：
  *
- * 注意这是**开发/验证用**：库是内存 PGlite，进程退出数据即消失。
- * 生产走 `pnpm db:migrate` + `pnpm dev`（真 PG）。
+ *   pnpm dev:full             空库 + 内存 PGlite，进程退出数据即消失
+ *   pnpm dev:demo             带演示数据的内存库，供 check:web 与手工看界面
+ *   pnpm dev:local            落盘 PGlite（data/pglite），重启数据不丢，适合长期本机使用
  *
- * **默认不写任何演示数据。** 空库启动，界面会显示空态。
- * 需要演示数据时显式加 `--seed`：
+ * `--data-dir=/abs/path` 可覆盖落盘目录；`AIROUTER_DATA_DIR` 等效。
+ * `--seed` 只在库里尚无供应商时写入演示数据（持久化库第二次启动会跳过）。
  *
- *   pnpm dev:full --seed
+ * 为什么默认仍是内存库：check:web 断言「初始 3 行」，需要每次都是干净状态；
+ * 而且「一个看起来有内容的空系统」会让人分不清数字是真实数据还是脚本编的。
  *
- * 为什么改成默认不写：每次启动都塞 3 个供应商 + 6 条请求，
- * 会让使用者分不清"界面上的数字是系统里的真实数据还是脚本编的"。
- * 一个看起来有内容的空系统，比一个诚实的空系统更容易误导。
+ * 生产路径不在这里：`pnpm db:migrate` + `pnpm dev`（真 PG）。
+ * PGlite 是 WASM 单连接实现，可验证 SQL 正确性，但**不能验证并发原子性**，
+ * 也不具备真 PG 的 autovacuum 行为，不要拿它做性能/并发验收基线。
+ *
+ * 容量策略与 server.ts 同源（loadConfig + 同一个 retentionPolicy）：
+ * 两个入口曾经各自装配，导致开发模式下自动清理根本没启动 —— 见 README / docs/21 §11。
  */
 import { fileURLToPath } from 'node:url';
+import { mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { buildApp } from '@airouter/api';
-import { createPgliteDatabase, runMigrations, loadMigrationSql } from '@airouter/storage';
+import { loadConfig, createRetentionJanitor } from '@airouter/app';
+import {
+  cleanupExpired,
+  countPublicTables,
+  createPgliteDatabase,
+  runMigrations,
+  loadMigrationSql,
+} from '@airouter/storage';
 
 // 注意：本文件在 scripts/ 下，迁移目录在仓库根的 packages/ 下。
 // 写成 './packages/...' 会解析成 scripts/packages/... —— 启动即 ENOENT。
 const DIR = fileURLToPath(new URL('../packages/storage/drizzle/', import.meta.url));
 const WEB_DIR = fileURLToPath(new URL('../apps/web', import.meta.url));
 
-const withSeed = process.argv.includes('--seed');
+const argv = process.argv.slice(2);
+const withSeed = argv.includes('--seed');
+const withPersist = argv.includes('--persist');
+const dirArg = argv.find((a) => a.startsWith('--data-dir='))?.slice('--data-dir='.length);
 
-const h = createPgliteDatabase();
+/** 只有落盘模式才需要目录；内存库传 'memory://' 即可。 */
+const dataDir = withPersist
+  ? resolve(dirArg ?? process.env.AIROUTER_DATA_DIR ?? 'data/pglite')
+  : undefined;
+if (dataDir) mkdirSync(dataDir, { recursive: true });
+
+const h = createPgliteDatabase(dataDir ? { dataDir } : {});
 const { sqlText } = loadMigrationSql(DIR);
-await runMigrations(h.db, sqlText);
+
+/**
+ * 迁移 SQL 里的 CREATE TABLE 没有 IF NOT EXISTS，重复执行会 duplicate。
+ * 落盘库第二次启动必须跳过；同时用表数自检，避免「以为建好了其实少建表」。
+ */
+const existingTables = await countPublicTables(h.db);
+if (existingTables === 0) {
+  await runMigrations(h.db, sqlText);
+  console.log(`[db] 迁移完成：${(await countPublicTables(h.db))} 张表`);
+} else {
+  console.log(`[db] 已有 ${existingTables} 张表，跳过迁移（持久化模式）`);
+}
+console.log(`[db] 模式：${dataDir ? `落盘 ${dataDir}` : '内存（退出即丢）'}`);
 
 if (withSeed) {
-  /**
-   * 动态 import 而不是顶层 import：
-   * 不带 --seed 时这段代码根本不该被加载，
-   * 也让"演示数据"与"启动脚本"在物理上分离 —— 想删掉演示数据时
-   * 只需删掉这个文件，不必在启动逻辑里翻找。
-   */
-  const { seedDemo } = await import('./seed-demo');
-  const r = await seedDemo(h.db);
-  console.log('SEEDED=1');
-  console.log('CLIENT_KEY=' + r.clientKeySecret);
-  console.log(`  演示供应商 ${r.accounts.length} 个，全部为虚构数据（密钥形如 sk-*-demo-*）`);
+  /** 动态 import：不带 --seed 时这段代码根本不该被加载。 */
+  const { seedDemo, hasSeedData } = await import('./seed-demo');
+  if (await hasSeedData(h.db)) {
+    console.log('SEEDED=0');
+    console.log('  库里已有供应商数据，跳过演示数据（避免重复插入 / 污染已有配置）');
+  } else {
+    const r = await seedDemo(h.db);
+    console.log('SEEDED=1');
+    console.log('CLIENT_KEY=' + r.clientKeySecret);
+    console.log(`  演示供应商 ${r.accounts.length} 个，全部为虚构数据（密钥形如 sk-*-demo-*）`);
+  }
 } else {
   console.log('SEEDED=0');
-  console.log('  空库启动。需要演示数据请加 --seed');
+  console.log('  空库启动。需要演示数据请加 --seed（或 pnpm dev:demo）');
 }
 
 /**
- * readiness 必须接真实探针。
- *
- * 不传的话 `/ready` 会报 `database: not_configured` → 503 degraded，
- * 而库其实是通的。这属于**误报**，比不报还糟：
- * 看 `/ready` 的人会去查数据库连接，而问题在启动脚本漏了一个参数。
- * 生产入口 packages/app/src/server.ts 一直传了这个探针，
- * 只有这个开发脚本漏了 —— 说明"两处入口各自装配"本身就是隐患。
+ * 容量策略单一来源：和 packages/app/src/server.ts 一样从 loadConfig() 取值，
+ * 同时注入 buildApp（管理面「立即清理」）与 janitor（自动清理）。
+ * 之前这个脚本两边都没接，导致本地全栈模式下 5 万行上限只是个纸面数字。
  */
+const config = loadConfig();
+const retentionPolicy = {
+  retentionDays: config.retentionDays,
+  maxLogRows: config.maxLogRows,
+};
+
 const app = await buildApp({
   logger: false,
   database: h.db,
   readiness: { database: () => h.ping() },
+  retention: retentionPolicy,
 });
 await app.listen({ port: 39000, host: '127.0.0.1' });
 console.log('backend listening on 127.0.0.1:39000');
+
+/**
+ * 自动清理必须在这条路径上也跑起来。
+ * logger 刻意静默常规轮次（每 1 分钟一条 info 会变成新的日志噪音），
+ * 只在真的删到数据、告警或失败时输出 —— 与「服务日志别太大」同一口径。
+ */
+let cleanedLogs = 0;
+const janitor = createRetentionJanitor({
+  cleanup: async () => {
+    const r = await cleanupExpired(h.db, retentionPolicy);
+    if (r.logsDeleted > 0 || r.statsDeleted > 0) {
+      cleanedLogs += r.logsDeleted;
+      console.log(
+        `[retention] 清理 ${r.logsDeleted} 条日志 / ${r.statsDeleted} 行聚合` +
+        `（累计 ${cleanedLogs} 条，触发=${r.triggeredBy}）`
+      );
+    }
+    return r;
+  },
+  logger: {
+    info: () => {},
+    warn: (obj, msg) => console.warn('[retention]', msg, JSON.stringify(obj)),
+    error: (obj, msg) => console.error('[retention]', msg, JSON.stringify(obj)),
+  },
+  intervalMs: config.retentionCleanupIntervalMin * 60_000,
+  // 开发脚本缩短首次延迟，便于启动后立刻确认调度器真的在跑。
+  initialDelayMs: 3_000,
+});
+console.log(
+  `[retention] 自动清理已启动：${config.retentionDays} 天 / ${config.maxLogRows} 行上限 / ` +
+  `每 ${config.retentionCleanupIntervalMin} 分钟（截断后有界追赶）`
+);
 
 // 启动前端 dev server
 const web = spawn('npx', ['vite', '--port', '39001'], {
@@ -77,6 +145,7 @@ web.stdout.on('data', (d) => process.stdout.write('[web] ' + String(d)));
 web.stderr.on('data', (d) => process.stderr.write('[web] ' + String(d)));
 
 const shutdown = async () => {
+  janitor.stop();
   web.kill();
   await app.close();
   await h.close();

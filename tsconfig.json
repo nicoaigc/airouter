@@ -21,6 +21,7 @@
     "packages/*/test/**/*.ts",
     "apps/web/src/**/*.ts",
     "apps/web/src/**/*.d.ts",
+    "scripts/**/*.ts",
     "drizzle.config.ts",
     "vitest.config.ts"
   ]

@@ -29,6 +29,7 @@
     "check:traps": "node scripts/verify/source-traps.cjs",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "dev:full": "tsx scripts/dev-fullstack.ts",
+    "dev:local": "tsx scripts/dev-fullstack.ts --persist",
     "check:web": "node scripts/verify/web-e2e.mjs",
     "dev:demo": "tsx scripts/dev-fullstack.ts --seed",
     "check:ssrf": "tsx scripts/verify/ssrf-pinning.mjs",

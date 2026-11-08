@@ -59,24 +59,40 @@ v2.2 起另增两类能力：**插件**（以自研 Node 原生插件、逐项�
 
 ## 快速开始
 
-> 环境：Node.js 22 LTS（见 `.nvmrc`）+ pnpm 11。**管理面 `/api/v1/admin/*` 已真实可用（24 端点，写库）**；**数据面 `POST /v1/chat/completions` 仍是 404**，网关主链路未通。
+> 环境：Node.js 22 LTS（见 `.nvmrc`）+ pnpm 11。**管理面与数据面均已打通**；数据面需要有效 Client Key，无 Key 时返回 `401`（不是 404）。
 
-**先看原型（无需任何环境）**：直接双击 [`prototype/index.html`](./prototype/index.html)，或用浏览器打开。**12 个页面，交互全部可用**（Tab 切换、拖动排序、抽屉、筛选、流式输出、插件授权），写操作只在内存生效、刷新即还原。设计意图与评审重点见 [11 文档](./docs/11-交互原型说明与评审要点.md)，交互细节见 [15 文档](./docs/15-原型交互说明与实现口径.md)，页面取舍依据见 [12 文档](./docs/12-信息架构对照与原项目经验继承.md)。
+**零依赖本地跑（推荐，不需要 Docker / PostgreSQL / `.env`）**：
 
 ```bash
 pnpm install --frozen-lockfile
-cp .env.example .env          # 上游 Key 明文存储（D-17），不需要主密钥
-pnpm db:migrate               # 需要 DATABASE_URL 指向可连的 PG
-pnpm dev                      # 仅监听 127.0.0.1:39000
-curl http://127.0.0.1:39000/health
-curl http://127.0.0.1:39000/ready     # 库不可用时返回 503 degraded
-
-# 管理面需要两个头：自定义头 + JSON（本机边界，见 ADR-014）
-curl -H 'X-Airouter-Local: 1' -H 'Content-Type: application/json' \
-     http://127.0.0.1:39000/api/v1/admin/suppliers
+pnpm dev:local        # 后端 39000 + 前端 39001，数据落盘 data/pglite，重启不丢
 ```
 
-本机 PostgreSQL 可选：`docker compose up -d postgres`（映射 `127.0.0.1:5433`）。**若本机没有 Docker / PG**，测试与迁移验证仍可跑——用 PGlite（PostgreSQL 18.6 编译为 WASM），已在 `pg-integration.test.ts` 中覆盖迁移、外键级联与唯一约束。`/ready` 语义：库可用 → 200 ready；未配置或连不上 → **503 degraded**（不谎报 ready）。
+浏览器打开 <http://127.0.0.1:39001/>。首次启动自动建表，日志按 **8 天 / 5 万行** 双阈值自动清理（周期 1 分钟，截断后有界追赶），见 [21 文档 §9~§11](./docs/21-P8收口与验收基线.md)。
+
+| 命令 | 用途 | 数据 |
+|---|---|---|
+| `pnpm dev:full` | 空库全栈，手工试界面 | 内存，退出即丢 |
+| `pnpm dev:demo` | 带 3 个虚构供应商 + 6 条日志，供 `pnpm check:web` | 内存，退出即丢 |
+| `pnpm dev:local` | **长期本机使用**；`--data-dir=/path` 或 `AIROUTER_DATA_DIR` 可改目录 | 落盘 `data/pglite` |
+| `pnpm dev` | 生产入口，需真 PG | `DATABASE_URL` 指向的库 |
+
+探活与本机边界：
+
+```bash
+curl http://127.0.0.1:39000/health                  # {"status":"ok"}
+curl http://127.0.0.1:39000/ready                   # 200 ready（PGlite 也接真实探针）
+curl -H 'X-Airouter-Local: 1' -H 'Content-Type: application/json' \
+     http://127.0.0.1:39000/api/v1/admin/suppliers   # 空库返回 []
+curl -H 'X-Airouter-Local: 1' -H 'Content-Type: application/json' \
+     http://127.0.0.1:39000/api/v1/admin/retention   # 行数 / 上限 / 触发原因
+```
+
+管理面每个请求都要带自定义头 + JSON（本机边界，见 ADR-014）；数据面用 Client Key 的 `Authorization`，规范路径与兼容路径见前端「使用指南」页（FR-19）。
+
+**真实 PostgreSQL（可选，只有做并发与性能验收才需要）**：`docker compose up -d postgres` → 在 `.env` 中打开 `DATABASE_URL` → `pnpm db:migrate` → `pnpm dev`。不配 `DATABASE_URL` 却直接 `pnpm dev`，会进入**无库降级**：`/health` 200 但 `/ready` **503 degraded**、管理面 503 —— 这是如实报依赖缺失，不是服务坏了。PGlite 是 WASM 单连接实现，可验证 SQL 正确性，但**不能验证并发原子性 / autovacuum / event-loop lag 基线**。
+
+**先看原型（无需任何环境）**：直接双击 [`prototype/index.html`](./prototype/index.html)，或用浏览器打开。**12 个页面，交互全部可用**（Tab 切换、拖动排序、抽屉、筛选、流式输出、插件授权），写操作只在内存生效、刷新即还原。设计意图与评审重点见 [11 文档](./docs/11-交互原型说明与评审要点.md)，交互细节见 [15 文档](./docs/15-原型交互说明与实现口径.md)，页面取舍依据见 [12 文档](./docs/12-信息架构对照与原项目经验继承.md)。
 
 一键自检（等同 CI 门禁）：
 

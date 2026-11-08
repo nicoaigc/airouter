@@ -20,6 +20,7 @@
 import {
   createSupplier,
   addKey,
+  listSuppliers,
   createRouteAlias,
   addBinding,
   createClientKey,
@@ -33,6 +34,17 @@ import {
 export interface SeedResult {
   clientKeySecret: string;
   accounts: { name: string; accountPk: string }[];
+}
+
+/**
+ * 持久化库里是否已有业务数据。
+ *
+ * 内存库每次启动都是空的，不存在重复 seed 的问题；但 `pnpm dev:local`
+ * 会把 PGlite 落盘，第二次启动再 seed 就会撞 `name` 唯一约束。
+ * 与其让启动崩在一个看不懂的 duplicate key，不如显式跳过并说明原因。
+ */
+export async function hasSeedData(db: Database): Promise<boolean> {
+  return (await listSuppliers(db)).length > 0;
 }
 
 export async function seedDemo(db: Database): Promise<SeedResult> {
