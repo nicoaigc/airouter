@@ -59,10 +59,28 @@ export interface DeliveryOptions {
   body: Record<string, unknown>;
   timeoutMs?: number;
   maxResponseBytes?: number;
+  /**
+   * 单次投递（含所有重试与退避等待）的总时长预算，默认 45 s。
+   *
+   * 存在的理由：重试次数 × 单次超时 = 最坏等待时间。3 × 30 s = 90 s
+   * 会让客户端早已放弃、连接白占。预算到了就停手，把「慢」封在上界内。
+   */
+  retryBudgetMs?: number;
   /** 额外请求头（如 anthropic-version），由调用方按协议提供 */
   extraHeaders?: Record<string, string>;
   /** 注入点：测试里替换成 fetch 桩，生产用全局 fetch */
   fetchImpl?: typeof fetch;
+  /**
+   * 注入点：替换退避等待的实现，**仅供测试**。
+   *
+   * 为什么需要它：重试从 2 次提到 3 次后，`fetch.test.ts` 的实际等待从约 2 s
+   * 涨到 9.5 s，而这些秒级等待对「重试了几次、用没用 Retry-After」的断言
+   * 毫无贡献 —— 只是白等。注入成零等待后，同一个文件回到 1 s 内，
+   * 门禁才有余地继续加用例。
+   *
+   * 生产环境**绝不要传**：传了等于取消退避，会把重试风暴直接打到上游。
+   */
+  sleepImpl?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -74,9 +92,47 @@ export interface DeliveryOptions {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
 
-/** 重试策略：最多 2 次（首次 + 1 次重试），退避 300ms，抖动 ±25% */
-const MAX_ATTEMPTS = 2;
-const BASE_BACKOFF_MS = 300;
+/**
+ * 重试策略：**同一候选最多 3 次尝试**（首次 + 2 次重试）。
+ *
+ * ── 为什么从 2 次提到 3 次 ──
+ * 需求方明确指出：部分供应商（尤其聚合型/中转型）**本身不稳定，同一次请求
+ * 常要打两三次才成功**。原项目（AIProvider）的 `UPSTREAM_429_MAX_RETRIES = 3`
+ * 就是为此存在 —— 它整套复杂度里很大一部分都在处理「不稳定上游」，
+ * 而不是处理协议转换。
+ *
+ * 只用 2 次尝试时，遇到「两次都抖」的供应商就直接 503 了，
+ * 而此时换候选往往也救不了（同一家供应商、同一批 Key）。
+ *
+ * 为什么不是 5 次或更多：重试次数与用户等待时间直接相乘。
+ * 3 次 + 1s/2s 退避，最坏情况额外等待约 3 s，用户还能接受；
+ * 再多就会让「本来只是慢一点」的请求变成「转圈半分钟」。
+ */
+const MAX_ATTEMPTS = 3;
+
+/**
+ * 退避基准。第 n 次重试 = `500ms * 2^(n-1)` → 500ms、1s。
+ *
+ * 第一档取 500ms 而不是 1s：常见抖动（连接重置、瞬时 503）往往几十到几百
+ * 毫秒就恢复，等 1s 是白等。真正持续的故障会靠第二档 1s 兜住。
+ */
+const BASE_BACKOFF_MS = 500;
+
+/**
+ * 单次请求（含所有重试）的总时长预算。
+ *
+ * 「怕慢」的落地方式：重试不是无限制的。每次尝试本身还有 `timeoutMs` 上限，
+ * 但 3 次 × 30s = 90s 会让客户端早已超时、连接白白占着 —— 所以另设
+ * **重试预算**：一旦下一次退避之后可能超出预算，就不再重试，
+ * 直接返回当前失败，让上层换候选或如实报错。
+ *
+ * 取 45s：约等于「1.5 倍单次超时」，够覆盖一次慢响应 + 一次重试，
+ * 又不至于让用户等超过常见 SDK 默认超时（多数客户端 60s）。
+ */
+const DEFAULT_RETRY_BUDGET_MS = 45_000;
+
+/** 退避上限。Retry-After 再大也不真的等那么久，否则等于挂起请求。 */
+const MAX_BACKOFF_MS = 30_000;
 
 /** 这些状态码重试有意义：上游临时故障或限流，稍后可能好 */
 function retriableStatus(status: number): boolean {
@@ -96,7 +152,40 @@ function sleep(ms: number): Promise<void> {
 function backoffMs(attempt: number): number {
   const base = BASE_BACKOFF_MS * 2 ** (attempt - 1);
   const jitter = base * 0.25 * (Math.random() * 2 - 1);
-  return Math.max(0, Math.round(base + jitter));
+  return Math.min(MAX_BACKOFF_MS, Math.max(0, Math.round(base + jitter)));
+}
+
+/**
+ * 解析上游 `Retry-After`（秒数或 HTTP-date），返回毫秒。
+ *
+ * ── 为什么必须真的用它 ──
+ * 限流型供应商（429）返回 `Retry-After` 是在明确告诉我们「别在这个时刻来」。
+ * 无视它、按自己的固定节奏重试，结果是**每次重试都继续撞限流**，
+ * 三次全部失败，看起来像供应商挂了 —— 其实只是我们没听它的。
+ * 原项目的 `parse_retry_after` + `request_with_429_backoff` 正是为此存在。
+ *
+ * 两种格式都要支持（RFC 7231）：`Retry-After: 5` 与
+ * `Retry-After: Wed, 21 Oct 2015 07:28:00 GMT`。
+ * 解析不出来就返回 null，由调用方退回指数退避。
+ */
+export function parseRetryAfterMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const text = value.trim();
+  if (!text) return null;
+
+  // 形式一：delta-seconds
+  if (/^\d+$/.test(text)) {
+    const sec = Number(text);
+    // 0 是有意义的（"马上可以再来"），但上限仍要夹住
+    return Math.min(MAX_BACKOFF_MS, sec * 1000);
+  }
+
+  // 形式二：HTTP-date
+  const at = Date.parse(text);
+  if (Number.isNaN(at)) return null;
+  const delta = at - Date.now();
+  // 已过去的时间按 0 处理：说明现在就能重试
+  return Math.min(MAX_BACKOFF_MS, Math.max(0, delta));
 }
 
 /** 逐块读取并限长，超限立刻中断（而不是读完再判断） */
@@ -211,8 +300,43 @@ export async function deliver(
 
   let lastFailure: UpstreamFailure | null = null;
 
+  /**
+   * 重试预算起算点。用它而不是逐次累加，是因为真实耗时还包括 DNS 解析、
+   * 连接建立、响应体读取 —— 只算 sleep 会低估总时长。
+   */
+  const retryStarted = Date.now();
+  const retryBudgetMs = opts.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
+  const doSleep = opts.sleepImpl ?? sleep;
+
+  /** 下一次重试要等多久：优先听上游的 Retry-After，否则指数退避。 */
+  let nextDelayMs: number | null = null;
+
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    if (attempt > 1) await sleep(backoffMs(attempt - 1));
+    if (attempt > 1) {
+      const delay = nextDelayMs ?? backoffMs(attempt - 1);
+      /**
+       * 预算检查在 sleep **之前**：如果等完这次退避就已经超出预算，
+       * 那就没必要再等 —— 等待本身就是浪费，直接返回上一次失败。
+       * 这也是「怕慢」的具体落地：宁可如实报错，也不让请求挂在那里。
+       */
+      const spent = Date.now() - retryStarted;
+      if (spent + delay > retryBudgetMs) {
+        return {
+          ...(lastFailure ?? {
+            ok: false as const,
+            kind: 'network' as const,
+            message: 'upstream retry budget exhausted',
+            retried: true,
+            latencyMs: Date.now() - started,
+          }),
+          message: (lastFailure?.message ?? 'upstream failed') + ' (retry budget exhausted)',
+          retried: true,
+          latencyMs: Date.now() - started,
+        };
+      }
+      await doSleep(delay);
+      nextDelayMs = null;
+    }
 
     try {
       const res = await doFetch(url, {
@@ -231,6 +355,8 @@ export async function deliver(
 
       if (res.status >= 300 && res.status < 400) {
         // 明确不跟随。上游 3xx 通常是配置错误（http→https），如实报出
+        // 这里也要丢体，否则连接池里的 socket 不会被释放（长稳会漏句柄）
+        void res.body?.cancel().catch(() => {});
         lastFailure = {
           ok: false,
           kind: 'http_4xx',
@@ -247,7 +373,8 @@ export async function deliver(
         // 只取前 300 字符做摘要，且**必须脱敏**（由调用方的日志层统一做，
         // 这里不乱截断 JSON 以免破坏可读性）
         const raw = capped.ok ? capped.text.slice(0, 300) : '';
-        const retryAfter = res.headers.get('retry-after') ?? undefined;
+        const retryAfterHeader = res.headers.get('retry-after');
+        const retryAfter = retryAfterHeader ?? undefined;
         const kind: UpstreamErrorKind =
           res.status === 429 ? 'rate_limited' : res.status >= 500 ? 'http_5xx' : 'http_4xx';
 
@@ -260,6 +387,30 @@ export async function deliver(
           retried: attempt > 1,
           latencyMs: Date.now() - started,
         };
+
+        /**
+         * 重试的等待时长**优先听上游的 `Retry-After`**。
+         *
+         * 这是「不稳定/受限供应商」场景下最容易被忽略的一点：
+         * 上游返回 `Retry-After: 3` 是在明确说「3 秒后再来」。
+         * 若我们仍按 500ms 重试，等于每次都撞在同一堵墙上 ——
+         * 三次重试全部失败，最终对外表现为「供应商不可用」，
+         * 而真实原因是我们没听它的节奏。
+         *
+         * ── 为什么不能只认 429 ──
+         * 最初只对 429 读这个头，受控实测立刻暴露问题：
+         * mock 上游返回 `503 + Retry-After: 1`（这是**非常常见**的组合，
+         * 网关型/中转型供应商的过载保护通常用 503 而非 429），
+         * 我们的退避却仍是 514ms 的指数退避，完全无视了它要求的 1s。
+         * 结果就是「重试打在它明确说别来的时刻」，大概率继续 503。
+         *
+         * 所以：**任何可重试的状态码，只要带了 Retry-After 就遵守**。
+         * 解析失败（缺头/格式怪）时退回指数退避，不阻断重试。
+         */
+        {
+          const fromUpstream = parseRetryAfterMs(retryAfterHeader);
+          if (fromUpstream !== null) nextDelayMs = fromUpstream;
+        }
 
         // 只有可重试的才继续循环；4xx 立刻返回，省掉无意义的重试
         if (!retriableStatus(res.status)) {
