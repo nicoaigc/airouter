@@ -329,6 +329,48 @@ const pluginNotice=await waitPage('plugins',
 );
 check('插件页说明声明式边界', !!pluginNotice);
 
+/**
+ * 第 7 组：滚动可达性（回归「页面超长无法滚动」）。
+ *
+ * 这个 bug 有两个叠加成因，都属于"CSS 看起来对但实际不生效"，光看代码发现不了：
+ *  1. `.shell` 用了 `min-height: 100vh`，内容超长时会真的长过视口，
+ *     而 `body{overflow:hidden}` 又禁掉整页滚动 → 超出的内容永远看不到
+ *  2. flex 子项默认 `min-height:auto` 不会收缩，`.view{overflow-y:auto}` 成了摆设；
+ *     而且当时 `.view` 这个 class 压根没挂在任何元素上（10 个 View 根元素都是裸 section）
+ *
+ * 所以要断言**行为**：内容超长时，`.view` 必须真的能滚动。
+ * 只断言"有 overflowY:auto"是不够的 —— 那正是当初那条死代码的状态。
+ */
+console.log('\n7) 滚动可达性（内容超长必须可滚）');
+for (const page of ['config', 'logs', 'guide']) {
+  await send('Page.navigate', { url: `${WEB_BASE}/#/${page}` });
+  const ready = await waitPage(page, `!!document.querySelector('.view')`, { timeoutMs: 8000 });
+  if (!ready) { check(`${page} 页滚动容器存在`, false); continue; }
+
+  const m = await evalJs(`(()=>{
+    const v=document.querySelector('.view');
+    const before=v.scrollTop;
+    v.scrollBy(0,200);            // 用 scrollBy：直接赋 scrollTop 会被滚动锚定打断
+    const after=v.scrollTop;
+    v.scrollTop=0;
+    return { sh:v.scrollHeight, ch:v.clientHeight, moved:after-before,
+             ov:getComputedStyle(v).overflowY };
+  })()`);
+
+  check(`${page} 页有 .view 滚动容器`, !!m && m.ov === 'auto', JSON.stringify(m));
+  // 内容不超长时允许不滚动；超长则必须能滚
+  const needScroll = m && m.sh > m.ch + 1;
+  check(
+    `${page} 页内容超长时可滚动`,
+    !needScroll || m.moved > 0,
+    `内容=${m?.sh} 可视=${m?.ch} 实际滚动=${m?.moved}`,
+  );
+}
+
+// 整页不应该自己滚（滚动只发生在 .view 内部）
+const docScroll = await evalJs(`document.documentElement.scrollHeight > innerHeight + 1`);
+check('整页本身不滚动（滚动收敛在 .view 内）', docScroll === false, String(docScroll));
+
 console.log('\n未捕获异常:', errs.length ? errs.slice(0,3) : 'none');
 console.log(`结果：${pass} 通过 / ${fail} 失败`);
 ws.close(); child.kill();

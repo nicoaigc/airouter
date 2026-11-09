@@ -275,7 +275,29 @@ nav { flex: 1; overflow-y: auto; padding: var(--s-4) var(--s-3) var(--s-6); }
   line-height: 1.7;
 }
 
-.main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+/**
+ * `.main` 与 `.view` 的滚动链，靠三个属性配合才成立：
+ *
+ *   .main  { display:flex; flex-direction:column; min-height:0; overflow:hidden }
+ *   .view  { flex:1; min-height:0; overflow-y:auto }
+ *
+ * 其中 **`min-height: 0` 是必须的，漏了就没有滚动**。
+ * 原因：flex 子项的 `min-height` 默认是 `auto`，意思是"不小于内容高度"。
+ * 于是内容一长，`.view` 就被撑到内容那么高，`overflow-y:auto` 永远不会触发 ——
+ * 它自己就是内容高度，没什么可滚的。
+ *
+ * 这个坑很隐蔽：CSS 看起来完全正常（`flex:1` + `overflow-y:auto`），
+ * 但行为是"页面超长看不到下面的内容"。上一版 `min-height: 100vh` 的
+ * `.shell` 又叠加放大了它，两处一起导致"无法滚动"。
+ */
+.main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 
 /* 页头：标题大写 + 字间距，副标题带 // */
 .top {
@@ -300,7 +322,20 @@ nav { flex: 1; overflow-y: auto; padding: var(--s-4) var(--s-3) var(--s-6); }
 }
 .spacer { flex: 1; }
 
-.view { flex: 1; overflow-y: auto; padding: var(--s-9); }
+/**
+ * 内容区：唯一允许纵向滚动的地方。
+ *
+ * `min-height: 0` 见 `.main` 上方注释 —— 少了它这个 overflow 就是摆设。
+ * `overscroll-behavior: contain` 防止滚到底后继续把滚动"传染"给整页，
+ * 否则触控板/手机上会有一整页回弹的错觉。
+ */
+.view {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--s-9);
+}
 
 /* ---------- 5. Components ------------------------------------------------ */
 

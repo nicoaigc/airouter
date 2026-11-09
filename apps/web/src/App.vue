@@ -110,7 +110,17 @@ const navGroups = [
     </aside>
 
     <main class="main">
-      <component :is="view" />
+      <!--
+        滚动容器必须**在这一层**，不能指望各 View 自带。
+        理由：10 个 View 的模板根元素都是裸 `<section>`，没有任何滚动样式。
+        历史上 theme.css 里写过 `.view { overflow-y: auto }`，
+        但从来没有元素带 `view` 这个 class，所以那条规则是**死代码** ——
+        这正是"页面超长无法滚动"的第二层原因。
+        在这里包一层，一次覆盖全部 View，也不会因为新增页面而漏掉。
+      -->
+      <div class="view">
+        <component :is="view" />
+      </div>
     </main>
 
     <UiHost />
@@ -118,10 +128,36 @@ const navGroups = [
 </template>
 
 <style scoped>
+/**
+ * 布局高度必须**固定为视口高度**，不能用 min-height。
+ *
+ * ── 曾经的 bug：页面超长时无法滚动 ──
+ * 旧写法是 `min-height: 100vh`。它的语义是"至少一屏高，内容多了可以更高"，
+ * 于是内容超长时 `.shell` 会真的长到超过视口。
+ * 但 `body` 上有 `overflow: hidden`（为禁掉整页滚动），
+ * 结果就是**超出的部分永远看不到，也没有任何滚动条**。
+ *
+ * 更隐蔽的是：`.view { overflow-y: auto }` 看起来是对的，实际完全失效 ——
+ * 因为 `.shell` 没有固定高度，`.main` 就被内容撑开，
+ * `.view` 的可滚动区域等于它自己的内容高度，天然滚不动。
+ *
+ * 正确做法：`.shell` 锁死 `height: 100vh`，高度约束一路传下去
+ * （`.main` 是 flex 容器、`.view` 是 flex:1 的滚动容器），
+ * 滚动只发生在 `.view` 内部，侧栏与页头保持不动。
+ *
+ * `100dvh` 优先：移动端浏览器地址栏收起/展开时 `100vh` 会算错，
+ * 导致底部被裁掉一截。`dvh` 是动态视口高度，能自动跟随。
+ * 前面用 `100vh` 兜底，旧浏览器不认 dvh 时仍能正常显示。
+ */
 .shell {
   display: grid;
   grid-template-columns: 200px 1fr;
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
+  /* 关键：grid 子项默认 min-height:auto 会被内容撑开，
+     必须显式归零，否则内部 flex 链条的滚动容器依然失效 */
+  min-height: 0;
+  overflow: hidden;
 }
 
 .sidebar {
@@ -131,9 +167,14 @@ const navGroups = [
   padding: var(--s-6) var(--s-4);
   border-right: 1px solid var(--border);
   background: var(--shell);
-  position: sticky;
-  top: 0;
-  height: 100vh;
+  /**
+   * 不再需要 sticky：父级 `.shell` 已经锁死视口高度且不滚动，
+   * 侧栏自然就在原位。保留 sticky 反而有害 ——
+   * 它在一个 `overflow: hidden` 的容器里等于无操作，容易让人误判布局逻辑。
+   */
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .brand {
