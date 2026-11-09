@@ -7,14 +7,15 @@ import {
   type PluginRegistry,
 } from '@airouter/plugins';
 import { loadRateLimitStrategies, type Database, type RetentionPolicy } from '@airouter/storage';
-import { IdempotencyCache, RateLimiter } from '@airouter/core';
-import type { CircuitBreaker, RouteOrdering } from '@airouter/core';
+import { IdempotencyCache, RateLimiter, createCircuitBreaker, createRoundRobinCursor } from '@airouter/core';
+import type { CircuitBreaker, RouteOrdering, RoundRobinCursor } from '@airouter/core';
 import type { deliver, StreamOpenOptions, StreamOpenResult } from '@airouter/upstream';
 import { registerAdminRoutes } from './admin-routes';
 import { registerDataPlane } from './chat-routes';
 import { registerAnthropicRoutes } from './anthropic-routes';
 import { registerLocalBoundary } from './local-boundary';
 import { registerObservabilityRoutes } from './observability-routes';
+import { registerCircuitRoutes } from './circuit-routes';
 import { registerPortabilityRoutes } from './portability-routes';
 import { registerCatalogRoutes } from './catalog-routes';
 import { registerPluginRoutes } from './plugin-routes';
@@ -46,6 +47,8 @@ export interface BuildAppOptions {
   strategy?: RouteOrdering;
   /** 熔断器，默认每进程一个 */
   breaker?: CircuitBreaker;
+  /** round_robin 游标；不传则每进程一个 */
+  rrCursor?: RoundRobinCursor;
   /** 每 Key 每窗口的配额；不传即不限制 */
   quota?: { windowSeconds: number; maxRequests: number };
   /**
@@ -129,6 +132,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       disableRequestLogging: options.logRequests !== true,
     }),
   });
+  /**
+   * 熔断器与 round_robin 游标：**必须全进程共用同一实例**。
+   *
+   * 原先只在 options 传入时才共用，不传时两个 register* 各自 new 一个 ——
+   * 而 Anthropic 入口的注释明确写着「必须共用」。实际行为与注释相反：
+   * OpenAI 侧熔断了，Anthropic 侧还在打同一个 Key，熔断形同虚设。
+   *
+   * 定义在 buildApp 顶层（而非 if(options.database) 分支内），
+   * 是为了让数据面注入与 /circuits 只读端点引用同一份实例。
+   */
+  const sharedBreaker = options.breaker ?? createCircuitBreaker();
+  const sharedRrCursor = options.rrCursor ?? createRoundRobinCursor();
+  /** 暴露给管理面：策略变严后必须能看出「哪些 Key 被冻、还要等多久」 */
+  app.decorate('circuitBreaker', sharedBreaker);
+
   const registry = options.plugins ?? createPluginRegistry();
 
   /**
@@ -331,7 +349,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(options.deliverImpl ? { deliverImpl: options.deliverImpl } : {}),
       ...(options.openStreamImpl ? { openStreamImpl: options.openStreamImpl } : {}),
       ...(options.strategy ? { strategy: options.strategy } : {}),
-      ...(options.breaker ? { breaker: options.breaker } : {}),
+      breaker: sharedBreaker,
+      rrCursor: sharedRrCursor,
       ...(options.quota ? { quota: options.quota } : {}),
       limiter,
       idempotency: idemCache,
@@ -350,7 +369,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(options.deliverImpl ? { deliverImpl: options.deliverImpl } : {}),
       ...(options.openStreamImpl ? { openStreamImpl: options.openStreamImpl } : {}),
       ...(options.strategy ? { strategy: options.strategy } : {}),
-      ...(options.breaker ? { breaker: options.breaker } : {}),
+      breaker: sharedBreaker,
+      rrCursor: sharedRrCursor,
       ...(options.quota ? { quota: options.quota } : {}),
       limiter,
       idempotency: idemCache,
@@ -388,6 +408,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   if (options.database) {
     registerAdminRoutes(app, options.database);
     registerObservabilityRoutes(app, options.database, options.retention);
+    /** 熔断状态可观测性：策略变严后，必须能看出"哪些 Key 被冻、还要等多久" */
+    registerCircuitRoutes(app, sharedBreaker);
     registerPortabilityRoutes(app, options.database);
     registerCatalogRoutes(app, {
       database: options.database,

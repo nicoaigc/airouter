@@ -1,12 +1,30 @@
 /**
- * 熔断状态机（FR-14）。
+ * 熔断状态机（FR-14）—— 分级冻结 + 指数退避。
  *
- * 重点验证两件容易被写错的事：
+ * ── 这版测试为什么整体重写 ──
+ * 策略本身变了，旧断言已经不代表正确行为。最典型的两条：
+ *
+ *  旧：「连续失败达到阈值 5 次 → 才 open」+「非瞬时错误不累计，10 次 401 也不熔断」
+ *  新：「**第 1 次失败就 open**」+「401 冻结 1 小时」（对齐原项目）
+ *
+ * 为什么这个改动是对的：旧策略下，一个正在抽风的 Key 会被**连打 5 次**
+ * 才被保护起来，每次都让用户多等一个超时；30 秒后又自动半开，
+ * 而供应商抖动周期常常是分钟级 —— 于是「半开→又失败→再冻 30 秒」反复循环，
+ * 用户侧表现为「一直在断」。新策略第 1 次失败就休息 60 秒起，且按类型分级。
+ *
+ * 仍然重点验证两件容易被写错的事：
  *  1. Half-Open 的**单探测闸门**在并发下真的只放 1 个
- *  2. 非瞬时错误（401）**不**计入熔断，且不会把探测权永久锁死
+ *  2. 探测失败后闸门必须释放，不能把候选永久锁死
  */
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
-import { createCircuitBreaker, classifyError, DEFAULT_CIRCUIT_POLICY } from '@airouter/core';
+import {
+  createCircuitBreaker,
+  classifyError,
+  freezeMsFor,
+  DEFAULT_CIRCUIT_POLICY,
+  FREEZE_DURATIONS,
+  BACKOFF_SCHEDULE_MS,
+} from '@airouter/core';
 
 const KEY = 'key-1';
 const MODEL = 'model-a';
@@ -14,14 +32,15 @@ const MODEL = 'model-a';
 let breaker: ReturnType<typeof createCircuitBreaker>;
 
 beforeEach(() => {
-  breaker = createCircuitBreaker({ failureThreshold: 3, openDurationMs: 1000, successThreshold: 1 });
+  // 用真实的默认策略，不再自定义阈值 —— 否则测的不是生产行为
+  breaker = createCircuitBreaker();
 });
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('A. 错误分级（避免把配置错误当上游故障）', () => {
+describe('A. 错误分级（冻结时长要匹配错误的可恢复性）', () => {
   it.each([
     ['timeout', undefined, 'transient'],
     ['network', undefined, 'transient'],
@@ -46,157 +65,219 @@ describe('A. 错误分级（避免把配置错误当上游故障）', () => {
   });
 });
 
-describe('B. Closed → Open', () => {
-  it('初始为 closed 且允许通过', () => {
-    const d = breaker.decide(KEY, MODEL);
-    expect(d.allow).toBe(true);
-    expect(d.status).toBe('closed');
+describe('B. 冻结时长阶梯（对齐原项目 _FREEZE_DURATIONS / _BACKOFF_SCHEDULE）', () => {
+  it('第 1 次瞬时失败 → 60s（不是等攒够 5 次）', () => {
+    expect(freezeMsFor('transient', 1)).toBe(60_000);
   });
 
-  it('连续失败达到阈值 → open，随后拒绝', () => {
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
+  it('第 2/3/4/5 次 → 60/120/240/480s', () => {
+    expect(freezeMsFor('transient', 2)).toBe(60_000);
+    expect(freezeMsFor('transient', 3)).toBe(120_000);
+    expect(freezeMsFor('transient', 4)).toBe(240_000);
+    expect(freezeMsFor('transient', 5)).toBe(480_000);
+  });
+
+  it('第 6 次起封顶在阶梯末档（480s）', () => {
+    expect(freezeMsFor('transient', 6)).toBe(480_000);
+    // 超出阶梯后继续翻倍，但被升级封顶 1h 拦住
+    expect(freezeMsFor('transient', 7)).toBeLessThanOrEqual(FREEZE_DURATIONS.transient * 60);
+  });
+
+  it('auth 错误 → 1 小时且不参与指数退避', () => {
+    expect(freezeMsFor('auth', 1)).toBe(60 * 60_000);
+    // 连续多次也是 1h，不翻倍 —— 因为重试永远不会好
+    expect(freezeMsFor('auth', 5)).toBe(60 * 60_000);
+  });
+
+  it('bad_request → 30 分钟且不参与指数退避', () => {
+    expect(freezeMsFor('bad_request', 1)).toBe(30 * 60_000);
+    expect(freezeMsFor('bad_request', 5)).toBe(30 * 60_000);
+  });
+
+  it('client（无法归因）→ 0，不冻结', () => {
+    expect(freezeMsFor('client', 1)).toBe(0);
+  });
+
+  it('常量与原项目数值一致（防止后续被随手改掉）', () => {
+    expect(FREEZE_DURATIONS.bad_request).toBe(30 * 60_000);
+    expect(FREEZE_DURATIONS.auth).toBe(60 * 60_000);
+    expect(FREEZE_DURATIONS.transient).toBe(60_000);
+    expect([...BACKOFF_SCHEDULE_MS]).toEqual([60_000, 120_000, 240_000, 480_000, 480_000]);
+    expect(DEFAULT_CIRCUIT_POLICY.failureThreshold).toBe(10);
+  });
+});
+
+describe('C. 核心行为变化：第 1 次失败就冻结', () => {
+  it('初始为 closed 且允许通过', () => {
+    expect(breaker.decide(KEY, MODEL).allow).toBe(true);
+    expect(breaker.snapshot(KEY, MODEL).status).toBe('closed');
+  });
+
+  it('**一次**瞬时失败就 open（旧策略要 5 次，这正是"经常断"的根因之一）', () => {
+    breaker.recordFailure(KEY, MODEL, 'transient');
     const d = breaker.decide(KEY, MODEL);
     expect(d.allow).toBe(false);
-    expect(d.reason).toBe('circuit_open');
     expect(d.status).toBe('open');
+    // 冻结约 60s
+    expect(d.retryAfterMs).toBeGreaterThan(55_000);
+    expect(d.retryAfterMs).toBeLessThanOrEqual(60_000);
   });
 
-  it('成功会把失败计数清零，不会因"历史累计"误熔断', () => {
+  it('连续多次失败会让冻结时长指数增长（不是永远 30 秒）', () => {
+    breaker.recordFailure(KEY, MODEL, 'transient'); // 1 → 60s
+    const first = breaker.snapshot(KEY, MODEL).frozenForMs!;
+
+    breaker.recordFailure(KEY, MODEL, 'transient'); // 2 → 60s
+    breaker.recordFailure(KEY, MODEL, 'transient'); // 3 → 120s
+    const third = breaker.snapshot(KEY, MODEL).frozenForMs!;
+
+    // 第 3 次的冻结时长应明显大于第 1 次
+    expect(third).toBeGreaterThan(first);
+    expect(third).toBeGreaterThan(110_000);
+  });
+
+  it('成功会把失败计数清零，不会因"历史累计"越冻越久', () => {
     breaker.recordFailure(KEY, MODEL, 'transient');
     breaker.recordFailure(KEY, MODEL, 'transient');
+    expect(breaker.snapshot(KEY, MODEL).failures).toBe(2);
+
     breaker.recordSuccess(KEY, MODEL);
-    breaker.recordFailure(KEY, MODEL, 'transient');
-    // 若计数未清零，此时已达 3；清零后应为 1
-    expect(breaker.decide(KEY, MODEL).allow).toBe(true);
-    expect(breaker.snapshot(KEY, MODEL).failures).toBe(1);
+    expect(breaker.snapshot(KEY, MODEL).failures).toBe(0);
+    expect(breaker.snapshot(KEY, MODEL).status).toBe('closed');
   });
 
-  it('非瞬时错误不累计：10 次 401 也不熔断', () => {
-    for (let i = 0; i < 10; i += 1) breaker.recordFailure(KEY, MODEL, 'auth');
+  it('401 也会冻结，且时长是 1 小时（旧策略完全不计数，等于每次都在白试）', () => {
+    breaker.recordFailure(KEY, MODEL, 'auth');
     const d = breaker.decide(KEY, MODEL);
-    expect(d.allow).toBe(true);
-    expect(d.status).toBe('closed');
+    expect(d.allow).toBe(false);
+    expect(d.retryAfterMs).toBeGreaterThan(59 * 60_000);
+  });
+
+  it('client 类错误不冻结（否则会把正常 Key 误关）', () => {
+    breaker.recordFailure(KEY, MODEL, 'client');
+    expect(breaker.decide(KEY, MODEL).allow).toBe(true);
+    expect(breaker.snapshot(KEY, MODEL).status).toBe('closed');
   });
 
   it('按 (keyPk, model) 隔离：一个候选熔断不影响另一个', () => {
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
+    breaker.recordFailure(KEY, MODEL, 'transient');
     expect(breaker.decide(KEY, MODEL).allow).toBe(false);
     expect(breaker.decide('key-2', MODEL).allow).toBe(true);
     expect(breaker.decide(KEY, 'model-b').allow).toBe(true);
   });
 });
 
-describe('C. Open → Half-Open（惰性转移）', () => {
-  it('冷却期未到仍是 open', () => {
+describe('D. 半开态与单探测闸门', () => {
+  /** 把时间推进到冻结到期 */
+  function expireFreeze(): void {
     vi.useFakeTimers();
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
-    vi.advanceTimersByTime(500);
+    vi.setSystemTime(Date.now() + 61_000);
+  }
+
+  it('冻结未到时仍是 open', () => {
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 30_000);
     expect(breaker.decide(KEY, MODEL).status).toBe('open');
+    expect(breaker.decide(KEY, MODEL).allow).toBe(false);
   });
 
-  it('冷却期到 → half_open，且放行 1 个探测', () => {
-    vi.useFakeTimers();
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
-    vi.advanceTimersByTime(1000);
-    const d = breaker.decide(KEY, MODEL);
-    expect(d.allow).toBe(true);
-    expect(d.status).toBe('half_open');
+  it('冻结到期 → half_open，且只放行 1 个探测', () => {
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    expireFreeze();
+
+    const first = breaker.decide(KEY, MODEL);
+    expect(first.allow).toBe(true);
+    expect(first.status).toBe('half_open');
+
+    // 后续请求被"探测在途"挡住
+    const second = breaker.decide(KEY, MODEL);
+    expect(second.allow).toBe(false);
+    expect(second.reason).toBe('probe_in_flight');
   });
-});
 
-describe('D. Half-Open 单探测闸门（并发只放 1 个）', () => {
-  it('连续 10 次 decide 只有第 1 个被放行', () => {
-    vi.useFakeTimers();
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
-    vi.advanceTimersByTime(1000);
+  it('并发 10 次 decide 只有第 1 个被放行（同步闸门不可被 await 打断）', () => {
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    expireFreeze();
 
-    const decisions = Array.from({ length: 10 }, () => breaker.decide(KEY, MODEL));
-    const allowed = decisions.filter((d) => d.allow);
-    expect(allowed).toHaveLength(1);
-    expect(allowed[0]?.status).toBe('half_open');
-
-    // 其余 9 个都应以 probe_in_flight 被拒
-    const rejected = decisions.filter((d) => !d.allow);
-    expect(rejected).toHaveLength(9);
-    expect(rejected.every((d) => d.reason === 'probe_in_flight')).toBe(true);
+    const allowed = Array.from({ length: 10 }, () => breaker.decide(KEY, MODEL).allow);
+    expect(allowed.filter(Boolean)).toHaveLength(1);
+    expect(allowed[0]).toBe(true);
   });
 
   it('探测成功后回到 closed，闸门随之释放', () => {
-    vi.useFakeTimers();
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
-    vi.advanceTimersByTime(1000);
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    expireFreeze();
 
     expect(breaker.decide(KEY, MODEL).allow).toBe(true);
     breaker.recordSuccess(KEY, MODEL);
 
-    const after = breaker.decide(KEY, MODEL);
-    expect(after.status).toBe('closed');
-    expect(after.allow).toBe(true);
-  });
-
-  it('探测遇到瞬时错误 → 立刻回 open 并重新计时', () => {
-    vi.useFakeTimers();
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
-    vi.advanceTimersByTime(1000);
-    breaker.decide(KEY, MODEL);
-    breaker.recordFailure(KEY, MODEL, 'transient');
-
-    expect(breaker.snapshot(KEY, MODEL).status).toBe('open');
-    // 重新计时：再过一半冷却期仍不应放行
-    vi.advanceTimersByTime(500);
-    expect(breaker.decide(KEY, MODEL).allow).toBe(false);
-  });
-
-  it('探测遇到 401（非瞬时）不会把闸门永久锁死', () => {
-    vi.useFakeTimers();
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
-    vi.advanceTimersByTime(1000);
-
-    // 抢到探测权
+    expect(breaker.snapshot(KEY, MODEL).status).toBe('closed');
+    // 闸门释放后可以再次放行多个
     expect(breaker.decide(KEY, MODEL).allow).toBe(true);
-    // 探测失败但是认证错误
-    breaker.recordFailure(KEY, MODEL, 'auth');
+  });
 
-    /**
-     * 这是本文件最重要的一条断言：
-     * 若 probeInFlight 没被还回去，这条候选将永远拒绝服务且无任何恢复路径。
-     * 正确行为是：仍处于 half_open，但闸门已释放，下一次可以再探测。
-     */
-    const next = breaker.decide(KEY, MODEL);
-    expect(next.allow).toBe(true);
-    expect(next.status).toBe('half_open');
+  it('探测遇到瞬时错误 → 立刻回 open，且冻结时长按失败次数增长', () => {
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    expireFreeze();
+    expect(breaker.decide(KEY, MODEL).allow).toBe(true);
+
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    const s = breaker.snapshot(KEY, MODEL);
+    expect(s.status).toBe('open');
+    expect(s.failures).toBe(2);
+  });
+
+  it('探测遇到 401 不会把闸门永久锁死', () => {
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    expireFreeze();
+    expect(breaker.decide(KEY, MODEL).allow).toBe(true);
+
+    // 401 → 冻 1 小时，但闸门必须释放（否则这个候选再无出口）
+    breaker.recordFailure(KEY, MODEL, 'auth');
+    const d = breaker.decide(KEY, MODEL);
+    expect(d.reason).toBe('circuit_open');
+    // 不是 probe_in_flight —— 说明闸门已释放，只是被新冻结挡住
+    expect(d.reason).not.toBe('probe_in_flight');
   });
 });
 
-describe('E. 重置与观察', () => {
+describe('E. 运维可见性与重置', () => {
+  it('listOpen 只列出被冻的条目，并给出剩余等待时间', () => {
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    breaker.recordFailure('key-2', MODEL, 'auth');
+    // 未失败的不出现
+    breaker.decide('key-3', MODEL);
+
+    const open = breaker.listOpen();
+    expect(open).toHaveLength(2);
+    expect(open.every((o) => o.status === 'open')).toBe(true);
+    expect(open.every((o) => o.retryAfterMs > 0)).toBe(true);
+    // 401 的等待时间应远大于瞬时错误
+    const authOne = open.find((o) => o.key.startsWith('key-2'))!;
+    const transientOne = open.find((o) => o.key.startsWith(KEY))!;
+    expect(authOne.retryAfterMs).toBeGreaterThan(transientOne.retryAfterMs);
+  });
+
   it('reset 单个 (key, model) 只清那一个', () => {
-    for (let i = 0; i < 3; i += 1) {
-      breaker.recordFailure(KEY, MODEL, 'transient');
-      breaker.recordFailure('key-2', MODEL, 'transient');
-    }
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    breaker.recordFailure(KEY, 'model-b', 'transient');
     breaker.reset(KEY, MODEL);
     expect(breaker.decide(KEY, MODEL).allow).toBe(true);
-    expect(breaker.decide('key-2', MODEL).allow).toBe(false);
+    expect(breaker.decide(KEY, 'model-b').allow).toBe(false);
   });
 
   it('reset 单 key 清掉它的所有 model', () => {
-    for (let i = 0; i < 3; i += 1) {
-      breaker.recordFailure(KEY, 'm1', 'transient');
-      breaker.recordFailure(KEY, 'm2', 'transient');
-    }
+    breaker.recordFailure(KEY, MODEL, 'transient');
+    breaker.recordFailure(KEY, 'model-b', 'transient');
     breaker.reset(KEY);
-    expect(breaker.decide(KEY, 'm1').allow).toBe(true);
-    expect(breaker.decide(KEY, 'm2').allow).toBe(true);
+    expect(breaker.decide(KEY, MODEL).allow).toBe(true);
+    expect(breaker.decide(KEY, 'model-b').allow).toBe(true);
   });
 
   it('reset 无参清空全部（测试隔离用）', () => {
-    for (let i = 0; i < 3; i += 1) breaker.recordFailure(KEY, MODEL, 'transient');
+    breaker.recordFailure(KEY, MODEL, 'transient');
     breaker.reset();
     expect(breaker.size()).toBe(0);
-  });
-
-  it('默认策略阈值合理（不会 1 次失败就熔断）', () => {
-    expect(DEFAULT_CIRCUIT_POLICY.failureThreshold).toBeGreaterThan(1);
-    expect(DEFAULT_CIRCUIT_POLICY.openDurationMs).toBeGreaterThan(1000);
   });
 });

@@ -27,6 +27,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { errorBody, ERROR_CODES } from '@airouter/contracts';
 import {
   arrangeCandidates,
+  createRoundRobinCursor,
+  type RoundRobinCursor,
   classifyError,
   createCircuitBreaker,
   redactText,
@@ -72,6 +74,8 @@ export interface AnthropicPlaneOptions {
   now?: () => Date;
   strategy?: RouteOrdering;
   breaker?: ReturnType<typeof createCircuitBreaker>;
+  /** round_robin 游标；不传则各自新建（测试隔离用） */
+  rrCursor?: RoundRobinCursor;
   quota?: { windowSeconds: number; maxRequests: number };
   /** 限流器（FR-13），与 OpenAI 入口共用同一个实例 */
   limiter?: RateLimiter;
@@ -110,6 +114,8 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
   const now = opts.now ?? (() => new Date());
   const strategy = opts.strategy ?? 'priority';
   const breaker = opts.breaker ?? createCircuitBreaker();
+  /** round_robin 游标：默认共享一个，保证跨请求轮转（见 rr-cursor.ts） */
+  const rrCursor = opts.rrCursor ?? createRoundRobinCursor();
   const quota = opts.quota ?? { windowSeconds: 0, maxRequests: 0 };
   const limiter = opts.limiter;
   const idempotency = opts.idempotency;
@@ -285,7 +291,9 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
     }
 
     const isStream = body.stream === true;
-    const ordered = arrangeCandidates(candidates, strategy);
+    const ordered = arrangeCandidates(candidates, strategy, {
+      rrCursor: (groupKey, size) => rrCursor.next(alias + '::' + groupKey, size),
+    });
 
     if (isStream) {
       return handleStream(req, reply, { traceId, startedAt, body, alias, clientKeyPk: clientKeyPk, ordered });

@@ -32,6 +32,8 @@ import {
 } from '@airouter/storage';
 import {
   arrangeCandidates,
+  createRoundRobinCursor,
+  type RoundRobinCursor,
   type AttemptFailure,
   classifyError,
   createCircuitBreaker,
@@ -45,6 +47,7 @@ import { createSseWriter } from './sse-writer';
 import { prefetchUntilCommittable } from './stream-commit';
 import { safeLog } from './safe-log';
 import { createGuardedWriter } from './tool-integrity';
+import { filterByCircuit } from './candidate-filter';
 import { idempotencyKeyOf, runPreflight } from './preflight';
 import { traceIdFor } from './trace';
 
@@ -60,6 +63,8 @@ export interface DataPlaneOptions {
   strategy?: RouteOrdering;
   /** 熔断器，默认按 (key_pk, real_model) 维度新建一个 */
   breaker?: CircuitBreaker;
+  /** round_robin 游标；不传则每个 handler 各自新建（测试隔离用） */
+  rrCursor?: RoundRobinCursor;
   /** 每个 Key 的配额配置；不传表示不限制 */
   quota?: { windowSeconds: number; maxRequests: number };
   /**
@@ -111,6 +116,8 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
   const now = opts.now ?? (() => new Date());
   const strategy = opts.strategy ?? 'priority';
   const breaker = opts.breaker ?? createCircuitBreaker();
+  /** round_robin 游标：默认共享一个，保证跨请求轮转（见 rr-cursor.ts） */
+  const rrCursor = opts.rrCursor ?? createRoundRobinCursor();
   const quota = opts.quota ?? { windowSeconds: 0, maxRequests: 0 };
   const limiter = opts.limiter;
   const idempotency = opts.idempotency;
@@ -246,20 +253,21 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
     }
 
     /* ── 5. 逐个尝试（含熔断 / 配额 / fallback） ───────────── */
-    const ordered = arrangeCandidates(candidates, strategy);
+    /* round_robin 的 offset 必须跨请求递增；不传 rrCursor 时恒为 0，
+       那正是「每次都打第一个 Key」的根因。分组键 alias+priority 保留主备语义。 */
+    const ordered = arrangeCandidates(candidates, strategy, {
+      rrCursor: (groupKey, size) => rrCursor.next(`${alias}::${groupKey}`, size),
+    });
 
     const attempt = await tryCandidates({
       candidates: ordered,
-      /**
-       * 跳过判断必须放在投递之前，且对每一种跳过原因分别记录。
-       * 合并成一个布尔值会让运维无法判断"该等一会还是该去改配置"。
-       */
+      /* 跳过原因分别记录：合并成一个布尔值会让运维无法判断"该等还是该改配置" */
       skipReason: (c) => {
         const decision = breaker.decide(c.keyPk, c.realModel);
         if (!decision.allow) {
           return decision.reason === 'probe_in_flight'
             ? 'circuit half-open: another probe is in flight'
-            : 'circuit open';
+            : `circuit open${decision.retryAfterMs ? ` (~${Math.ceil(decision.retryAfterMs / 1000)}s left)` : ''}`;
         }
         /**
          * 配额检查是异步的，放在这里会让 skipReason 变成 async ——
@@ -414,17 +422,13 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
   };
 
   /**
-   * 流式处理（FR-07 / FR-09）。
+   * 流式处理（FR-07 / FR-09）。顺序即正确性：
+   *   1. 解析别名 → 展开候选
+   *   2. openStream() 只拿首 chunk，**不向客户端写一个字节**
+   *   3. 预读确认健康 → 提交 200 → 写出缓冲 → 转发其余
+   *   4. 全部候选失败 → 干净 503（客户端收到 JSON 错误，不是半截 SSE）
    *
-   * 顺序是本函数全部要点，任何调换都会破坏正确性：
-   *
-   *   1. 解析别名 → 展开候选（与非流式相同）
-   *   2. 对每个候选 openStream() —— 只拿到首 chunk，**不向客户端写一个字节**
-   *   3. 首 chunk 到手 → writer.start() 提交 200 → 补写首 chunk → 转发其余
-   *   4. 全部候选都没拿到首 chunk → 返回 503，且客户端收到的是干净的 JSON 错误
-   *
-   * 第 2 步的"不写字节"是 FR-09 的实质：一旦写了响应头，就再也无法改成 503。
-   * 旧系统 RK-11 的空流问题正是因为在拿到首 chunk 前就开始了响应。
+   * 第 2/3 步的「先不写」是 FR-09 的实质：写了响应头就再也无法改成 503。
    */
   const streamHandler = async (
     req: FastifyRequest,
@@ -474,22 +478,31 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
     }
 
     const failures: AttemptFailure[] = [];
-    const ordered = arrangeCandidates(candidates, strategy);
+    /**
+       * round_robin 的起始偏移必须**跨请求**递增，否则等于没轮转。
+       *
+       * 分组键用 alias + priority：同优先级组内轮转，跨优先级仍按主备语义。
+       * 不传 rrCursor 时 arrangeCandidates 内部 offset 恒为 0 ——
+       * 这正是之前「每次都打第一个 Key」的根因。
+       */
+      const ordered = arrangeCandidates(candidates, strategy, {
+        rrCursor: (groupKey, size) => rrCursor.next(`${alias}::${groupKey}`, size),
+      });
 
     /* ── 阶段 A：逐个尝试直到拿到首 chunk（此时仍未写成任何响应） ── */
-    for (const c of ordered) {
-      const decision = breaker.decide(c.keyPk, c.realModel);
-      if (!decision.allow) {
-        failures.push({
-          keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
-          kind: 'skipped',
-          reason: decision.reason === 'probe_in_flight'
-            ? 'circuit half-open: another probe is in flight'
-            : 'circuit open',
-        });
-        continue;
-      }
+    /* 熔断过滤 + 全部跳过时降级放行一个（语义见 candidate-filter.ts） */
+    const filtered = filterByCircuit(ordered, breaker);
+    for (const s of filtered.skipped) {
+      failures.push({
+        keyPk: s.candidate.keyPk,
+        accountName: s.candidate.accountName,
+        realModel: s.candidate.realModel,
+        kind: 'skipped',
+        reason: s.reason,
+      });
+    }
 
+    for (const c of filtered.passable) {
       /**
        * 配额硬预占（流式路径，与非流式同源）。
        *

@@ -70,6 +70,26 @@ export interface TryCandidatesInput<T> {
    * 返回原因字符串表示跳过，null 表示可用。
    */
   skipReason?: (c: ExpandedCandidate) => string | null;
+  /**
+   * 降级放行：当**全部**候选都被跳过（一个都没真正尝试）时，
+   * 是否强行尝试第一个被跳过的候选。
+   *
+   * ── 这是在修一个真实退化 ──
+   * 熔断策略改成「失败一次即冻结」后出现了一个副作用：
+   * 幂等重试（同键再试一次）场景下，第一次失败把唯一的 Key 冻了 60 秒，
+   * 第二次请求「所有候选都被跳过」→ 直接 503，一次上游都没打。
+   *
+   * 这对用户是荒谬的体验：他明确在等结果，而我们连试都没试就拒绝了。
+   * 「全部跳过」和「试一次失败」，后者一定不更差 ——
+   * 熔断的意义是**不要反复打**，不是**一次都不许打**。
+   *
+   * 所以：全部被跳过时放行一个（优先放行剩余冻结时间最短的），
+   * 让这一请求充当一次 best-effort 探测。成功了熔断器会立即恢复
+   * （见 recordSuccess 对 open 态的处理），失败了也只是维持冻结。
+   *
+   * 设为 false 可关闭该行为（严格熔断语义）。
+   */
+  allowFallbackWhenAllSkipped?: boolean;
   /** 每次尝试后的钩子，用于 markSuccess / markFailure 之类 */
   onAttempt?: (c: ExpandedCandidate, outcome: 'ok' | 'failed', kind?: string) => void;
 }
@@ -88,20 +108,56 @@ export async function tryCandidates<T>(
   let fallbackCount = 0;
   const started = Date.now();
 
+  /**
+   * 第一轮：按 skipReason 过滤，记录被跳过的候选。
+   *
+   * 把「过滤」与「尝试」分成两轮而不是边判边试，是为了实现
+   * `allowFallbackWhenAllSkipped`：必须先知道"是否全部被跳过"，
+   * 才能决定要不要降级放行 —— 而这个信息在边判边试的写法里拿不到。
+   */
+  const skipped: Array<{ c: ExpandedCandidate; reason: string }> = [];
+  const usable: ExpandedCandidate[] = [];
   for (const c of input.candidates) {
     const skip = input.skipReason?.(c) ?? null;
-    if (skip) {
+    if (skip) skipped.push({ c, reason: skip });
+    else usable.push(c);
+  }
+
+  /**
+   * 全部被跳过 → 降级放行一个（默认开启，见 allowFallbackWhenAllSkipped 注释）。
+   *
+   * 选「最后一个」而不是第一个：候选是按策略排好序的，最后一个是
+   * 优先级最低/负载最轻的那个，用它试探对主链路的影响最小。
+   * 单 Key 场景下只有一个可选，行为等价于"直接试它一次"。
+   */
+  const allowDegraded = input.allowFallbackWhenAllSkipped ?? true;
+  if (usable.length === 0 && skipped.length > 0 && allowDegraded) {
+    const pick = skipped[skipped.length - 1]!;
+    // 被跳过的原因仍要留在 failures 里，运维才能看到"这次是降级尝试"
+    failures.push({
+      keyPk: pick.c.keyPk,
+      accountName: pick.c.accountName,
+      realModel: pick.c.realModel,
+      kind: 'skipped',
+      reason: `${pick.reason} (degraded: all candidates skipped, trying anyway)`,
+    });
+    fallbackCount += 1;
+    usable.push(pick.c);
+  } else {
+    // 常规路径：被跳过的一律记为失败原因
+    for (const s of skipped) {
       failures.push({
-        keyPk: c.keyPk,
-        accountName: c.accountName,
-        realModel: c.realModel,
+        keyPk: s.c.keyPk,
+        accountName: s.c.accountName,
+        realModel: s.c.realModel,
         kind: 'skipped',
-        reason: skip,
+        reason: s.reason,
       });
       fallbackCount += 1;
-      continue;
     }
+  }
 
+  for (const c of usable) {
     const res = await input.deliver(c);
     if (res.ok) {
       input.onAttempt?.(c, 'ok');

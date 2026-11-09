@@ -128,12 +128,18 @@ async function call(a: FastifyInstance, secret: string, alias: string) {
 }
 
 describe('A. 熔断接入投递路径（FR-14）', () => {
-  it('连续失败达阈值后，该候选被跳过并直接走 fallback', async () => {
-    const breaker = createCircuitBreaker({ failureThreshold: 2, openDurationMs: 60_000, successThreshold: 1 });
+  it('失败一次即熔断该候选，后续请求直接走 fallback', async () => {
+    /**
+     * 语义变化（对齐原项目）：**第 1 次失败就冻结**，不再攒够 N 次。
+     *
+     * 旧策略要失败 5 次才保护，意味着一个抽风的 Key 会被连打 5 次，
+     * 每次都让用户多等一个超时 —— 这正是经常断的根因之一。
+     */
+    const breaker = createCircuitBreaker();
     const { secret } = await seedTwoAccounts('fb');
     await build({ breaker });
 
-    // 第 1 次：A 失败 → B 成功（A 计 1 次失败）
+    // 第 1 次：A 失败（立即熔断）→ B 成功
     activeDeliver = stub([
       { ok: false, kind: 'http_5xx', statusCode: 500, message: 'a down' },
       { ok: true, body: okBody },
@@ -141,15 +147,7 @@ describe('A. 熔断接入投递路径（FR-14）', () => {
     const r1 = await call(app!, secret, 'fb');
     expect(r1.statusCode).toBe(200);
 
-    // 第 2 次：A 再失败 → 达阈值 → 熔断；B 成功
-    activeDeliver = stub([
-      { ok: false, kind: 'http_5xx', statusCode: 500, message: 'a down' },
-      { ok: true, body: okBody },
-    ]).fn;
-    const r2 = await call(app!, secret, 'fb');
-    expect(r2.statusCode).toBe(200);
-
-    // 第 3 次：A 应被熔断器直接跳过，只有 B 被调用（calls 只有 1 次）
+    // 第 2 次：A 应被熔断器直接跳过，只有 B 被调用（calls 只有 1 次）
     const s3 = stub([{ ok: true, body: okBody }]);
     activeDeliver = s3.fn;
     const r3 = await call(app!, secret, 'fb');
@@ -159,26 +157,47 @@ describe('A. 熔断接入投递路径（FR-14）', () => {
     expect(s3.calls[0]?.secret).toBe('sk-key-bbbb-2222');
   });
 
-  it('401 不计入熔断：连试 5 次仍然会真的发出请求', async () => {
-    const breaker = createCircuitBreaker({ failureThreshold: 2, openDurationMs: 60_000, successThreshold: 1 });
+  it('401 也冻结（1 小时）：第 2 次起不再真的发出请求，省掉无意义往返', async () => {
+    /**
+     * 语义变化（对齐原项目）：401 以前**完全不计数**，于是配错 Key 的账户
+     * 每次请求都被尝试一遍，默默浪费往返。现在按 auth 类冻 1 小时 ——
+     * 重试一万次也还是 401，冻住才是对的。
+     */
+    const breaker = createCircuitBreaker();
     const { secret } = await seedTwoAccounts('auth');
     await build({ breaker });
 
-    for (let i = 0; i < 5; i += 1) {
-      const s = stub([
-        { ok: false, kind: 'http_4xx', statusCode: 401, message: 'bad key' },
-        { ok: false, kind: 'http_4xx', statusCode: 401, message: 'bad key' },
-      ]);
-      activeDeliver = s.fn;
-      const r = await call(app!, secret, 'auth');
-      expect(r.statusCode).toBe(503);
-      // 若 401 被计入熔断，到第 3 次开始就不会再真正投递了
-      expect(s.calls.length).toBe(2);
-    }
+    // 第 1 次：两个候选都 401，都会真的投递（各自被冻）
+    const s1 = stub([
+      { ok: false, kind: 'http_4xx', statusCode: 401, message: 'bad key' },
+      { ok: false, kind: 'http_4xx', statusCode: 401, message: 'bad key' },
+    ]);
+    activeDeliver = s1.fn;
+    const r1 = await call(app!, secret, 'auth');
+    expect(r1.statusCode).toBe(503);
+    expect(s1.calls.length).toBe(2);
+
+    /**
+     * 第 2 次：两个候选都在冻结中，但**会降级放行一个**。
+     *
+     * 这是刻意的：全部候选都被熔断挡住时，直接 503 意味着
+     * 「用户明确在等结果，而我们一次都没试」。降级放行一个
+     * （best-effort 探测）一定不比完全不试更差 ——
+     * 熔断的意义是「不要反复打」，不是「一次都不许打」。
+     *
+     * 成功了熔断器会立即恢复（recordSuccess 对 open 态的处理），
+     * 失败了也只是维持冻结。
+     */
+    const s2 = stub([{ ok: false, kind: 'http_4xx', statusCode: 401, message: 'still bad' }]);
+    activeDeliver = s2.fn;
+    const r2 = await call(app!, secret, 'auth');
+    expect(r2.statusCode).toBe(503);
+    // 只试了 1 个（降级放行），而不是 2 个全打
+    expect(s2.calls.length).toBe(1);
   });
 
   it('熔断状态按 (key, model) 隔离：A 熔断不影响另一别名的同 Key', async () => {
-    const breaker = createCircuitBreaker({ failureThreshold: 1, openDurationMs: 60_000, successThreshold: 1 });
+    const breaker = createCircuitBreaker();
     const { secret, keyA } = await seedTwoAccounts('iso-1');
     await createRouteAlias(db, { alias: 'iso-2' });
     const b = await createSupplier(db, {
