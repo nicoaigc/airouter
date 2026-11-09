@@ -23,13 +23,11 @@ import { deliver, openStream, type StreamOpenOptions, type StreamOpenResult, typ
 import {
   extractShape,
   getAccount,
-  incrementRequestStats,
   reserveQuotaSlot,
   listAccountKeys,
   listAliases,
   listBindings,
   pickSecretForDelivery,
-  writeRequestLog,
   type Database,
 } from '@airouter/storage';
 import {
@@ -44,6 +42,8 @@ import {
   type RouteOrdering,
 } from '@airouter/core';
 import { createSseWriter } from './sse-writer';
+import { prefetchUntilCommittable } from './stream-commit';
+import { safeLog } from './safe-log';
 import { idempotencyKeyOf, runPreflight } from './preflight';
 import { traceIdFor } from './trace';
 
@@ -542,13 +542,57 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         continue;
       }
 
-      /* ── 阶段 B：首 chunk 到手，此刻才提交响应 ─────────────── */
+      /* ── 阶段 B：首 chunk 到手，但**先不提交响应** ─────────────
+       *
+       * 旧实现在这里立刻 `writer.start()`，状态码从此钉死 200。
+       * 后果（用户实测反馈）：上游在第二个块之后就断流时，网关只能发一个
+       * error 事件，客户端已收到的半截 tool_call 无法回收 ——
+       * **agent 于是"做了一半"**。
+       *
+       * 现在改为「预读提交」：先缓冲若干 chunk 确认流是健康的，再一次性
+       * 写出去。预读窗口内断流 → 换下一个候选重来，客户端无感
+       * （一个字节都没发过，仍能正常返回 503 或直接成功）。
+       *
+       * 判定逻辑在 `stream-commit.ts`，那里有完整的取舍说明。
+       */
       breaker.recordSuccess(c.keyPk, c.realModel);
+
+      /* 预读：确认流健康才提交。三种结局都要处理（见 stream-commit.ts） */
+      const prefetch = await prefetchUntilCommittable(streamed.firstChunk, streamed.rest, {
+        redact: redactText,
+      });
+
+      if (prefetch.kind === 'broke') {
+        /* 预读窗口内断流 —— 此刻一个字节都没发出去，可以换候选重来 */
+        await slot.release?.();
+        breaker.recordFailure(c.keyPk, c.realModel, classifyError('network', undefined));
+        failures.push({
+          keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
+          kind: 'network',
+          reason: `stream broke during prefetch: ${prefetch.reason}`,
+        });
+        continue;
+      }
+
+      if (prefetch.kind === 'empty') {
+        /* 只有心跳、没有内容 —— 对 agent 等于没干活，换候选 */
+        await slot.release?.();
+        breaker.recordFailure(c.keyPk, c.realModel, classifyError('empty_stream', undefined));
+        failures.push({
+          keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
+          kind: 'empty_stream',
+          reason: `upstream streamed no content (${prefetch.fillerChunks} filler chunk(s), done=${prefetch.sawDone})`,
+        });
+        continue;
+      }
+
+      /* ── 阶段 C：确认健康，此刻才提交响应 ─────────────────── */
+      const committedAt = now();
 
       const writer = createSseWriter({
         reply,
         traceId,
-        onFirstChunk: () => { /* 首 chunk 已由 openStream 保证，这里只做占位 */ },
+        firstChunkAt: committedAt,
         onTerminal: ({ status, chunks }) => {
           /**
            * 终态回调里写日志。注意这是**异步启动**，不能 await ——
@@ -558,6 +602,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
           void safeLog(db, {
             traceId,
             startedAt,
+            firstChunkAt: committedAt,
             endedAt: now(),
             statusCode: status === 'ok' ? 200 : status === 'client_aborted' ? 499 : 502,
             clientKeyPk,
@@ -573,23 +618,36 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
       });
 
       writer.start();
+      // 把预读缓冲一次性写出。用 raw 而不是 event：上游给的已经是 JSON 文本，
+      // 再 JSON.stringify 会变成带转义的字符串字面量，客户端必然解析失败。
+      for (const chunk of prefetch.buffered) writer.raw(chunk);
+
       /**
-       * 首 chunk 必须补写：它已被 openStream 读掉，不补客户端就少一个。
-       *
-       * 用 raw 而不是 event：上游给的已经是 JSON 文本
-       * （如 `{"choices":[...]}`），若再经 JSON.stringify 会变成
-       * 带转义的字符串字面量，客户端解析必然失败。
+       * 两种情况都不需要再去读 `rest`：
+       *  - `sawDone`：预读时已经看到 `[DONE]`，整条流真的结束了
+       *  - `streamEnded`：生成器已耗尽（有内容但没发 `[DONE]`，属上游不规范）
+       * 直接收尾即可，否则会去 next() 一个已耗尽的生成器。
        */
-      writer.raw(streamed.firstChunk);
+      if (prefetch.sawDone || prefetch.streamEnded) {
+        writer.done();
+        return reply;
+      }
 
       try {
-        for await (const data of streamed.rest) {
+        for (;;) {
+          const next = await prefetch.rest.next();
+          if (next.done) break;
+          const data = next.value;
           if (data === '[DONE]') break;
           writer.raw(data);
         }
         writer.done();
       } catch (err) {
-        // 流中途断了：状态码已固定为 200，只能用 error 事件告知
+        /**
+         * 提交之后才断流 —— 此时状态码已经是 200，无法再换候选
+         * （客户端已经收到部分内容，重来会重复输出）。
+         * 只能如实发 error 事件，并让日志记成 502 便于统计。
+         */
         writer.fail({
           code: 'upstream_error',
           message: redactText((err as Error).message).slice(0, 200),
@@ -632,86 +690,6 @@ function safeReason(f: UpstreamFailure): string {
  * 日志写失败不能影响主链路 —— 请求已经成功了，因为日志表满/锁就返回 500
  * 是典型的本末倒置。但必须打 warn，否则就成了静默丢数据。
  */
-async function safeLog(
-  db: Database,
-  input: {
-    traceId: string;
-    startedAt: Date;
-    endedAt: Date;
-    statusCode: number;
-    clientKeyPk?: string | null;
-    keyPk?: string;
-    accountPk?: string;
-    model?: string;
-    fallbackCount?: number;
-    errorSource?: string | null;
-    shape?: ReturnType<typeof extractShape> | null;
-    usage?: { input: number; output: number; cached: number; mode: 'native' | 'estimated' | 'unknown' };
-    errorMessage?: string;
-    /** 流式专用：chunk 数。取值来自 SseWriter 的终态回调。 */
-    stream?: { chunks: number };
-    /** 幂等键（FR-22）。命中重放时也要记，便于对账 */
-    idempotencyKey?: string | null;
-  }
-): Promise<void> {
-  const usage = input.usage ?? { input: 0, output: 0, cached: 0, mode: 'unknown' as const };
-  try {
-    await writeRequestLog(db, {
-      traceId: input.traceId,
-      startedAt: input.startedAt,
-      endedAt: input.endedAt,
-      statusCode: input.statusCode,
-      inputTokens: usage.input,
-      outputTokens: usage.output,
-      cachedTokens: usage.cached,
-      keyPk: input.keyPk ?? null,
-      clientKeyPk: input.clientKeyPk ?? null,
-      fallbackCount: input.fallbackCount ?? 0,
-      errorSource: input.errorSource ?? null,
-      converterVersion: null,
-      idempotencyKey: input.idempotencyKey ?? null,
-      usageMode: usage.mode,
-      pluginId: null,
-      shape: input.shape ?? null,
-    });
-
-    /**
-     * 只有成功、且拿到 Key 与账户时才累加**用量**聚合。
-     *
-     * 注意这里的 `success: true` 是常态：能走到这一步的必然成功。
-     * 所以 `request_stats_minute.success` **不能用来算成功率** ——
-     * 它的分母 requests 里也只有成功请求，比值恒为 100%。
-     *
-     * 失败请求的账户/Key 归属是不确定的（all_failed 时根本没有单一候选），
-     * 硬塞一个占位 UUID 会污染"按账户看用量"这个维度的正确性。
-     * 因此成败口径统一走 `request_logs`（见 readSuccessRate）：
-     * 那张表记录每一次请求，且 is_success 由 statusCode 推导。
-     *
-     * 一句话：**聚合表管"用了多少"，明细表管"成了没有"。**
-     */
-    if (input.statusCode === 200 && input.keyPk && input.accountPk && input.clientKeyPk && input.model) {
-      await incrementRequestStats(db, {
-        bucketUtc: input.endedAt,
-        model: input.model,
-        accountPk: input.accountPk,
-        clientKeyPk: input.clientKeyPk,
-        keyPk: input.keyPk,
-        usageMode: usage.mode,
-        success: true,
-        inputTokens: usage.input,
-        outputTokens: usage.output,
-        cachedTokens: usage.cached,
-        latencyMs: input.endedAt.getTime() - input.startedAt.getTime(),
-      });
-    }
-  } catch (err) {
-    // 明确打 warn 而不是静默：丢一条日志本身不可怕，不知道自己在丢才可怕
-    console.warn('[data-plane] failed to write request log', {
-      traceId: input.traceId,
-      error: (err as Error).message,
-    });
-  }
-}
 
 /**
  * usage 归一化（FR-17）。

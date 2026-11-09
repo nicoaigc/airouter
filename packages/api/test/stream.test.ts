@@ -66,6 +66,14 @@ async function build(): Promise<FastifyInstance> {
  */
 type Step =
   | { type: 'gen'; first: string; rest: string[]; done?: boolean }
+  /**
+   * 流**中途**断掉：先给 first，然后给 rest 里的若干块，最后抛错。
+   *
+   * 这是 agent 场景最痛的一种失败（「做事做一半」）。
+   * `throwAfter` 表示吐完 rest 后抛错；配合 `rest` 为空即可模拟
+   * 「刚给首块就断」。
+   */
+  | { type: 'break'; first: string; rest: string[]; message?: string }
   | { type: 'fail'; kind: string; statusCode?: number; message: string };
 
 function streamStub(steps: Step[]) {
@@ -74,6 +82,12 @@ function streamStub(steps: Step[]) {
 
   async function* toGen(list: string[]) {
     for (const x of list) yield x;
+  }
+
+  /** 吐完 list 之后抛错 —— 模拟上游连接中途被切断 */
+  async function* breakingGen(list: string[], message: string) {
+    for (const x of list) yield x;
+    throw new Error(message);
   }
 
   const fn = async (o: { secret: string; body: Record<string, unknown> }) => {
@@ -89,6 +103,15 @@ function streamStub(steps: Step[]) {
         ...(step.statusCode !== undefined ? { statusCode: step.statusCode } : {}),
         message: step.message,
         latencyMs: 5,
+      };
+    }
+    if (step.type === 'break') {
+      return {
+        ok: true as const,
+        firstChunk: step.first,
+        rest: breakingGen(step.rest, step.message ?? 'socket hang up'),
+        status: 200,
+        headers: {},
       };
     }
     return {
@@ -326,5 +349,115 @@ describe('D. 多 Key 展开', () => {
     expect(stub.calls).toHaveLength(2);
     // 两次用的是不同的 Key
     expect(stub.calls[0]?.secret).not.toBe(stub.calls[1]?.secret);
+  });
+});
+
+/**
+ * D. agent 场景的「做事做一半」防护（本轮核心）。
+ *
+ * 用户反馈：**「会经常出现 502 导致 agent 做事做一半」**。
+ *
+ * 旧实现的机制：拿到上游第一个 chunk 就 `writer.start()` 写头，
+ * 状态码钉死 200。此后上游断流只能发一个 error 事件，
+ * 客户端已收到的半截 tool_call 无法回收 —— agent 于是做了一半。
+ *
+ * 新实现：先**预读**若干 chunk 确认流健康，再提交响应。
+ * 预读窗口内断流 → 换下一个候选重来，客户端一个字节都没收到，完全无感。
+ */
+describe('D. 预读提交：中途断流可换候选（agent 防护）', () => {
+  it('首块后立刻断流 → 换候选重来，客户端只看到成功那条流', async () => {
+    await build();
+    const secret = await seed({ twoAccounts: true });
+    const stub = streamStub([
+      // 候选 A：给了首块就断（旧实现会在这里让客户端收到半截内容）
+      { type: 'break', first: CHUNK1, rest: [], message: 'socket hang up' },
+      // 候选 B：完整
+      { type: 'gen', first: CHUNK1, rest: [CHUNK2] },
+    ]);
+    activeOpen = stub.fn;
+
+    const res = await callStream(app!, secret);
+
+    // 关键断言：客户端拿到的是干净的 200 + 完整内容，而不是断流错误
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain(CHUNK1);
+    expect(res.body).toContain(CHUNK2);
+    expect(res.body.match(/\[DONE\]/g)).toHaveLength(1);
+    // 两个候选都被试过
+    expect(stub.calls).toHaveLength(2);
+    expect(stub.calls[0]?.secret).toBe('sk-stream-a-01111');
+    expect(stub.calls[1]?.secret).toBe('sk-stream-b-2222');
+  });
+
+  it('所有候选都在预读期断流 → 干净 503，而不是半截 200', async () => {
+    await build();
+    const secret = await seed({ twoAccounts: true });
+    activeOpen = streamStub([
+      { type: 'break', first: CHUNK1, rest: [] },
+      { type: 'break', first: CHUNK1, rest: [] },
+    ]).fn;
+
+    const res = await callStream(app!, secret);
+
+    // 重点：没有写过任何 SSE 字节，所以能诚实地返回 503
+    expect(res.statusCode).toBe(503);
+    expect(res.headers['content-type']).toContain('application/json');
+    expect(res.body).not.toContain('text/event-stream');
+    expect(res.body).not.toContain(CHUNK1);
+    expect(res.json().error.code).toBe('all_failed');
+  });
+
+  it('预读期只收到心跳（无内容）→ 视为失败并换候选', async () => {
+    await build();
+    const secret = await seed({ twoAccounts: true });
+    const HEARTBEAT = '{"choices":null}';
+    const stub = streamStub([
+      // 能连上、只发心跳、不发内容 —— 对 agent 等于没干活
+      { type: 'gen', first: HEARTBEAT, rest: [] },
+      { type: 'gen', first: CHUNK1, rest: [CHUNK2] },
+    ]);
+    activeOpen = stub.fn;
+
+    const res = await callStream(app!, secret);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain(CHUNK1);
+    expect(stub.calls).toHaveLength(2);
+  });
+
+  it('预读后断流（已提交）→ 如实发 error 事件，状态码仍 200', async () => {
+    await build();
+    const secret = await seed();
+    const stub = streamStub([
+      // 预读窗口足够（2 块 + 256 字节），提交后才断
+      { type: 'break', first: CHUNK1, rest: [CHUNK2], message: 'late break' },
+    ]);
+    activeOpen = stub.fn;
+
+    const res = await callStream(app!, secret);
+
+    // 已经提交了，状态码只能是 200（这是流式的固有限制，不是缺陷）
+    expect(res.statusCode).toBe(200);
+    // 但要如实告知中断，不能假装正常结束
+    expect(res.body).toContain('upstream_error');
+    expect(stub.calls).toHaveLength(1);
+  });
+
+  it('断流后换候选成功，日志里记 first_chunk_at（不再恒为 null）', async () => {
+    await build();
+    const secret = await seed({ twoAccounts: true });
+    activeOpen = streamStub([
+      { type: 'break', first: CHUNK1, rest: [] },
+      { type: 'gen', first: CHUNK1, rest: [CHUNK2] },
+    ]).fn;
+
+    await callStream(app!, secret);
+    // safeLog 是 fire-and-forget，给它一点时间落库
+    await new Promise((r) => setTimeout(r, 120));
+
+    const logs = await listRequestLogs(db, { limit: 10 });
+    const success = logs.find((l) => l.statusCode === 200);
+    expect(success).toBeDefined();
+    // 这个字段以前从来没被写过，导致排查时分不清断在首块前还是首块后
+    expect(success!.firstChunkAt).not.toBeNull();
   });
 });

@@ -52,7 +52,18 @@ export interface SseWriter {
 export interface SseWriterOptions {
   reply: FastifyReply;
   traceId: string;
-  /** 首个 chunk 到达时回调（用于记 first_chunk_at） */
+  /**
+   * 首个**可交付内容**到达的时间，由调用方在「预读完成、决定提交」时传入。
+   *
+   * 为什么由调用方传而不是 writer 自己记：writer.start() 现在发生在预读
+   * 之后，若在这里取 now()，`first_chunk_at` 就变成"提交时间"而不是
+   * "上游首个内容到达时间"，NFR 的时延指标会失真。
+   *
+   * 旧实现根本没写这个字段（onFirstChunk 是空实现），导致日志里
+   * `first_chunk_at` 恒为 null，排查时无法区分"首块前失败"与"首块后失败"。
+   */
+  firstChunkAt?: Date | null;
+  /** 首个 chunk 到达时回调（保留给需要额外副作用的调用方） */
   onFirstChunk?: () => void;
   /** 终态回调（用于写日志、累加计数）。只会被调用一次。 */
   onTerminal: (state: { status: TerminalStatus; chunks: number; started: boolean }) => void;
