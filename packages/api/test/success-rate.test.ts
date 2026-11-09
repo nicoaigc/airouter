@@ -25,6 +25,7 @@ import {
   readSuccessRate,
   readSuccessTimeline,
   listRequestLogs,
+  deriveIsSuccess,
   type Database,
   type DatabaseHandle,
 } from '@airouter/storage';
@@ -240,5 +241,89 @@ describe('GET /stats 的响应自洽', () => {
       headers: ADMIN,
     });
     expect(res.statusCode).toBe(400);
+  });
+});
+
+/**
+ * 499（客户端提前断开）不能拉低成功率。
+ *
+ * 真实场景：用户在界面点"停止"、前端超时重发、关标签页 —— 都会产生 499。
+ * 若按 `2xx 才算成功` 一刀切，499 会落进 failed，结果是**用户每按一次停止，
+ * 看板成功率就掉一格**，看起来像网关越来越差，而真实原因与网关无关。
+ *
+ * 原项目（AIProvider）用 `log_status = -1` 哨兵避开这个陷阱；
+ * 本项目用 `is_success = null`（unknown）达到同样效果。
+ */
+describe('499 客户端断开不计入成功率分母', () => {
+  it('deriveIsSuccess：499 → null，2xx → true，其余 → false', () => {
+    expect(deriveIsSuccess(499)).toBeNull();
+    expect(deriveIsSuccess(200)).toBe(true);
+    expect(deriveIsSuccess(204)).toBe(true);
+    expect(deriveIsSuccess(400)).toBe(false);
+    expect(deriveIsSuccess(502)).toBe(false);
+    expect(deriveIsSuccess(503)).toBe(false);
+  });
+
+  it('只有 499 时成功率是 null（无有效样本），而不是 0%', async () => {
+    await truncateAllTables(db);
+    await log('a', 499);
+    await log('b', 499);
+
+    const r = await readSuccessRate(db, {
+      fromUtc: new Date(Date.now() - 3600_000),
+      toUtc: new Date(Date.now() + 3600_000),
+    });
+    expect(r.total).toBe(2);
+    expect(r.unknown).toBe(2);
+    expect(r.failed).toBe(0);
+    // 关键：不是 0，而是 null —— 0% 会被误读成"全挂了"
+    expect(r.successRate).toBeNull();
+  });
+
+  it('成功 + 失败 + 499 混合时，分母只含前两者', async () => {
+    await truncateAllTables(db);
+    await log('ok1', 200);
+    await log('ok2', 200);
+    await log('bad', 503);
+    await log('abort1', 499);
+    await log('abort2', 499);
+    await log('abort3', 499);
+
+    const r = await readSuccessRate(db, {
+      fromUtc: new Date(Date.now() - 3600_000),
+      toUtc: new Date(Date.now() + 3600_000),
+    });
+    expect(r.total).toBe(6);
+    expect(r.success).toBe(2);
+    expect(r.failed).toBe(1);
+    expect(r.unknown).toBe(3);
+    // 2 / (2 + 1) = 0.667，不是 2/6 = 0.333
+    expect(r.successRate).toBeCloseTo(2 / 3, 10);
+    // 自洽：三类之和等于总数
+    expect(r.success + r.failed + r.unknown).toBe(r.total);
+  });
+
+  it('大量中断不会把已经是 100% 的成功率拉下来', async () => {
+    await truncateAllTables(db);
+    for (let i = 0; i < 5; i += 1) await log(`ok${i}`, 200);
+    for (let i = 0; i < 20; i += 1) await log(`ab${i}`, 499);
+
+    const r = await readSuccessRate(db, {
+      fromUtc: new Date(Date.now() - 3600_000),
+      toUtc: new Date(Date.now() + 3600_000),
+    });
+    expect(r.successRate).toBe(1);
+    expect(r.unknown).toBe(20);
+  });
+
+  it('20 次按停止后，/stats 的成功率仍是 100%', async () => {
+    await truncateAllTables(db);
+    await log('ok', 200);
+    for (let i = 0; i < 20; i += 1) await log(`ab${i}`, 499);
+
+    app = await buildApp({ logger: false, database: db });
+    const res = await app.inject({ method: 'GET', url: '/api/v1/admin/stats', headers: ADMIN });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().successRate).toBe(1);
   });
 });

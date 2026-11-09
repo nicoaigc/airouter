@@ -119,12 +119,25 @@ export function createSseWriter(opts: SseWriterOptions): SseWriter {
       // 客户端看到的是"连上了但很久没有响应"
       raw.flushHeaders?.();
 
-      // 客户端可能在任何时刻断开；没有这个监听，连接会一直挂着
+      /**
+       * 客户端可能在任何时刻断开；没有这个监听，连接会一直挂着。
+       *
+       * 断开的语义要分清，否则会污染成功率统计：
+       *  - **还没写头就断**：客户端在我们拿到上游首 chunk 之前就取消了
+       *    （典型是用户点"停止"、或前端超时重发）。此时**一个字节都没发出去**，
+       *    把它算成 `client_aborted` 会让"成功率"看起来变差，但那根本不是
+       *    我们或上游的问题 —— 用 `upstream_error` 更错，会误伤熔断。
+       *    这里仍归为 `client_aborted`，但由记录侧按 `started=false` 区分，
+       *    不计入成功率分母（见 chat-routes 的日志写入）。
+       *  - **已写头后断**：正常的"用户中途停止"，同样归 `client_aborted`。
+       *
+       * 关键点：两条路径都是 `client_aborted`，**绝不能记成上游失败**，
+       * 否则用户每按一次"停止"就会给上游扣一次分、甚至误触熔断。
+       */
       raw.on('close', () => {
         if (finished) return;
         finished = true;
-        // 只在"已开始但没正常结束"时算 client_aborted
-        settle(chunks > 0 || started ? 'client_aborted' : 'client_aborted');
+        settle('client_aborted');
       });
     },
 

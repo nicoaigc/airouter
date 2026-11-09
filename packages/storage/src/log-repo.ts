@@ -116,6 +116,27 @@ export interface LogInput {
   shape: RequestShape | null;
 }
 
+/** 499 = 本项目自定义的「客户端提前断开」（`client_aborted`），非 HTTP 标准码。 */
+export const CLIENT_ABORTED_STATUS = 499;
+
+/**
+ * 由 statusCode 推导 `is_success`，**成功率口径的唯一事实源**。
+ *
+ * 三态而不是两态，是这个函数存在的全部理由：
+ *  - `true`  2xx
+ *  - `false` 明确失败（4xx/5xx/502...），计入成功率分母
+ *  - `null`  **无法归因**：客户端提前断开（499）。既不是我们的错也不是上游的错
+ *            （用户点停止 / 前端超时重发 / 关标签页），不能计入分母，
+ *            否则用户每按一次"停止"成功率就掉一格。
+ *
+ * 抽成导出纯函数是为了能被穷尽单测 —— 这个判定错了不会报错，
+ * 只会让看板上的数字慢慢失真，是典型"不测就永远发现不了"的缺陷。
+ */
+export function deriveIsSuccess(statusCode: number): boolean | null {
+  if (statusCode === CLIENT_ABORTED_STATUS) return null;
+  return statusCode >= 200 && statusCode < 300;
+}
+
 /**
  * 写一条请求日志。
  *
@@ -126,6 +147,17 @@ export interface LogInput {
  * 原因：这是个纯派生值，一旦做成入参，9 个调用点里迟早有一个传错或忘传 ——
  * 而成功率是给人看"系统健康不健康"的指标，它错了比没有更糟。
  * 推导规则放在唯一入口，错误只可能出现在一处，且能被单测穷尽。
+ *
+ * ── 499 必须归 `null`（unknown），不能归 `false` ──
+ * 499 是本项目自定义的"客户端提前断开"（`client_aborted`），不是 HTTP 标准码。
+ * 它既不是我们的失败，也不是上游的失败：用户点了"停止"、前端超时重发、
+ * 浏览器关标签页，都会产生 499。
+ *
+ * 若按 `statusCode >= 200 && < 300` 一刀切，499 会落进 `failed` 分支，
+ * 结果是**用户每按一次"停止"，看板上的成功率就掉一格**，看起来像网关越来越差。
+ * 原项目（AIProvider）用 `log_status = -1` 哨兵来避开这个陷阱，思路是对的：
+ * 中断的请求不进成功率分母。这里用 `null` 达到同样效果 ——
+ * `readSuccessRate` 已经单列 `unknown` 计数，不会被静默吞掉。
  */
 export async function writeRequestLog(db: Database, input: LogInput): Promise<void> {
   await db
@@ -136,7 +168,7 @@ export async function writeRequestLog(db: Database, input: LogInput): Promise<vo
       firstChunkAt: input.firstChunkAt ?? null,
       endedAt: input.endedAt,
       statusCode: input.statusCode,
-      isSuccess: input.statusCode >= 200 && input.statusCode < 300,
+      isSuccess: deriveIsSuccess(input.statusCode),
       inputTokens: input.inputTokens,
       outputTokens: input.outputTokens,
       cachedTokens: input.cachedTokens,
