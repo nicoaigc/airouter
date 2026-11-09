@@ -37,6 +37,13 @@ const app = await buildApp({
   // 有库才注册管理面：无库时让路由表如实反映能力，而不是留一堆点了就 500 的端点
   database: database?.db,
   retention: retentionPolicy,
+  /**
+   * 选路策略（FR-10）。**必须在这里显式注入** ——
+   * 不注入时 buildApp 用默认 `priority`，而 `.env` 里写的 `ROUTE_STRATEGY`
+   * 就成了纯装饰：配置生效与否只能靠行为观察，最容易出现
+   * "以为自己配了 least_conn，其实一直在走 priority"。
+   */
+  strategy: config.routeStrategy,
 });
 
 // 唯一监听地址：仅本机（NFR-16 / ADR-014）。CI 由 check:boundary 静态断言守护。
@@ -53,6 +60,8 @@ app.log.info(
     // 请求级明细仍写入 request_logs，由下面的容量策略约束。
     requestLogging: 'disabled',
     retentionIntervalMin: config.retentionCleanupIntervalMin,
+    /** 策略写进启动日志：排障时第一句话就能确认"到底用的是哪个" */
+    routeStrategy: config.routeStrategy,
   },
   'airouter started'
 );

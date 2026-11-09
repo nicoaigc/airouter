@@ -32,6 +32,7 @@ export * from './circuit-state';
 export * from './circuit';
 export * from './strategy';
 export * from './rr-cursor';
+export * from './inflight';
 export * from './rate-limit';
 export * from './idempotency';
 export * from './alerts';

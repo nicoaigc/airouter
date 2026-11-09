@@ -12,10 +12,21 @@
  */
 import type { FastifyInstance } from 'fastify';
 import { errorBody, ERROR_CODES } from '@airouter/contracts';
-import type { CircuitBreaker } from '@airouter/core';
+import type { CircuitBreaker, InflightTracker } from '@airouter/core';
 import { traceIdFor } from './trace';
 
-export function registerCircuitRoutes(app: FastifyInstance, breaker: CircuitBreaker): void {
+export function registerCircuitRoutes(
+  app: FastifyInstance,
+  breaker: CircuitBreaker,
+  opts: {
+    /**
+     * 在途计数与当前策略。都允许缺省 —— 早期装配（无库分支、测试）
+     * 不该因为拿不到这两个而注册不了一个只读端点。
+     */
+    inflight?: InflightTracker;
+    strategy?: string;
+  } = {},
+): void {
   const P = '/api/v1/admin';
 
   /**
@@ -52,6 +63,37 @@ export function registerCircuitRoutes(app: FastifyInstance, breaker: CircuitBrea
       }),
       /** 处于冻结或半开的候选总数，便于前端做"有 N 个候选暂不可用"提示 */
       total: open.length,
+    };
+  });
+
+  /**
+   * 在途请求视图（least_conn 的可观测面）。
+   *
+   * ── 为什么它与 /circuits 分开而不是合并 ──
+   * 两者回答的是不同问题：
+   *  - `/circuits`：**哪些 Key 坏了、还要等多久**（故障视角）
+   *  - `/inflight`：**哪些 Key 正忙、压着几条**（负载视角）
+   * 把它们塞进同一个响应会让人以为"没在 circuits 里的就是空闲的" ——
+   * 而一个健康但压着 5 条长流的 Key 恰恰不在 circuits 里。
+   *
+   * 同时回显当前策略：这是本端点的实际价值所在。
+   * `least_conn` 配了但没生效（没传 inflight）时，这里的策略字段与
+   * 在途数据会自相矛盾 —— 一眼就能看出问题，而不是靠观察请求分布去猜。
+   */
+  app.get(`${P}/inflight`, async () => {
+    const entries = opts.inflight?.snapshot() ?? [];
+    return {
+      strategy: opts.strategy ?? 'priority',
+      /**
+       * 是否真的具备 least_conn 的度量能力。
+       *
+       * `false` 时 least_conn 会退化为稳定序（按 keyPk），
+       * 必须如实告诉使用者 —— 否则"策略=least_conn 但实际没均衡"
+       * 会变成又一个只能靠猜的静默失效。
+       */
+      measurable: opts.inflight !== undefined,
+      data: entries,
+      total: entries.reduce((s, e) => s + e.inflight, 0),
     };
   });
 

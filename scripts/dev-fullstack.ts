@@ -99,6 +99,8 @@ const app = await buildApp({
   database: h.db,
   readiness: { database: () => h.ping() },
   retention: retentionPolicy,
+  /* 与 server.ts 同源：本地跑也要能验证 ROUTE_STRATEGY 是否真的生效 */
+  strategy: config.routeStrategy,
 });
 await app.listen({ port: 39000, host: '127.0.0.1' });
 console.log('backend listening on 127.0.0.1:39000');
@@ -134,6 +136,7 @@ console.log(
   `[retention] 自动清理已启动：${config.retentionDays} 天 / ${config.maxLogRows} 行上限 / ` +
   `每 ${config.retentionCleanupIntervalMin} 分钟（截断后有界追赶）`
 );
+console.log(`[route] 选路策略：${config.routeStrategy}`);
 
 // 启动前端 dev server
 const web = spawn('npx', ['vite', '--port', '39001'], {

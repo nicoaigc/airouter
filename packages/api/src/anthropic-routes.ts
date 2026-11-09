@@ -28,7 +28,9 @@ import { errorBody, ERROR_CODES } from '@airouter/contracts';
 import {
   arrangeCandidates,
   createRoundRobinCursor,
+  createInflightTracker,
   type RoundRobinCursor,
+  type InflightTracker,
   classifyError,
   createCircuitBreaker,
   redactText,
@@ -52,18 +54,16 @@ import {
 } from '@airouter/upstream';
 import {
   extractShape,
-  getAccount,
   incrementRequestStats,
   isKeyQuotaExhausted,
-  listAccountKeys,
   listAliases,
-  listBindings,
   pickSecretForDelivery,
   writeRequestLog,
   type Database,
   type RequestShape,
 } from '@airouter/storage';
 import { createSseWriter } from './sse-writer';
+import { expandCandidates } from './candidate-expand';
 import { runPreflight } from './preflight';
 import { traceIdFor } from './trace';
 
@@ -76,6 +76,13 @@ export interface AnthropicPlaneOptions {
   breaker?: ReturnType<typeof createCircuitBreaker>;
   /** round_robin 游标；不传则各自新建（测试隔离用） */
   rrCursor?: RoundRobinCursor;
+  /**
+   * 在途计数（least_conn 的度量基础）；不传则各自新建。
+   *
+   * 必须与 OpenAI 入口共用同一个实例：两条协议打同一批 Key，
+   * 各自计数会让「Key 上真实压着 6 条」在每侧都只看到 3 条。
+   */
+  inflight?: InflightTracker;
   quota?: { windowSeconds: number; maxRequests: number };
   /** 限流器（FR-13），与 OpenAI 入口共用同一个实例 */
   limiter?: RateLimiter;
@@ -116,6 +123,8 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
   const breaker = opts.breaker ?? createCircuitBreaker();
   /** round_robin 游标：默认共享一个，保证跨请求轮转（见 rr-cursor.ts） */
   const rrCursor = opts.rrCursor ?? createRoundRobinCursor();
+  /** 在途计数：默认共享一个，least_conn 才有意义（见 inflight.ts） */
+  const inflight = opts.inflight ?? createInflightTracker();
   const quota = opts.quota ?? { windowSeconds: 0, maxRequests: 0 };
   const limiter = opts.limiter;
   const idempotency = opts.idempotency;
@@ -245,40 +254,25 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
     /**
      * ── 4. 候选展开 ──────────────────────────────────────────
      *
-     * 与 OpenAI 入口的差异：这里要**同时**记录该账户支持哪种上游协议。
-     * `anthropicBaseUrl` 有值 → 优先走 Anthropic 原生（零转换、最保真）；
-     * 否则退回 `openaiBaseUrl` 并做转换。
+     * 与 OpenAI 入口共用 `expandCandidates`，差异通过三个钩子表达：
+     *  - `pickBaseUrl`：`anthropicBaseUrl` 有值 → 优先走 Anthropic 原生
+     *    （零转换、最保真），否则退回 `openaiBaseUrl` 并做转换
+     *  - `pickAuthStyle`：原生默认 `x-api-key`，账户显式配 `bearer` 时以配置为准
+     *  - `extra`：标注 `protocol`，决定后续走哪条上游路径
      */
-    const bindings = (await listBindings(db, alias)).filter((b) => b.status === 'active');
-    const candidates: Array<ExpandedCandidate & { protocol: 'anthropic' | 'openai' }> = [];
-    for (const b of bindings) {
-      const account = await getAccount(db, b.accountPk);
-      if (!account || account.status !== 'active') continue;
-      const keys = (await listAccountKeys(db, b.accountPk)).filter((k) => k.status === 'active');
-
-      const nativeAnthropic = typeof account.anthropicBaseUrl === 'string' && account.anthropicBaseUrl.length > 0;
-      const baseUrl = nativeAnthropic ? account.anthropicBaseUrl : account.openaiBaseUrl;
-      if (!baseUrl) continue;
-
-      for (const k of keys) {
-        candidates.push({
-          keyPk: k.keyPk,
-          accountPk: b.accountPk,
-          accountName: b.accountName,
-          realModel: b.realModel,
-          baseUrl,
-          /**
-           * 认证风格：Anthropic 原生用 `x-api-key`。
-           * 账户显式配了 `anthropicAuthStyle` 时以配置为准 ——
-           * 有些兼容层（如某些代理）要求 Bearer，不能一律按协议默认。
-           */
-          authStyle: account.anthropicAuthStyle === 'bearer' ? 'bearer' : 'x-api-key',
-          status: 'active',
-          priority: b.priority,
-          protocol: nativeAnthropic ? 'anthropic' : 'openai',
-        });
-      }
-    }
+    const candidates = (await expandCandidates(db, alias, {
+      defaultAuthStyle: 'x-api-key',
+      pickAuthStyle: (v) => (v === 'bearer' ? 'bearer' : 'x-api-key'),
+      pickBaseUrl: (a) =>
+        typeof a.anthropicBaseUrl === 'string' && a.anthropicBaseUrl.length > 0
+          ? a.anthropicBaseUrl
+          : a.openaiBaseUrl,
+      extra: (a) => ({
+        protocol: (typeof a.anthropicBaseUrl === 'string' && a.anthropicBaseUrl.length > 0
+          ? 'anthropic'
+          : 'openai') as 'anthropic' | 'openai',
+      }),
+    })) as unknown as Array<ExpandedCandidate & { protocol: 'anthropic' | 'openai' }>;
 
     if (candidates.length === 0) {
       await safeLog({
@@ -293,6 +287,8 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
     const isStream = body.stream === true;
     const ordered = arrangeCandidates(candidates, strategy, {
       rrCursor: (groupKey, size) => rrCursor.next(alias + '::' + groupKey, size),
+      /* least_conn 的度量：与非流式同源，按 Key 的在途条数排序 */
+      inflight: (c) => inflight.get(c.keyPk),
     });
 
     if (isStream) {
@@ -360,13 +356,20 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
               model: c.realModel,
             }).value;
 
+        /**
+         * 在途计数（least_conn）：投递前 begin、拿到结果即 release。
+         * 用 `.finally()` 保证 `doDeliver` 内部重试抛出时也会释放 ——
+         * 泄漏会让该 Key 的在途数只增不减，从此再不会被 least_conn 选中，
+         * 且日志里没有任何痕迹。
+         */
+        const releaseInflight = inflight.begin(c.keyPk);
         const res = await doDeliver({
           baseUrl: c.baseUrl!,
           path: upstreamPath,
           authStyle: c.authStyle,
           secret: secretRow.secret,
           body: upstreamBody as Record<string, unknown>,
-        });
+        }).finally(releaseInflight);
 
         if (!res.ok) {
           breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode));
@@ -501,6 +504,13 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
               model: c.realModel,
             }).value;
 
+        /**
+         * 在途计数：流式请求的占用从"打开"持续到"整条流结束"。
+         * 若像非流式那样一打开就释放，least_conn 会认为该 Key 空闲，
+         * 把后续请求继续压到它身上 —— 那正是 round_robin 在长流下的失效方式。
+         */
+        const releaseInflight = inflight.begin(c.keyPk);
+
         const streamed = await doOpenStream({
           baseUrl: c.baseUrl!,
           path: upstreamPath,
@@ -510,6 +520,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
         });
 
         if (!streamed.ok) {
+          releaseInflight();
           breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode));
           failures.push({
             keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
@@ -533,6 +544,8 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
            */
           emitDone: false,
           onTerminal: ({ status, chunks }) => {
+            /* 在途计数在终态释放：流真正结束才算该 Key 空闲（幂等） */
+            releaseInflight();
             void safeLog({
               traceId: ctx.traceId,
               startedAt: ctx.startedAt,

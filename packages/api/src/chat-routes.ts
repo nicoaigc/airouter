@@ -22,18 +22,17 @@ import { redactText, summarizeFailures, tryCandidates, type ExpandedCandidate } 
 import { deliver, openStream, type StreamOpenOptions, type StreamOpenResult, type UpstreamFailure } from '@airouter/upstream';
 import {
   extractShape,
-  getAccount,
   reserveQuotaSlot,
-  listAccountKeys,
   listAliases,
-  listBindings,
   pickSecretForDelivery,
   type Database,
 } from '@airouter/storage';
 import {
   arrangeCandidates,
+  createInflightTracker,
   createRoundRobinCursor,
   type RoundRobinCursor,
+  type InflightTracker,
   type AttemptFailure,
   classifyError,
   createCircuitBreaker,
@@ -44,6 +43,8 @@ import {
   type RouteOrdering,
 } from '@airouter/core';
 import { createSseWriter } from './sse-writer';
+import { expandCandidates } from './candidate-expand';
+import { normalizeUsage } from './usage';
 import { prefetchUntilCommittable } from './stream-commit';
 import { safeLog } from './safe-log';
 import { createGuardedWriter } from './tool-integrity';
@@ -65,6 +66,12 @@ export interface DataPlaneOptions {
   breaker?: CircuitBreaker;
   /** round_robin 游标；不传则每个 handler 各自新建（测试隔离用） */
   rrCursor?: RoundRobinCursor;
+  /**
+   * 在途计数（least_conn 的度量基础）；不传则每个 handler 各自新建。
+   *
+   * 生产入口必须与 Anthropic 侧共用同一个实例 —— 两条协议打的是同一批 Key。
+   */
+  inflight?: InflightTracker;
   /** 每个 Key 的配额配置；不传表示不限制 */
   quota?: { windowSeconds: number; maxRequests: number };
   /**
@@ -118,6 +125,8 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
   const breaker = opts.breaker ?? createCircuitBreaker();
   /** round_robin 游标：默认共享一个，保证跨请求轮转（见 rr-cursor.ts） */
   const rrCursor = opts.rrCursor ?? createRoundRobinCursor();
+  /** 在途计数：默认共享一个，least_conn 才有意义（见 inflight.ts） */
+  const inflight = opts.inflight ?? createInflightTracker();
   const quota = opts.quota ?? { windowSeconds: 0, maxRequests: 0 };
   const limiter = opts.limiter;
   const idempotency = opts.idempotency;
@@ -210,33 +219,17 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
     }
 
     /* ── 4. 展开候选（Key 粒度） ───────────────────────────── */
-    const bindings = await listBindings(db, alias);
-    const activeBindings = bindings.filter((b) => b.status === 'active');
-
-    const candidates: ExpandedCandidate[] = [];
-    for (const b of activeBindings) {
-      if (b.status !== 'active') continue;
-      const account = await getAccount(db, b.accountPk);
-      // 账户停用则整条分支不进入候选 —— 与 resolveCandidates 的三层过滤同源
-      if (!account || account.status !== 'active') continue;
-
-      const keys = (await listAccountKeys(db, b.accountPk)).filter((k) => k.status === 'active');
-      for (const k of keys) {
-        candidates.push({
-          keyPk: k.keyPk,
-          accountPk: b.accountPk,
-          accountName: b.accountName,
-          realModel: b.realModel,
-          baseUrl: account.openaiBaseUrl,
-          // 该账户配了 anthropic 认证风格时按它走，否则默认 bearer
-          authStyle: account.anthropicAuthStyle === 'x-api-key' ? 'x-api-key' : 'bearer',
-          status: 'active',
-          // 同一账户下的多个 Key 共享绑定优先级：它们是同一个"备选池"，
-          // 不应该因为 Key 的顺序而被排出不同优先级。
-          priority: b.priority,
-        });
-      }
-    }
+    /**
+     * 三层过滤（绑定 / 账户 / Key）抽到 candidate-expand.ts ——
+     * 这段逻辑与 Anthropic 入口几乎逐行相同，写两遍就会漂移。
+     *
+     * 认证风格：该账户配了 `x-api-key` 时按它走，否则默认 bearer。
+     * 不能一律按 OpenAI 协议默认 —— 有些兼容层要求 Bearer。
+     */
+    const candidates: ExpandedCandidate[] = await expandCandidates(db, alias, {
+      defaultAuthStyle: 'bearer',
+      pickAuthStyle: (v) => (v === 'x-api-key' ? 'x-api-key' : 'bearer'),
+    });
 
     if (candidates.length === 0) {
       await safeLog(db, {
@@ -253,10 +246,17 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
     }
 
     /* ── 5. 逐个尝试（含熔断 / 配额 / fallback） ───────────── */
-    /* round_robin 的 offset 必须跨请求递增；不传 rrCursor 时恒为 0，
-       那正是「每次都打第一个 Key」的根因。分组键 alias+priority 保留主备语义。 */
+    /**
+     * round_robin 的 offset 必须跨请求递增；不传 rrCursor 时恒为 0，
+     * 那正是「每次都打第一个 Key」的根因。分组键 alias+priority 保留主备语义。
+     *
+     * least_conn 额外需要 `inflight`：它按「当前压着几条请求」排序，
+     * 而不是按「发过多少请求」。长流场景下这两者会明显分叉 ——
+     * 一条慢流还占着 Key A 时，round_robin 已经把 A 又排到了第一位。
+     */
     const ordered = arrangeCandidates(candidates, strategy, {
       rrCursor: (groupKey, size) => rrCursor.next(`${alias}::${groupKey}`, size),
+      inflight: (c) => inflight.get(c.keyPk),
     });
 
     const attempt = await tryCandidates({
@@ -308,13 +308,22 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         }
 
         const upstreamBody = { ...body, model: c.realModel };
+        /**
+         * 在途计数：**投递前 begin、settle 后 release**。
+         *
+         * 用 `.finally()` 而不是"成功与失败分支各写一次"：`doDeliver` 内部有
+         * 重试与超时，任何未预料到的抛出都会跳过手写的释放 ——
+         * 而泄漏的方向是"该 Key 的在途数只增不减"，它从此再不会被
+         * least_conn 选中。这种失效在日志里完全没有痕迹，必须靠结构保证。
+         */
+        const releaseInflight = inflight.begin(c.keyPk);
         const res = await doDeliver({
           baseUrl: c.baseUrl,
           path: '/v1/chat/completions',
           authStyle: c.authStyle,
           secret: secretRow.secret,
           body: upstreamBody as Record<string, unknown>,
-        });
+        }).finally(releaseInflight);
 
         if (res.ok) {
           breaker.recordSuccess(c.keyPk, c.realModel);
@@ -447,26 +456,10 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
       return reply.code(404).send(errorBody(ERROR_CODES.MODEL_NOT_FOUND, `model ${alias} not found`, traceId));
     }
 
-    const bindings = (await listBindings(db, alias)).filter((b) => b.status === 'active');
-    const candidates: ExpandedCandidate[] = [];
-    for (const b of bindings) {
-      const account = await getAccount(db, b.accountPk);
-      if (!account || account.status !== 'active') continue;
-      const keys = (await listAccountKeys(db, b.accountPk)).filter((k) => k.status === 'active');
-      for (const k of keys) {
-        candidates.push({
-          keyPk: k.keyPk,
-          accountPk: b.accountPk,
-          accountName: b.accountName,
-          realModel: b.realModel,
-          baseUrl: account.openaiBaseUrl,
-          authStyle: account.anthropicAuthStyle === 'x-api-key' ? 'x-api-key' : 'bearer',
-          status: 'active',
-          priority: b.priority,
-        });
-      }
-    }
-
+    const candidates: ExpandedCandidate[] = await expandCandidates(db, alias, {
+      defaultAuthStyle: 'bearer',
+      pickAuthStyle: (v) => (v === 'x-api-key' ? 'x-api-key' : 'bearer'),
+    });
     if (candidates.length === 0) {
       await safeLog(db, {
         traceId, startedAt, endedAt: now(), statusCode: 404,
@@ -487,6 +480,8 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
        */
       const ordered = arrangeCandidates(candidates, strategy, {
         rrCursor: (groupKey, size) => rrCursor.next(`${alias}::${groupKey}`, size),
+        /* least_conn 的度量：流式请求的占用时长从"打开"持续到"流结束" */
+        inflight: (c) => inflight.get(c.keyPk),
       });
 
     /* ── 阶段 A：逐个尝试直到拿到首 chunk（此时仍未写成任何响应） ── */
@@ -536,6 +531,20 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         continue;
       }
 
+      /**
+       * 在途计数（least_conn）：**从打开流开始，到整条流结束才释放**。
+       *
+       * 这里与非流式路径的关键差别：非流式在 `deliver` 返回时就释放，
+       * 而流式请求的"占用"一直持续到最后一个 chunk。如果像非流式那样
+       * 一打开就释放，least_conn 会认为这条 Key 空闲，把下一条请求也
+       * 压到它身上 —— 那正是 round_robin 在长流场景下的失效方式，
+       * 等于白加这个策略。
+       *
+       * release 本身幂等（见 inflight.ts），所以下列所有出口都能放心调用，
+       * 包括终态回调与异常路径可能重复触发的情况。
+       */
+      const releaseInflight = inflight.begin(c.keyPk);
+
       const streamed = await doOpenStream({
         baseUrl: c.baseUrl,
         path: '/v1/chat/completions',
@@ -545,6 +554,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
       });
 
       if (!streamed.ok) {
+        releaseInflight();
         await slot.release?.();
         breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode));
         failures.push({
@@ -578,6 +588,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
 
       if (prefetch.kind === 'broke') {
         /* 预读窗口内断流 —— 此刻一个字节都没发出去，可以换候选重来 */
+        releaseInflight();
         await slot.release?.();
         breaker.recordFailure(c.keyPk, c.realModel, classifyError('network', undefined));
         failures.push({
@@ -590,6 +601,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
 
       if (prefetch.kind === 'empty') {
         /* 只有心跳、没有内容 —— 对 agent 等于没干活，换候选 */
+        releaseInflight();
         await slot.release?.();
         breaker.recordFailure(c.keyPk, c.realModel, classifyError('empty_stream', undefined));
         failures.push({
@@ -619,6 +631,17 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         traceId,
         firstChunkAt: committedAt,
         onTerminal: ({ status, chunks }) => {
+          /**
+           * 在途计数在这里才释放 —— 流的"占用"到此刻才真正结束。
+           *
+           * 放在终态回调而不是 `try/finally` 里，是因为正常路径下
+           * `settleStream()` 返回后 handler 仍需把 reply 交回 Fastify，
+           * 而从"最后一个 chunk 写出"到"连接关闭"之间还有可观测的间隔。
+           * 用终态作为边界，least_conn 看到的就是真实占用区间。
+           *
+           * 幂等，重复释放无害（`client_aborted` 与 `done` 可能先后触发）。
+           */
+          releaseInflight();
           /**
            * 终态回调里写日志。注意这是**异步启动**，不能 await ——
            * onTerminal 是同步回调，await 会让 writer.done() 挂住。
@@ -743,54 +766,4 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
 /** 上游失败摘要：脱敏后再出去，防止错误体里回显了密钥或内部主机名 */
 function safeReason(f: UpstreamFailure): string {
   return redactText(f.message).slice(0, 200);
-}
-
-/**
- * 写日志的统一入口：失败不抛。
- *
- * 日志写失败不能影响主链路 —— 请求已经成功了，因为日志表满/锁就返回 500
- * 是典型的本末倒置。但必须打 warn，否则就成了静默丢数据。
- */
-
-/**
- * usage 归一化（FR-17）。
- *
- * OpenAI 把缓存命中放在 `prompt_tokens_details.cached_tokens`，
- * 部分供应商放在顶层 `cached_tokens`，还有的把它**单独报**而不含在 prompt_tokens 里。
- * 三种口径混在一起会让"缓存命中率 > 100%"——这正是旧系统踩过的坑。
- *
- * 本函数统一约定：`input` 含 cached，且 `cached ≤ input`。
- */
-export function normalizeUsage(body: unknown): {
-  input: number;
-  output: number;
-  cached: number;
-  mode: 'native' | 'estimated' | 'unknown';
-} {
-  const b = body as Record<string, unknown> | null;
-  const u = b?.usage as Record<string, unknown> | undefined;
-  if (!u || typeof u !== 'object') {
-    return { input: 0, output: 0, cached: 0, mode: 'unknown' };
-  }
-
-  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
-
-  const prompt = num(u.prompt_tokens);
-  const completion = num(u.completion_tokens);
-  const details = u.prompt_tokens_details as Record<string, unknown> | undefined;
-  const cached = Math.max(
-    num(details?.cached_tokens),
-    num(u.cached_tokens),
-    num(u.cache_read_input_tokens),
-  );
-
-  /**
-   * prompt_tokens 可能已含 cached（OpenAI 口径），也可能不含（部分兼容供应商）。
-   * 判据不是猜，而是用 cached 与 prompt 的关系：若 cached > prompt，
-   * 说明它被单独报了，必须折回；否则视为已含。
-   */
-  const inputTotal = cached > prompt ? prompt + cached : prompt;
-  const cachedFinal = Math.min(cached, inputTotal);
-
-  return { input: inputTotal, output: completion, cached: cachedFinal, mode: 'native' };
 }

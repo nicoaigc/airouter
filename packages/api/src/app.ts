@@ -7,8 +7,8 @@ import {
   type PluginRegistry,
 } from '@airouter/plugins';
 import { loadRateLimitStrategies, type Database, type RetentionPolicy } from '@airouter/storage';
-import { IdempotencyCache, RateLimiter, createCircuitBreaker, createRoundRobinCursor } from '@airouter/core';
-import type { CircuitBreaker, RouteOrdering, RoundRobinCursor } from '@airouter/core';
+import { IdempotencyCache, RateLimiter, createCircuitBreaker, createInflightTracker, createRoundRobinCursor } from '@airouter/core';
+import type { CircuitBreaker, InflightTracker, RouteOrdering, RoundRobinCursor } from '@airouter/core';
 import type { deliver, StreamOpenOptions, StreamOpenResult } from '@airouter/upstream';
 import { registerAdminRoutes } from './admin-routes';
 import { registerDataPlane } from './chat-routes';
@@ -49,6 +49,14 @@ export interface BuildAppOptions {
   breaker?: CircuitBreaker;
   /** round_robin 游标；不传则每进程一个 */
   rrCursor?: RoundRobinCursor;
+  /**
+   * 在途计数（least_conn 的度量基础）；不传则每进程一个。
+   *
+   * 必须全进程共用：两条协议入口打的是同一批 Key，
+   * 各自一份计数会让「Key 上真实压着 6 条」在每侧都只看到 3 条，
+   * least_conn 于是把流量继续往已经拥塞的 Key 上压。
+   */
+  inflight?: InflightTracker;
   /** 每 Key 每窗口的配额；不传即不限制 */
   quota?: { windowSeconds: number; maxRequests: number };
   /**
@@ -144,6 +152,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    */
   const sharedBreaker = options.breaker ?? createCircuitBreaker();
   const sharedRrCursor = options.rrCursor ?? createRoundRobinCursor();
+  /** 在途计数同理：两条协议共用，least_conn 看到的才是真实负载 */
+  const sharedInflight = options.inflight ?? createInflightTracker();
   /** 暴露给管理面：策略变严后必须能看出「哪些 Key 被冻、还要等多久」 */
   app.decorate('circuitBreaker', sharedBreaker);
 
@@ -351,6 +361,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(options.strategy ? { strategy: options.strategy } : {}),
       breaker: sharedBreaker,
       rrCursor: sharedRrCursor,
+      inflight: sharedInflight,
       ...(options.quota ? { quota: options.quota } : {}),
       limiter,
       idempotency: idemCache,
@@ -371,6 +382,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(options.strategy ? { strategy: options.strategy } : {}),
       breaker: sharedBreaker,
       rrCursor: sharedRrCursor,
+      inflight: sharedInflight,
       ...(options.quota ? { quota: options.quota } : {}),
       limiter,
       idempotency: idemCache,
@@ -409,7 +421,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     registerAdminRoutes(app, options.database);
     registerObservabilityRoutes(app, options.database, options.retention);
     /** 熔断状态可观测性：策略变严后，必须能看出"哪些 Key 被冻、还要等多久" */
-    registerCircuitRoutes(app, sharedBreaker);
+    registerCircuitRoutes(app, sharedBreaker, {
+      inflight: sharedInflight,
+      strategy: options.strategy ?? 'priority',
+    });
     registerPortabilityRoutes(app, options.database);
     registerCatalogRoutes(app, {
       database: options.database,

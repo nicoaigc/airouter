@@ -33,6 +33,15 @@ export function arrangeCandidates<T extends OrderableCandidate>(
     /** round_robin 用：同优先级组内的起始偏移 */
     rrCursor?: (groupKey: string, size: number) => number;
     random?: () => number;
+    /**
+     * least_conn 用：读某个候选**当前的在途请求数**。
+     *
+     * 不传时 least_conn 退化为稳定序（而不是随机或轮转）：
+     * 在没有度量数据的情况下，"按 keyPk 排序"至少是可复现的，
+     * 用它冒充负载均衡才是更坏的做法 —— 看板上会显示"策略=least_conn"
+     * 而实际行为是"总打第一个"，正是 round_robin 之前踩过的那个坑。
+     */
+    inflight?: (c: T) => number;
   } = {}
 ): T[] {
   const sorted = [...candidates].sort((a, b) => a.priority - b.priority || a.keyPk.localeCompare(b.keyPk));
@@ -69,8 +78,38 @@ export function arrangeCandidates<T extends OrderableCandidate>(
       for (let i = 0; i < n; i += 1) out.push(group[(offset + i) % n]!);
       continue;
     }
-    // least_conn：调用方已按在途数排序的话这里不该出现；
-    // 单独处理会让顺序依赖入参，故退化为原序（保持确定性）。
+    if (strategy === 'least_conn') {
+      /**
+       * least_conn：同优先级组内按在途数升序，相等时按 keyPk 稳定。
+       *
+       * ── 为什么它是长流场景的正确选择 ──
+       * round_robin 按**请求数**轮转，但流式请求的**持续时间**差异极大
+       * （快的一个 2 秒结束，慢的挂着跑几分钟）。按请求数轮转意味着：
+       * 第 1 条慢流还压着 Key A 时，第 K+1 条请求又把 Key A 排到了第一位 ——
+       * 于是 A 上堆了 2 条、B 上 0 条，round_robin 的"均匀"只发生在计数上，
+       * 不发生在真实负载上。压测里看不出差别（都是短请求），
+       * 真实使用中（长流 + tool_call）就表现为"个别 Key 总在排队"。
+       *
+       * `inflight` 由调用方在**投递前** begin、**收尾后** release，
+       * 因此这里读到的是"此刻正在占用"的真实条数。相等时用 keyPk 兜底，
+       * 保证同一批候选的排序可复现（否则测试无法断言，运维也无法解释
+       * "为什么这次选了 B 而不是 A"）。
+       *
+       * 稳定性还依赖 JS 的 sort 是稳定排序（ES2019 起强制要求）：
+       * 传入时已按 keyPk 排好，判等时保持原序即可。
+       */
+      if (!deps.inflight) {
+        out.push(...group);
+        continue;
+      }
+      const arr = [...group].sort((a, b) => {
+        const d = deps.inflight!(a) - deps.inflight!(b);
+        return d !== 0 ? d : a.keyPk.localeCompare(b.keyPk);
+      });
+      out.push(...arr);
+      continue;
+    }
+    // 未知策略：保持确定性原序，绝不静默改行为
     out.push(...group);
   }
   return out;

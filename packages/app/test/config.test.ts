@@ -87,3 +87,41 @@ describe('FR-18 / 容量裁决 保留期配置', () => {
       .toThrow(/RETENTION_MAX_LOG_ROWS/);
   });
 });
+
+describe('FR-10 选路策略配置', () => {
+  it('默认 priority：使用者配了 priority 就是在表达主备关系', () => {
+    expect(loadConfig({}).routeStrategy).toBe('priority');
+  });
+
+  it('三种策略都可显式指定', () => {
+    expect(loadConfig({ ROUTE_STRATEGY: 'round_robin' } as NodeJS.ProcessEnv).routeStrategy)
+      .toBe('round_robin');
+    expect(loadConfig({ ROUTE_STRATEGY: 'least_conn' } as NodeJS.ProcessEnv).routeStrategy)
+      .toBe('least_conn');
+    expect(loadConfig({ ROUTE_STRATEGY: 'random' } as NodeJS.ProcessEnv).routeStrategy)
+      .toBe('random');
+  });
+
+  it('大小写与空白容错（允许 LEAST_CONN / 带空格，不因此拒绝启动）', () => {
+    expect(loadConfig({ ROUTE_STRATEGY: ' LEAST_CONN ' } as NodeJS.ProcessEnv).routeStrategy)
+      .toBe('least_conn');
+  });
+
+  it('拼错必须拒绝启动，而不是静默回落 priority', () => {
+    /**
+     * 这条是这个功能的**核心防线**。
+     *
+     * 静默回落的失效形式极其隐蔽：配置写着 least_conn、页面显示 least_conn、
+     * 行为却是每次打第一个 Key —— 与 rrCursor 没接线时一模一样，
+     * 只能靠观察请求分布才发现。宁可启动失败，也不许假装生效。
+     */
+    expect(() => loadConfig({ ROUTE_STRATEGY: 'round-robin' } as NodeJS.ProcessEnv))
+      .toThrow(/ROUTE_STRATEGY/);
+    expect(() => loadConfig({ ROUTE_STRATEGY: 'leastconn' } as NodeJS.ProcessEnv))
+      .toThrow(/ROUTE_STRATEGY/);
+    expect(() => loadConfig({ ROUTE_STRATEGY: 'weighted' } as NodeJS.ProcessEnv))
+      .toThrow(/ROUTE_STRATEGY/);
+    expect(() => loadConfig({ ROUTE_STRATEGY: '' } as NodeJS.ProcessEnv))
+      .toThrow(/ROUTE_STRATEGY/);
+  });
+});

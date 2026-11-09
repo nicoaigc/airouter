@@ -39,11 +39,31 @@ export interface AppConfig extends RetentionLimits {
    * 表稳定在 ~6.5 万行 / 30 MB，距 500 MB 有 17 倍余量。
    */
   retentionCleanupIntervalMin: number;
+  /**
+   * 选路策略（FR-10）。
+   *
+   * 为什么让它可配：三种策略对应三种**使用形态**，不是口味偏好 ——
+   *  - `priority`：主备切换。配了 priority 就是"先用这个，挂了再用那个"
+   *  - `round_robin`：按请求数轮转。适合大量短请求 + 多 Key 摊配额
+   *  - `least_conn`：按在途数选最闲的。适合长流式请求（agent 场景），
+   *    因为按请求数轮转会让"还挂着的那条 Key"继续被选中
+   *
+   * 默认 `priority`：单人自用的核心诉求是主备可预期，而不是自动负载均衡。
+   * 想摊配额的人会明确去选另外两个，而不是被默认值悄悄改变行为。
+   */
+  routeStrategy: RouteStrategy;
 }
+
+/** 选路策略枚举（与 core 的 RouteOrdering 同集合，在此重复声明是为了让配置层不依赖 core） */
+export type RouteStrategy = 'priority' | 'round_robin' | 'random' | 'least_conn';
+
+const ROUTE_STRATEGIES: readonly RouteStrategy[] = ['priority', 'round_robin', 'random', 'least_conn'];
 
 const HOST = '127.0.0.1' as const;
 const DEFAULT_PORT = 39000;
 const DEFAULT_CLEANUP_INTERVAL_MIN = 1;
+/** 默认按优先级（主备语义）：使用者配了 priority 就是明确表达了主备关系。 */
+const DEFAULT_ROUTE_STRATEGY: RouteStrategy = 'priority';
 /**
  * 自动清理周期的安全上界（分钟）—— 代码硬约束，不是文档建议。
  *
@@ -95,6 +115,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const maxLogRows = parseBoundedInt(
     env, 'RETENTION_MAX_LOG_ROWS', DEFAULT_MAX_LOG_ROWS, MIN_ROW_LIMIT, MAX_ROW_LIMIT
   );
+  /**
+   * 策略必须是白名单内的值：拼错（`round-robin` / `leastconn` / 大小写不对）
+   * 如果静默回落到 `priority`，使用者会以为"配了轮转但其实没有" ——
+   * 这正是 rrCursor 之前没接线时最难发现的那类失效。宁可启动即拒绝。
+   */
+  const rawStrategy = env.ROUTE_STRATEGY;
+  let routeStrategy: RouteStrategy = DEFAULT_ROUTE_STRATEGY;
+  if (rawStrategy !== undefined) {
+    const normalized = rawStrategy.trim().toLowerCase();
+    if (!ROUTE_STRATEGIES.includes(normalized as RouteStrategy)) {
+      throw new Error(
+        `ROUTE_STRATEGY must be one of ${ROUTE_STRATEGIES.join(' / ')}, got ${rawStrategy}`
+      );
+    }
+    routeStrategy = normalized as RouteStrategy;
+  }
   return {
     host: HOST,
     port,
@@ -103,5 +139,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     retentionDays,
     retentionCleanupIntervalMin,
     maxLogRows,
+    routeStrategy,
   };
 }
