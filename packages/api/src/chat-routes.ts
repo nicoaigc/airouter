@@ -44,6 +44,7 @@ import {
 import { createSseWriter } from './sse-writer';
 import { prefetchUntilCommittable } from './stream-commit';
 import { safeLog } from './safe-log';
+import { createGuardedWriter } from './tool-integrity';
 import { idempotencyKeyOf, runPreflight } from './preflight';
 import { traceIdFor } from './trace';
 
@@ -589,6 +590,17 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
       /* ── 阶段 C：确认健康，此刻才提交响应 ─────────────────── */
       const committedAt = now();
 
+      /**
+       * 失败原因标记，供 onTerminal 区分「断流」与「tool_call 损坏」。
+       *
+       * 两者都是 502，但处理建议完全不同：
+       *  - 断流：重试有价值，且大概率要换候选
+       *  - tool_call 损坏：重试整条请求（同一候选通常就行）
+       * 把两者混成一个 `upstream_error` 会让看板无法回答
+       * 「到底是网络差，还是上游模型输出坏了」。
+       */
+      let failureSource: 'upstream_error' | 'tool_call_invalid' = 'upstream_error';
+
       const writer = createSseWriter({
         reply,
         traceId,
@@ -609,7 +621,11 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
             keyPk: c.keyPk,
             accountPk: c.accountPk,
             model: alias,
-            errorSource: status === 'ok' ? null : status === 'client_aborted' ? 'client_aborted' : 'upstream_error',
+            errorSource: status === 'ok'
+              ? null
+              : status === 'client_aborted'
+                ? 'client_aborted'
+                : failureSource,
             fallbackCount: failures.length,
             shape: extractShape(body),
             stream: { chunks },
@@ -617,10 +633,43 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         },
       });
 
+      /**
+       * tool_call 完整性校验（§17）。
+       *
+       * 旁路观察每个发出去的 chunk，流结束时判定 `arguments` 是否是合法 JSON。
+       * 这一步防的是「预读救不了」的那种坏法：流完整结束、HTTP 200、
+       * 但上游给的参数本身就是残的 —— agent 解析即崩。
+       */
+      const guarded = createGuardedWriter(writer, traceId);
+
       writer.start();
       // 把预读缓冲一次性写出。用 raw 而不是 event：上游给的已经是 JSON 文本，
       // 再 JSON.stringify 会变成带转义的字符串字面量，客户端必然解析失败。
-      for (const chunk of prefetch.buffered) writer.raw(chunk);
+      for (const chunk of prefetch.buffered) guarded.emit(chunk);
+
+      /**
+       * 收尾统一走这里：先校验 tool_call 完整性，再决定发 `[DONE]` 还是错误。
+       *
+       * 顺序不能反：一旦发了 `[DONE]`，客户端就认为这条流成功了，
+       * 之后再报错它不会看。
+       */
+      const settleStream = (): FastifyReply => {
+        const verdict = guarded.finish();
+        if (verdict.ok) {
+          writer.done();
+        } else {
+          /**
+           * 坏 tool_call：发可重试错误，**不发 [DONE]**。
+           *
+           * `retryable: true` 的意义：agent 应该整条重发，而不是把
+           * 残缺参数喂给工具。这与「上游 500」不同 —— 那种情况下重试
+           * 未必有意义，而这里明确是"这次输出坏了，再要一遍大概率是好的"。
+           */
+          failureSource = 'tool_call_invalid';
+          writer.fail(verdict.errorBody);
+        }
+        return reply;
+      };
 
       /**
        * 两种情况都不需要再去读 `rest`：
@@ -629,8 +678,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
        * 直接收尾即可，否则会去 next() 一个已耗尽的生成器。
        */
       if (prefetch.sawDone || prefetch.streamEnded) {
-        writer.done();
-        return reply;
+        return settleStream();
       }
 
       try {
@@ -639,9 +687,9 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
           if (next.done) break;
           const data = next.value;
           if (data === '[DONE]') break;
-          writer.raw(data);
+          guarded.emit(data);
         }
-        writer.done();
+        return settleStream();
       } catch (err) {
         /**
          * 提交之后才断流 —— 此时状态码已经是 200，无法再换候选

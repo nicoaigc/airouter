@@ -461,3 +461,129 @@ describe('D. 预读提交：中途断流可换候选（agent 防护）', () => {
     expect(success!.firstChunkAt).not.toBeNull();
   });
 });
+
+/**
+ * E. tool_call 完整性校验的端到端行为（§17）。
+ *
+ * 预读提交（D 组）解决的是「断流」；这组解决另一种坏法：
+ * **流完整结束、HTTP 200，但 `arguments` 本身是残的**。
+ * agent 解析即崩，而网关侧看起来一切正常。
+ */
+describe('E. tool_call 完整性校验（端到端）', () => {
+  /** 拼一个带 tool_calls 分片的块 */
+  const toolChunk = (opts: { name?: string; args?: string }) => JSON.stringify({
+    choices: [{
+      index: 0,
+      delta: {
+        tool_calls: [{
+          index: 0,
+          ...(opts.name ? { id: 'call_1', type: 'function' } : {}),
+          function: {
+            ...(opts.name !== undefined ? { name: opts.name } : {}),
+            ...(opts.args !== undefined ? { arguments: opts.args } : {}),
+          },
+        }],
+      },
+      finish_reason: null,
+    }],
+  });
+  const FINISH_TOOL = JSON.stringify({
+    choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+  });
+
+  it('合法 tool_call 正常结束，带 [DONE]', async () => {
+    await build();
+    const secret = await seed();
+    activeOpen = streamStub([{
+      type: 'gen',
+      first: toolChunk({ name: 'get_weather', args: '{"city":"北京"}' }),
+      rest: [FINISH_TOOL],
+    }]).fn;
+
+    const res = await callStream(app!, secret);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain('get_weather');
+    expect(res.body.match(/\[DONE\]/g)).toHaveLength(1);
+    expect(res.body).not.toContain('tool_call_invalid');
+  });
+
+  it('arguments 截断 → 发可重试错误，且**不发 [DONE]**', async () => {
+    await build();
+    const secret = await seed();
+    activeOpen = streamStub([{
+      type: 'gen',
+      // 参数只传了一半就 finish
+      first: toolChunk({ name: 'get_weather', args: '{"city":"北' }),
+      rest: [FINISH_TOOL],
+    }]).fn;
+
+    const res = await callStream(app!, secret);
+    // 状态码仍是 200（流已提交，改不了）
+    expect(res.statusCode).toBe(200);
+    const body = res.body;
+    expect(body).toContain('tool_call_invalid');
+    expect(body).toContain('retryable');
+    // 关键：不能让客户端以为成功结束
+    expect(body.match(/\[DONE\]/g)).toBeNull();
+  });
+
+  it('arguments 是坏 JSON（键无引号）→ 报错', async () => {
+    await build();
+    const secret = await seed();
+    activeOpen = streamStub([{
+      type: 'gen',
+      first: toolChunk({ name: 'f', args: '{city:北京}' }),
+      rest: [FINISH_TOOL],
+    }]).fn;
+
+    const res = await callStream(app!, secret);
+    expect(res.body).toContain('tool_call_invalid');
+    expect(res.body.match(/\[DONE\]/g)).toBeNull();
+  });
+
+  it('缺函数名 → 报错', async () => {
+    await build();
+    const secret = await seed();
+    activeOpen = streamStub([{
+      type: 'gen',
+      first: toolChunk({ args: '{"a":1}' }),
+      rest: [FINISH_TOOL],
+    }]).fn;
+
+    const res = await callStream(app!, secret);
+    expect(res.body).toContain('tool_call_invalid');
+  });
+
+  it('纯文本回答完全不受影响（不误报）', async () => {
+    await build();
+    const secret = await seed();
+    activeOpen = streamStub([{
+      type: 'gen',
+      first: CHUNK1,
+      rest: [CHUNK2],
+    }]).fn;
+
+    const res = await callStream(app!, secret);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).not.toContain('tool_call_invalid');
+    expect(res.body.match(/\[DONE\]/g)).toHaveLength(1);
+  });
+
+  it('tool_call 损坏时日志 errorSource 记为 tool_call_invalid（与断流区分）', async () => {
+    await build();
+    const secret = await seed();
+    activeOpen = streamStub([{
+      type: 'gen',
+      first: toolChunk({ name: 'f', args: '{"a"' }),
+      rest: [FINISH_TOOL],
+    }]).fn;
+
+    await callStream(app!, secret);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const logs = await listRequestLogs(db, { limit: 10 });
+    const bad = logs.find((l) => l.errorSource === 'tool_call_invalid');
+    expect(bad).toBeDefined();
+    expect(bad!.statusCode).toBe(502);
+  });
+});
