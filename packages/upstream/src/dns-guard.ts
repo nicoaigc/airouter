@@ -237,6 +237,25 @@ export async function resolveAndCheck(
  * 85 秒后句柄耗尽，之后所有请求变成 `network` 失败、rss 涨到 1 GB。
  * 这里保留"新建"的纯函数语义，复用与生命周期由池统一管理。
  */
+/**
+ * 判定 pinned lookup 该回调什么形态 —— 这是 `ERR_INVALID_IP_ADDRESS` 事故的核心。
+ *
+ * 单独抽成纯函数，只为一个理由：**它必须能被直接单测**。
+ * 之前把这段判断内联在 `new Agent({connect:{lookup}})` 里，测试要么去反射
+ * undici 内部结构（等于没测），要么就得真连一个域名（单测跑不动）。
+ * 结果这段代码从未被覆盖，bug 一路藏到真实域名上才暴露。
+ *
+ * 约定：undici 传 `options.all === true` 时要**数组** `[{ address, family }]`；
+ * 否则要单个地址 + family。
+ */
+export function pinnedLookupResult(
+  address: string,
+  family: 4 | 6,
+  options: { all?: boolean } | undefined,
+): Array<{ address: string; family: number }> | string {
+  return options?.all ? [{ address, family }] : address;
+}
+
 export function buildPinnedAgent(opts: {
   address: string;
   family: 4 | 6;
@@ -245,7 +264,6 @@ export function buildPinnedAgent(opts: {
 }): Dispatcher {
   const pinned = opts.address;
   const pinnedFamily = opts.family;
-
   return new Agent({
     // NFR-04 的规模是 20 并发流式连接；留一档余量，避免请求全排在连接池里等
     connections: opts.connections ?? 32,
@@ -257,9 +275,20 @@ export function buildPinnedAgent(opts: {
        * 必须用 callback 形式并且**只回调一次** —— 回调两次会让
        * undici 的连接状态机错乱，表现为随机 ECONNRESET，
        * 而不是报错，极难定位。
+       *
+       * ── 必须按 `options.all` 分流（真实事故）──
+       * undici 实际传入 `{ hints: 0, all: true }`，此时它要求回调
+       * **数组**。旧实现固定回调单个 `(null, ip, family)`，undici 抛
+       * `ERR_INVALID_IP_ADDRESS` → fetch TypeError → 被 fetch.ts 归类成
+       * `network` → 对外只剩一片 `all_failed` 503，真实原因被完全掩盖。
+       *
+       * 为什么 43 万请求压测没抓到：压测与单测的 mock 上游都是 `127.0.0.1`
+       * 字面量 IP，undici 对字面量 IP **不走 lookup**，这段代码从未执行。
+       * **只有真实域名才会触发。** 形态判定见 `pinnedLookupResult`。
        */
-      lookup: (_hostname, _options, callback) => {
-        callback(null, pinned, pinnedFamily);
+      lookup: (_hostname: string, lookupOptions: { all?: boolean }, callback: (...a: never[]) => void) => {
+        const result = pinnedLookupResult(pinned, pinnedFamily, lookupOptions);
+        (callback as unknown as (...args: unknown[]) => void)(null, result, pinnedFamily);
       },
     },
   });

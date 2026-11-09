@@ -14,6 +14,7 @@ import {
   pinnedAgentPoolSize,
   closePinnedAgents,
   prepareSecureDispatcher,
+  pinnedLookupResult,
 } from '@airouter/upstream';
 
 /** 与 dns-guard.test.ts 相同的注入写法：不真查 DNS */
@@ -82,5 +83,45 @@ describe('pinned Agent 共享池', () => {
     expect(pinnedAgentPoolSize()).toBe(0);
     const b = getPinnedAgent({ address: '93.184.216.34', family: 4 });
     expect(b).not.toBe(a);
+  });
+});
+
+/**
+ * 真实事故回归：pinned lookup 必须遵守 undici 的 `options.all` 约定，
+ * 否则真实域名一律连不上。
+ *
+ * 事故形态：undici 实际传 `{ hints: 0, all: true }`，要求回调
+ * `(null, [{ address, family }])`；旧实现固定回调 `(null, ip, family)`，
+ * undici 抛 `ERR_INVALID_IP_ADDRESS` → fetch TypeError → 被归类成 `network`
+ * → 对外只剩一片 `all_failed` 503，真实原因被完全掩盖。
+ *
+ * 为什么之前 43 万请求压测没抓到：压测与单测的 mock 上游都是 `127.0.0.1`
+ * 字面量 IP，undici 对字面量 IP **不走 lookup**，这段代码从未执行。
+ * 所以这里直接测纯函数 `pinnedLookupResult`，既不需要真实网络，
+ * 也不需要反射 undici 内部实现。
+ */
+describe('pinned lookup 契约（域名出站回归）', () => {
+  it('all 为 true 时返回数组（这正是 ERR_INVALID_IP_ADDRESS 的成因）', () => {
+    // 模拟 undici 实际传入的完整形态 { hints: 0, all: true }
+    const r = pinnedLookupResult('93.184.216.34', 4, { hints: 0, all: true } as { all?: boolean });
+    expect(Array.isArray(r)).toBe(true);
+    expect(r).toEqual([{ address: '93.184.216.34', family: 4 }]);
+  });
+
+  it('all 为假或缺失时返回单个地址字符串', () => {
+    for (const opts of [{ all: false }, {}, undefined]) {
+      expect(pinnedLookupResult('93.184.216.34', 4, opts)).toBe('93.184.216.34');
+    }
+  });
+
+  it('IPv6 在数组模式下 family 仍为 6（不能被写成 4）', () => {
+    const r = pinnedLookupResult('2606:2800:220:1:248:1893:25c8:1946', 6, { all: true });
+    expect(r).toEqual([{ address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 }]);
+  });
+
+  it('钉死的是已校验地址，不会回退成主机名（防 rebinding 的意义所在）', () => {
+    const r = pinnedLookupResult('93.184.216.34', 4, { all: true });
+    expect(JSON.stringify(r)).not.toContain('example.com');
+    expect(JSON.stringify(r)).toContain('93.184.216.34');
   });
 });
