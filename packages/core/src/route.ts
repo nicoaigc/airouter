@@ -70,10 +70,10 @@ export interface TryCandidatesInput<T> {
   /**
    * 投递一个候选。返回 ok / 失败分类。
    *
-   * ── 为什么失败结果要带 `accountWide` / `terminal` ──
-   * 见下方 `stopOn` 的说明。这两个标记由**投递方**（知道上游语义的那一层）
-   * 给出，而不是由这里根据 statusCode 猜 —— 因为"429 是不是账号级"
-   * 取决于供应商的配额口径，属于上游知识，不该塞进选路编排。
+   * ── 为什么失败结果要带 `terminal` ──
+   * 见 `classifyStopSignal` 的说明。这个标记由**投递方**（知道上游语义的
+   * 那一层）给出，而不是由这里根据 statusCode 猜 —— 因为"哪个状态码意味着
+   * 请求本身有问题"取决于供应商口径，属于上游知识，不该塞进选路编排。
    */
   deliver: (c: ExpandedCandidate) => Promise<
     | { ok: true; response: T }
@@ -82,15 +82,6 @@ export interface TryCandidatesInput<T> {
         kind: string;
         statusCode?: number;
         reason: string;
-        /**
-         * 该失败影响**整个账号**（如 429 TPM/RPM 限流、账号级配额耗尽）。
-         *
-         * 同一个账号下的多个 Key 共享配额，于是"换一个 Key 再试"
-         * 必然撞同一堵墙。实测：7 个 Key 同属一个上游账号，
-         * 一个 2 MiB 请求撞 429 后逐个重试，**6.6 秒 → 424 秒**，
-         * 而结果完全相同。跳过同账号的其余候选能把这段等待直接抹掉。
-         */
-        accountWide?: boolean;
         /**
          * 该失败与**候选无关**（如 400 请求体非法、上下文超长）。
          *
@@ -193,14 +184,7 @@ export async function tryCandidates<T>(
     }
   }
 
-  /**
-   * 待试队列。用 `while + shift()` 而不是 `for...of`，
-   * 因为 `accountWide` 需要在遍历**中途**剔除"同账号的剩余候选"，
-   * 而 `for...of` 的迭代器不支持安全删除。
-   */
-  const queue = [...usable];
-  while (queue.length > 0) {
-    const c = queue.shift()!;
+  for (const c of usable) {
     const res = await input.deliver(c);
     if (res.ok) {
       input.onAttempt?.(c, 'ok');
@@ -225,27 +209,17 @@ export async function tryCandidates<T>(
     fallbackCount += 1;
 
     /**
-     * ── 提前终止：两类「换候选也没用」的失败 ──
+     * ── 提前终止：请求级错误（400 / 413 / 422）──
      *
-     * 这个分支是在修一个**实测到的 7 分钟等待**：
-     * 一个 2 MiB 的请求撞上上游 429 `inference exceeds tpm/rpm limit`，
-     * 网关按"瞬时错误"处理，于是 7 个 Key 逐个重试（每个 3 次尝试 ×
-     * 30s 超时），**424 秒后**才返回一个结果 —— 而那个结果与第一次就
-     * 返回完全一样（同账号的配额是共享的）。
+     * 换 Key、换账号、换模型都不会改变上游的判断 —— 请求本身有问题。
+     * 继续试的代价不只是慢：会给**每个 Key 各记一次失败**，而
+     * `bad_request` 的冻结是 30 分钟，等于把一批本来完全健康的 Key
+     * 批量误伤，接下来半小时的正常请求全会莫名失败。
      *
-     * 两类必须停下：
-     *
-     *  1. `terminal`（请求级错误，如 400 参数非法 / 上下文超长）
-     *     换 Key、换账号、换模型都不会变。继续试只会：让用户白等、
-     *     给每个 Key 各记一次失败、把整个熔断状态批量误伤。
-     *
-     *  2. `accountWide`（账号级限流，如 429 TPM/RPM）
-     *     同账号的其余 Key 共享同一份配额，必然撞同一堵墙。
-     *     但**不能终止整个请求** —— 别的账号可能是好的，
-     *     所以只剔除"同账号"的剩余候选，继续试其它账号。
-     *
-     * 两者的区别必须保留：terminal 是「这次请求没救了」，
-     * accountWide 是「这条账号暂时没救了」。混为一谈会把多账号冗余废掉。
+     * 注意这里**不处理 429**：限流是 Key 级独立配额（实测同账号下
+     * 7 个 Key 有 2 个正常、5 个被限流），换下一个 Key 很可能就能用。
+     * 429 的等待问题在 upstream 层解决（不对同一 Key 重试 3 次），
+     * 详见 `classifyStopSignal` 的注释。
      */
     if (res.terminal) {
       return {
@@ -256,32 +230,6 @@ export async function tryCandidates<T>(
       };
     }
 
-    if (res.accountWide) {
-      const blocked = c.accountPk;
-      const kept: ExpandedCandidate[] = [];
-      for (const x of queue) {
-        if (x.accountPk !== blocked) {
-          kept.push(x);
-          continue;
-        }
-        /**
-         * 同账号的其余候选记为 `skipped` 而不是 `failed`：
-         * 它们**没有被真的尝试过**。记 failed 会让 fallbackCount 虚高，
-         * 更糟的是会让运维以为"这些 Key 自己坏了"，从而去清理本来
-         * 完全正常的 Key。
-         */
-        failures.push({
-          keyPk: x.keyPk,
-          accountName: x.accountName,
-          realModel: x.realModel,
-          kind: 'skipped',
-          reason: `same account "${x.accountName}" is rate-limited; skipped without calling upstream`,
-        });
-        fallbackCount += 1;
-      }
-      queue.length = 0;
-      queue.push(...kept);
-    }
   }
 
   return { ok: false, failures, candidateCount: input.candidates.length };
@@ -309,57 +257,71 @@ export function summarizeFailures(failures: AttemptFailure[]): Array<Record<stri
  * 判定一次投递失败是否需要「停止换候选」（FR-10 的等待时间优化）。
  *
  * ── 这个函数存在的理由：一次实测到的 7 分钟等待 ──
- * 一个 2 MiB 的请求撞上上游 `429 inference exceeds tpm/rpm limit`。
- * 我们的处理是"429 是瞬时错误 → 重试 → 换下一个 Key"，于是一条请求
- * 在 7 个 Key 上各跑 3 次尝试、每次最多 30s 超时，**424 秒**后才返回 ——
- * 而结论与第一次就返回完全一样，因为**同一账号的配额是共享的**。
+ * 一个 2 MiB 的请求撞上上游 `429 tpm exhausted`。
+ * 我们的处理是"429 是瞬时错误 → 重试 3 次 → 换下一个 Key"，
+ * 于是一条请求在 7 个 Key 上各跑 3 次尝试、每次最多 30s 超时，
+ * **424 秒**后才返回 —— 而结论与第一次就返回完全一样。
  *
- * 用户看到的是"卡了很久，然后失败"，而真实原因是一次本可 5 秒结束的限流。
+ * ── 中途走过一次弯路，必须记下来 ──
+ * 第一版把 429 判成 `accountWide`（"同一账号的 Key 共享配额，
+ * 换 Key 必然撞同一堵墙，所以跳过同账号所有兄弟"）。
+ * **这个假设是错的**，而且是靠逐 Key 实测推翻的：
  *
- * ── 两类"换候选也没用" ──
+ *   直接对 7 个 Key 各打一次（同账号、同一模型、同一时刻）：
+ *     aeb6415b -> 429 rps exhausted
+ *     886f2eb9 -> **OK**
+ *     d34a6af4 -> **OK**
+ *     7eef3665 -> 429 tpm exhausted
+ *     c6a7269c -> 429 tpm exhausted
+ *     b242770b -> 429 tpm exhausted
+ *     6ad8db81 -> 429 inference exceeds tpm/rpm limit
  *
- *  `terminal`（整条请求没救）
- *    400 / 413 / 422 / 上下文超长 —— 请求本身有问题。
- *    换 Key、换账号、换模型都不会改变上游的判断。
+ * **同一账号下 2 个 Key 完全正常、5 个被限流** —— 限流是 **Key 级**独立配额，
+ * 账号级共享是我想当然。所以"跳过同账号兄弟"会**把两个健康的 Key 一起枪毙**，
+ * 用户看到的是连续 503，而那两个 Key 明明能用。
  *
- *  `accountWide`（这条账号暂时没救）
- *    429 限流。同一个上游账号下的多个 Key 共享配额，
- *    换 Key 必然撞同一堵墙，但**换账号可能就好了** ——
- *    所以不能终止整条请求，只能跳过同账号的兄弟候选。
+ * ── 那 424 秒是怎么来的？真正的原因是「同一 Key 重试 3 次」 ──
+ * 429 属于 `retriableStatus`，`fetch.ts` 会**在同一个 Key 上**重试
+ * `MAX_ATTEMPTS=3` 次，每次最多 30s 超时。限流不会在 30 秒内自愈，
+ * 所以后两次纯属白等 —— 一段 60s 的等待，乘 7 个 Key 就是 424 秒。
  *
- * ── 为什么由 `kind`/`statusCode` 推断而不只看 statusCode ──
- * `kind` 已经由 upstream 层做过协议归因（`rate_limited` / `http_4xx` /
- * `timeout` / `too_large` 等），比裸状态码更准：同样是 4xx，
- * 由本地 SSRF 校验产生的 `bad_url` 与上游返回的 400 处置完全不同。
+ * **正解不是少试 Key，而是别对同一个被限流的 Key 重试。**
+ * 这部分改在 upstream 层（见 `fetch.ts` 对 429 的处理），
+ * 本函数只负责"要不要整体停下"。
+ *
+ * ── 现在只保留一类真正的"停止" ──
+ *  `terminal`（整条请求没救）：400 / 413 / 422 —— 请求本身有问题。
+ *  换 Key、换账号、换模型都不会改变上游的判断。
+ *  继续试的额外坏处：给每个 Key 各记一次失败，而 `bad_request`
+ *  会冻结 30 分钟 → **把一批本来健康的 Key 批量误伤**。
+ *
+ * 429 **不再**触发任何跳过：继续按顺序试下一个 Key，因为下一个 Key
+ * 的配额是独立的，很可能就能用（实测确实如此）。
+ *
+ * ── 为什么由 `kind`/`statusCode` 一起判断 ──
+ * `kind` 已由 upstream 层做过协议归因，比裸状态码更准：同样是 4xx，
+ * 本地 SSRF 校验产生的 `bad_url` 与上游返回的 400 处置完全不同。
  */
 export function classifyStopSignal(
   kind: string,
   statusCode?: number,
-): { accountWide?: boolean; terminal?: boolean } {
+): { terminal?: boolean } {
   const status = statusCode ?? 0;
 
   /**
-   * 429：账号级限流。
+   * 400 / 413 / 422：请求级错误。
    *
-   * 注意**不能**把它当 terminal —— 多账号场景下换个账号完全可能成功，
-   * 一刀切终止会把"多账号冗余"这个能力直接废掉。
-   */
-  if (kind === 'rate_limited' || status === 429) return { accountWide: true };
-
-  /**
-   * 401/403 不在此列：那是**凭据**问题，换账号通常有效，
-   * 而且熔断已经按 auth 类冻 1 小时了，让它继续走 fallback 是对的。
-   *
-   * 413 也是 request-level（请求体超限），归 terminal。
-   * 但本网关自己的 413 在 handler 之前就被拒了，走不到这里；
-   * 能走到的是**上游**返回的 413，同样属于"请求太大"。
+   * 413 这里指**上游**返回的"请求太大"。本网关自己的 413 在 handler
+   * 之前就被拒了，走不到这里。
    */
   if (status === 400 || status === 413 || status === 422) return { terminal: true };
 
   /**
-   * 供应商常在 200 状态码里用错误体表达"上下文超长"，但那类会被归成
-   * `http_4xx` 之外的 kind，这里不做猜测 —— 猜错的代价是"一个本来
-   * 换个 Key 就能成功的请求被我们提前放弃"，比多等几秒糟得多。
+   * 401/403 刻意不列入：那是**凭据**问题，换 Key 通常有效，
+   * 且熔断已按 `auth` 类冻 1 小时 —— 提前终止反而浪费了多 Key 冗余。
+   *
+   * 429 同样不列入，理由见上方实测：限流是 Key 级独立配额。
    */
+  void kind;
   return {};
 }

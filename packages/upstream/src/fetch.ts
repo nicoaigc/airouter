@@ -134,9 +134,43 @@ const DEFAULT_RETRY_BUDGET_MS = 45_000;
 /** 退避上限。Retry-After 再大也不真的等那么久，否则等于挂起请求。 */
 const MAX_BACKOFF_MS = 30_000;
 
-/** 这些状态码重试有意义：上游临时故障或限流，稍后可能好 */
+/** 这些状态码重试有意义：上游临时故障，稍后可能好 */
 function retriableStatus(status: number): boolean {
   return status >= 500 || status === 429 || status === 408;
+}
+
+/**
+ * 429 是否值得在**同一个 Key 上**重试。
+ *
+ * ── 结论：不值得。这是 424 秒等待的真正病根 ──
+ * 实测现场：一个 2 MiB 请求撞 `429 tpm exhausted`（TPM = 每分钟 token 数）。
+ * 我们的重试策略把它当普通瞬时错误，于是**同一个 Key 重试 3 次、每次最多
+ * 30s 超时** → 单候选 60.5 秒；乘 7 个候选 = **424 秒**，结论却与第一次
+ * 就返回完全一样。
+ *
+ * 为什么对同一 Key 重试一定无效：
+ *  - `tpm exhausted` / `rps exhausted` 是**分钟级窗口**的计数。500ms、1s 的
+ *    指数退避完全落在同一个窗口内，重试必然继续 429。
+ *  - 上游若真给了 `Retry-After`，`fetch.ts` 已经会遵守（那是明确指令）；
+ *    没给就说明它自己也不知道何时恢复 —— 猜一个秒级等待纯属浪费。
+ *
+ * 为什么**不能**因此放弃换候选：
+ * 限流是 **Key 级独立配额**，不是账号级。同账号 7 个 Key 逐一直测的结果：
+ *     aeb6415b -> 429 rps exhausted
+ *     886f2eb9 -> OK
+ *     d34a6af4 -> OK
+ *     另 4 个 -> 429 tpm exhausted
+ * **2 个正常、5 个被限流** —— 换到没被限流的 Key 立刻就能成功。
+ *
+ * 所以正确处置是：**本 Key 立刻放弃（不再重试），交给上层换下一个 Key**。
+ * 代价从"每个候选 60 秒"降到"每个候选一次往返"。
+ *
+ * 只有当上游**明确给了 `Retry-After`** 时才等待重试 —— 那说明它知道
+ * 窗口何时结束，等是值得的；且 `MAX_BACKOFF_MS` 会夹住上限。
+ */
+function shouldRetrySameKey(status: number, hasRetryAfter: boolean): boolean {
+  if (status === 429) return hasRetryAfter;
+  return retriableStatus(status);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -412,9 +446,23 @@ export async function deliver(
           if (fromUpstream !== null) nextDelayMs = fromUpstream;
         }
 
-        // 只有可重试的才继续循环；4xx 立刻返回，省掉无意义的重试
-        if (!retriableStatus(res.status)) {
-          return { ...lastFailure, latencyMs: Date.now() - started };
+        /**
+         * 是否继续在**同一个 Key** 上重试。
+         *
+         * 429 默认不重试（理由见 `shouldRetrySameKey`：限流是分钟级窗口，
+         * 秒级退避必然还在同一窗口内）。但上游给了 `Retry-After` 时按它等 ——
+         * 那是"我知道什么时候恢复"的明确信号。
+         *
+         * 不重试 ≠ 放弃请求：直接返回失败，让上层换下一个 Key。
+         * 实测同账号 7 个 Key 里有 2 个是好的，换过去立刻成功。
+         */
+        const willRetry = shouldRetrySameKey(res.status, retryAfter !== undefined);
+        if (!willRetry) {
+          return {
+            ...lastFailure,
+            retried: attempt > 1,
+            latencyMs: Date.now() - started,
+          };
         }
         continue;
       }

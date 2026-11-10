@@ -64,8 +64,7 @@ import {
 } from '@airouter/storage';
 import { createSseWriter } from './sse-writer';
 import { expandCandidates } from './candidate-expand';
-import { isAccountWideFailure, isTerminalFailure } from './stop-signal';
-import { skipIfAccountBlocked } from './account-skip';
+import { isTerminalFailure } from './stop-signal';
 import { runPreflight } from './preflight';
 import { traceIdFor } from './trace';
 
@@ -311,15 +310,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
       },
     ) {
       const failures: AttemptFailure[] = [];
-      /** 被限流的账号（429 TPM/RPM）；同账号后续候选直接跳过，见 route.ts */
-      let accountWideBlocked: string | null = null;
-
       for (const c of ctx.ordered) {
-        const accountSkip = skipIfAccountBlocked(c, accountWideBlocked);
-        if (accountSkip) {
-          failures.push(accountSkip);
-          continue;
-        }
         const decision = breaker.decide(c.keyPk, c.realModel);
         if (!decision.allow) {
           failures.push({
@@ -390,7 +381,6 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           });
           /* 429 = 账号级（同账号 Key 共享配额），400/413/422 = 请求级。见 route.ts */
           if (isTerminalFailure(res.kind, res.statusCode)) break;
-          if (isAccountWideFailure(res.kind, res.statusCode)) accountWideBlocked = c.accountPk;
           continue;
         }
 
@@ -485,15 +475,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
       },
     ) {
       const failures: AttemptFailure[] = [];
-      /** 被限流的账号（429 TPM/RPM）；同账号后续候选直接跳过，见 route.ts */
-      let accountWideBlocked: string | null = null;
-
       for (const c of ctx.ordered) {
-        const accountSkip = skipIfAccountBlocked(c, accountWideBlocked);
-        if (accountSkip) {
-          failures.push(accountSkip);
-          continue;
-        }
         const decision = breaker.decide(c.keyPk, c.realModel);
         if (!decision.allow) {
           failures.push({
@@ -549,9 +531,6 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           });
           /* 429 = 账号级，400/413/422 = 请求级。见 route.ts classifyStopSignal */
           if (isTerminalFailure(streamed.kind, streamed.statusCode)) break;
-          if (isAccountWideFailure(streamed.kind, streamed.statusCode)) {
-            accountWideBlocked = c.accountPk;
-          }
           continue;
         }
 

@@ -44,8 +44,7 @@ import {
   type RouteOrdering,
 } from '@airouter/core';
 import { createSseWriter } from './sse-writer';
-import { isAccountWideFailure, isTerminalFailure } from './stop-signal';
-import { skipIfAccountBlocked } from './account-skip';
+import { isTerminalFailure } from './stop-signal';
 import { expandCandidates } from './candidate-expand';
 import { normalizeUsage } from './usage';
 import { prefetchUntilCommittable } from './stream-commit';
@@ -508,18 +507,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
       });
     }
 
-    /**
-     * 被限流的账号（429 TPM/RPM）。同账号其余 Key 共享配额，
-     * 继续试必然撞同一堵墙 —— 实测这会把 6 秒拉成 424 秒。
-     */
-    let accountWideBlocked: string | null = null;
     for (const c of filtered.passable) {
-      /* 同账号被限流 → 直接跳过、不投递（理由见 account-skip.ts） */
-      const accountSkip = skipIfAccountBlocked(c, accountWideBlocked);
-      if (accountSkip) {
-        failures.push(accountSkip);
-        continue;
-      }
       /**
        * 配额硬预占（流式路径，与非流式同源）。
        *
@@ -591,7 +579,6 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
          * 语义见 core/route.ts 的 classifyStopSignal。
          */
         if (isTerminalFailure(streamed.kind, streamed.statusCode)) break;
-        if (isAccountWideFailure(streamed.kind, streamed.statusCode)) accountWideBlocked = c.accountPk;
         continue;
       }
 
