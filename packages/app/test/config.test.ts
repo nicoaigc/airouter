@@ -127,32 +127,48 @@ describe('FR-10 选路策略配置', () => {
 });
 
 describe('FR-02 / NFR-19 请求体上限', () => {
-  it('默认 16 MiB，而不是 Fastify 的 1 MiB', () => {
+  it('默认 64 MiB，而不是 Fastify 的 1 MiB，也不是一开始估的 16 MiB', () => {
     /**
      * 1 MiB 是 Fastify 的默认值，不是我们的决策。原项目（FastAPI）从不限制，
-     * 迁移过来后它变成隐性功能退化：实测一张 1 MB 截图（base64 后约 1.37 MB）
-     * 就会被 413 拒绝，而"把截图丢给 agent 看"是本网关的常见用法。
+     * 迁移过来后它变成隐性功能退化。
+     *
+     * 为什么是 64 而不是 16：第一版按"三五张截图"估了 16 MiB，
+     * 但真实长会话的体量由**工具调用历史**主导 —— 实测本机一个 agent 会话
+     * 的 transcript 达 **40.6 MiB**（function_call/result 占 30 MiB）。
+     * 16 MiB 只是换个地方再撞一次墙，所以按实测上限再加余量定 64 MiB。
      */
     const c = loadConfig({});
-    expect(c.bodyLimitBytes).toBe(16 * 1024 * 1024);
-    expect(c.bodyLimitBytes).toBeGreaterThan(1_400_000);
+    expect(c.bodyLimitBytes).toBe(64 * 1024 * 1024);
+    // 必须能容下实测到的 40.6 MiB 长会话
+    expect(c.bodyLimitBytes).toBeGreaterThan(40.6 * 1024 * 1024);
   });
 
-  it('可显式调大 / 调小（落在 256 KiB ~ 64 MiB 内）', () => {
-    expect(loadConfig({ BODY_LIMIT_BYTES: String(32 * 1024 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
-      .toBe(32 * 1024 * 1024);
+  it('可显式调大 / 调小（落在 256 KiB ~ 256 MiB 内）', () => {
+    expect(loadConfig({ BODY_LIMIT_BYTES: String(128 * 1024 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
+      .toBe(128 * 1024 * 1024);
     expect(loadConfig({ BODY_LIMIT_BYTES: String(256 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
       .toBe(256 * 1024);
-    expect(loadConfig({ BODY_LIMIT_BYTES: String(64 * 1024 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
-      .toBe(64 * 1024 * 1024);
+    expect(loadConfig({ BODY_LIMIT_BYTES: String(256 * 1024 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
+      .toBe(256 * 1024 * 1024);
+  });
+
+  it('上界必须大于默认值，否则"可配"是空话', () => {
+    /**
+     * 这条守的是一个很容易犯的设计错误：默认值等于上界时，配置项
+     * 只能往下调，遇到"还不够大"就无路可走 —— 而这次的问题恰恰是
+     * "默认值不够大"。上界留出余量，使用者才有自救手段。
+     */
+    const def = loadConfig({}).bodyLimitBytes;
+    expect(loadConfig({ BODY_LIMIT_BYTES: String(256 * 1024 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
+      .toBeGreaterThan(def);
   });
 
   it('超上下界必须拒绝：上界防 OOM（body 是整段读进内存的）', () => {
-    // 1 MiB 以下：连"40 tools + 20 轮对话"（实测 0.08 MiB）都会紧张
+    // 256 KiB 以下：连"40 tools + 20 轮对话"（实测 0.08 MiB）都会紧张
     expect(() => loadConfig({ BODY_LIMIT_BYTES: '1024' } as NodeJS.ProcessEnv))
       .toThrow(/BODY_LIMIT_BYTES/);
-    // 64 MiB 以上：body 不流式解析，1 GB 的体会直接把进程打爆
-    expect(() => loadConfig({ BODY_LIMIT_BYTES: String(128 * 1024 * 1024) } as NodeJS.ProcessEnv))
+    // 256 MiB 以上：body 不流式解析，实测峰值内存约 2×，再大就 OOM
+    expect(() => loadConfig({ BODY_LIMIT_BYTES: String(512 * 1024 * 1024) } as NodeJS.ProcessEnv))
       .toThrow(/BODY_LIMIT_BYTES/);
     // 非整数同样拒绝，不静默取整
     expect(() => loadConfig({ BODY_LIMIT_BYTES: '1.5' } as NodeJS.ProcessEnv))

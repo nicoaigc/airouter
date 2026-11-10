@@ -48,15 +48,16 @@ export interface AppConfig extends RetentionLimits {
    * **1 MB 的截图**（base64 后约 1.37 MB）就会被 413 拒绝，
    * 而"把截图丢给 agent 看"是这个网关最常见的使用方式之一。
    *
-   * 实测口径（见 docs/21 §21）：
+   * 实测口径（见 docs/21 §22）：
    *   - 典型 agent 请求（40 tools + 20 轮对话 + 代码）≈ 0.08 MiB
    *   - 贴 10 个 30 KB 文件做整仓分析 ≈ 0.33 MiB
-   *   - 单张 1 MB 截图（base64）≈ 1.37 MiB ← **旧默认值顶不住**
-   *   - 单张 3 MB 截图（base64）≈ 4.1 MiB
+   *   - 单张 1 MB 截图（base64）≈ 1.37 MiB
+   *   - **长会话的 agent 历史 transcript ≈ 40.6 MiB**（工具调用占 30 MiB）
    *
-   * 默认取 16 MiB：覆盖"三五张高清截图 + 长对话 + 全套工具定义"，
-   * 同时仍远低于会打爆单进程内存的量级（没有任何流式解析，
-   * 整个 body 会作为字符串驻留内存，×2 于 16 MiB 是可接受的上界）。
+   * 默认 64 MiB：**按长会话真实体量定，不是按截图定**。
+   * 第一版取 16 MiB 是按"三五张截图"估的，但长会话的真凶是工具调用历史 ——
+   * 一轮任务里每个工具返回都可能几十 KB，几十轮就上去了。
+   * 峰值内存约为 body 的 2 倍（实测），64 MiB → 约 128 MiB，可接受。
    */
   bodyLimitBytes: number;
   /**
@@ -86,24 +87,42 @@ const DEFAULT_CLEANUP_INTERVAL_MIN = 1;
 const DEFAULT_ROUTE_STRATEGY: RouteStrategy = 'priority';
 
 /**
- * 请求体上限默认值 16 MiB（字节）。
+ * 请求体上限默认值 **64 MiB**。
  *
- * 旧值 1 MiB 是 **Fastify 的默认值，不是我们的决策** —— 原项目从不限制，
- * 迁移后它变成一个没人注意到的功能退化（一张 1 MB 截图即 413）。
- * 取值依据见 AppConfig.bodyLimitBytes 的注释。
+ * ── 为什么不是 1 MiB（Fastify 默认值）──
+ * 原项目（FastAPI）从不限制，迁移后这行 `bodyLimit: 1_048_576` 把
+ * 一个原本不存在的限制引了进来，且**测试永远发现不了**（请求都几百字节）。
+ * 真实后果：长会话直接收不到响应 —— 实测本机一个 agent 会话的历史
+ * transcript 已达 **40.6 MiB**（其中 function_call/result 占 30 MiB），
+ * 1 MiB 下每一条都必然 413。
+ *
+ * ── 为什么第一次修成 16 MiB 仍然不够 ──
+ * 16 MiB 是按"三五张截图 + 长对话"估的，但**长会话的真凶是工具调用历史**，
+ * 不是截图：一轮 agent 任务里每个工具的返回都可能几十 KB，几十轮就上去了。
+ * 40.6 MiB 的实测值直接否掉了 16 MiB —— 换个默认值等于换个地方再撞一次墙。
+ *
+ * ── 内存代价实测（node --expose-gc，rss 口径）──
+ *   16 MiB body → 字符串阶段 +16 MiB，parse 后 +32 MiB（约 2×）
+ *   64 MiB body → 字符串阶段 +32 MiB，parse 后 +64 MiB（约 2×）
+ * 即峰值约为 body 的 2 倍。单人自用进程基线上百 MB，多 128 MiB 可接受；
+ * 而 1 GB 会真 OOM，所以上界仍是硬约束。
  */
-const DEFAULT_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
+const DEFAULT_BODY_LIMIT_BYTES = 64 * 1024 * 1024;
 /** 下界：低于它连"40 tools + 20 轮对话"（实测 0.08 MiB）都会紧张 */
 const MIN_BODY_LIMIT_BYTES = 256 * 1024;
 /**
- * 上界 64 MiB。
+ * 上界 **256 MiB**。
  *
- * 为什么要有上界而不是「想填多少填多少」：body 是**整段读进内存再 JSON.parse**
- * 的（没有流式解析），一个 1 GB 的 body 会直接把进程 OOM。
- * 64 MiB 已覆盖"贴十几张高清截图"的极端场景，再大就该走文件上传，
- * 而不是把网关当传输通道。
+ * 不再卡 64 MiB 的理由：默认值本身已是 64 MiB，上界若与之相等，
+ * "可配"就成了空话（只能调小）。而实测内存是 2×，256 MiB body
+ * 峰值约 512 MiB —— 单人自用机器扛得住，且它覆盖"贴几十张截图 +
+ * 超长工具历史"的极端场景。
+ *
+ * 为什么必须有上界：body 是**整段读进内存再 `JSON.parse`** 的
+ * （没有流式解析），不设限等于把 OOM 的权力交给调用方。
+ * 再往上应该走文件上传，而不是把网关当传输通道。
  */
-const MAX_BODY_LIMIT_BYTES = 64 * 1024 * 1024;
+const MAX_BODY_LIMIT_BYTES = 256 * 1024 * 1024;
 /**
  * 自动清理周期的安全上界（分钟）—— 代码硬约束，不是文档建议。
  *

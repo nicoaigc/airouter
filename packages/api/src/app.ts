@@ -24,16 +24,21 @@ import { createLegacyMarker } from './legacy-paths';
 import { hasBodyMethod, logPayloadTooLarge, payloadTooLargeBody } from './body-limit';
 
 /**
- * 请求体上限默认值 16 MiB。
+ * 请求体上限默认值 **64 MiB**。
  *
  * 与 app 包 `AppConfig.bodyLimitBytes` 的默认值保持一致 —— 后者是**权威来源**
  * （服务入口会显式传入），这里只是 `buildApp` 被直接调用时（测试、脚本）的兜底。
- * 两处都写 16 MiB 而不是让 buildApp 依赖 app 包：依赖方向不允许
+ * 两处都写同一个数而不是让 buildApp 依赖 app 包：依赖方向不允许
  * （app → api），且 api 不该为了一个常量引入上层包。
  *
- * 为什么不是 Fastify 默认的 1 MiB：见 BuildAppOptions.bodyLimit。
+ * 但**两处必须同步改**：如果这里还是 16 MiB 而上层已改 64 MiB，
+ * 测试（走 buildApp 直调）会与生产行为不一致，而这类不一致恰恰
+ * 最容易被误读成"本地好好的，上线就 413"。
+ *
+ * 为什么不是 Fastify 默认的 1 MiB、为什么也不是 16 MiB：见
+ * BuildAppOptions.bodyLimit 与 app 包里的实测数据（长会话 40.6 MiB）。
  */
-const DEFAULT_BODY_LIMIT = 16 * 1024 * 1024;
+const DEFAULT_BODY_LIMIT = 64 * 1024 * 1024;
 
 export interface BuildAppOptions {
   plugins?: PluginRegistry;
@@ -122,14 +127,14 @@ export interface BuildAppOptions {
    */
   logRequests?: boolean;
   /**
-   * 请求体上限（字节）。**默认 16 MiB，不是 Fastify 的 1 MiB。**
+   * 请求体上限（字节）。**默认 64 MiB，不是 Fastify 的 1 MiB。**
    *
    * 1 MiB 是 Fastify 的默认值，而原项目（FastAPI）从不限制 —— 迁移后
-   * 它变成了一个没人注意到的功能退化：实测**一张 1 MB 截图**
-   * （base64 后约 1.37 MB）就会被 413 拒绝，而"把截图丢给 agent 看"
-   * 恰恰是这个网关最常见的用法之一。
+   * 它变成了一个没人注意到的功能退化：一张 1 MB 截图（base64 后 1.37 MB）
+   * 就被 413 拒绝，而长会话（实测 transcript 40.6 MiB，工具调用占 30 MiB）
+   * **每一条都必然 413，完全收不到响应**。
    *
-   * 取值依据见 app 包 `AppConfig.bodyLimitBytes` 的注释与 docs/21 §21。
+   * 取值与内存代价见 app 包 `AppConfig.bodyLimitBytes` 的注释与 docs/21 §22。
    */
   bodyLimit?: number;
   /**

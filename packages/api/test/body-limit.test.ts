@@ -90,6 +90,23 @@ describe('A. 上限可配，默认值不再是 Fastify 的 1 MiB', () => {
     expect(res.statusCode).not.toBe(413);
   });
 
+  it('默认上限能容纳 40 MiB 长会话（真实 agent transcript 的实测体量）', async () => {
+    /**
+     * ── 这条是第二轮修复的核心 ──
+     * 第一版把默认值定成 16 MiB，理由是"三五张截图"。但真实长会话的体量
+     * 由**工具调用历史**主导：实测本机一个 agent 会话的 transcript 达
+     * **40.6 MiB**（function_call / result 占 30 MiB），16 MiB 仍然会 413。
+     *
+     * 换个小默认值等于换个地方再撞一次墙，所以这条断言必须存在 ——
+     * 它锁的是"默认值 > 实测长会话体量"，而不是某个具体数字。
+     */
+    app = await buildApp({ logger: false, database: db });
+    const payload = bodyOf(41 * 1024 * 1024);
+
+    const res = await postJson(app, payload);
+    expect(res.statusCode).not.toBe(413);
+  }, 30_000);
+
   it('显式调小后按新上限拒绝（证明配置真的生效，不是写死的）', async () => {
     app = await buildApp({ logger: false, database: db, bodyLimit: 64 * 1024 });
     const res = await postJson(app, bodyOf(80_000));
