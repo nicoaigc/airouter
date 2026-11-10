@@ -7,6 +7,14 @@ export const ERROR_CODES = {
   MODEL_NOT_FOUND: 'model_not_found',
   IMPORT_VALIDATION_FAILED: 'import_validation_failed',
   INVALID_REQUEST: 'invalid_request',
+  /**
+   * 413：请求体超过上限。
+   *
+   * 为什么不复用 `invalid_request`：后者会让使用者去检查 JSON 语法与必填字段，
+   * 而真实原因是**体积**，排查方向完全错。这个码是从 Fastify 默认 1 MiB
+   * 那个隐性退化上暴露出来的（一张 1 MB 截图即触发），必须能一眼认出。
+   */
+  PAYLOAD_TOO_LARGE: 'payload_too_large',
   RATE_LIMIT: 'rate_limit',
   UPSTREAM_RATE_LIMIT: 'upstream_rate_limit',
   EMPTY_STREAM: 'empty_stream',

@@ -40,6 +40,26 @@ export interface AppConfig extends RetentionLimits {
    */
   retentionCleanupIntervalMin: number;
   /**
+   * 请求体上限（字节）。FR-02 / NFR-19。
+   *
+   * ── 为什么必须有这一项 ──
+   * Fastify 默认 `bodyLimit` 是 **1 MiB**，而原项目（FastAPI）**从不限制**。
+   * 迁移过来后这个默认值变成了一个隐性的功能退化：实测一张
+   * **1 MB 的截图**（base64 后约 1.37 MB）就会被 413 拒绝，
+   * 而"把截图丢给 agent 看"是这个网关最常见的使用方式之一。
+   *
+   * 实测口径（见 docs/21 §21）：
+   *   - 典型 agent 请求（40 tools + 20 轮对话 + 代码）≈ 0.08 MiB
+   *   - 贴 10 个 30 KB 文件做整仓分析 ≈ 0.33 MiB
+   *   - 单张 1 MB 截图（base64）≈ 1.37 MiB ← **旧默认值顶不住**
+   *   - 单张 3 MB 截图（base64）≈ 4.1 MiB
+   *
+   * 默认取 16 MiB：覆盖"三五张高清截图 + 长对话 + 全套工具定义"，
+   * 同时仍远低于会打爆单进程内存的量级（没有任何流式解析，
+   * 整个 body 会作为字符串驻留内存，×2 于 16 MiB 是可接受的上界）。
+   */
+  bodyLimitBytes: number;
+  /**
    * 选路策略（FR-10）。
    *
    * 为什么让它可配：三种策略对应三种**使用形态**，不是口味偏好 ——
@@ -64,6 +84,26 @@ const DEFAULT_PORT = 39000;
 const DEFAULT_CLEANUP_INTERVAL_MIN = 1;
 /** 默认按优先级（主备语义）：使用者配了 priority 就是明确表达了主备关系。 */
 const DEFAULT_ROUTE_STRATEGY: RouteStrategy = 'priority';
+
+/**
+ * 请求体上限默认值 16 MiB（字节）。
+ *
+ * 旧值 1 MiB 是 **Fastify 的默认值，不是我们的决策** —— 原项目从不限制，
+ * 迁移后它变成一个没人注意到的功能退化（一张 1 MB 截图即 413）。
+ * 取值依据见 AppConfig.bodyLimitBytes 的注释。
+ */
+const DEFAULT_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
+/** 下界：低于它连"40 tools + 20 轮对话"（实测 0.08 MiB）都会紧张 */
+const MIN_BODY_LIMIT_BYTES = 256 * 1024;
+/**
+ * 上界 64 MiB。
+ *
+ * 为什么要有上界而不是「想填多少填多少」：body 是**整段读进内存再 JSON.parse**
+ * 的（没有流式解析），一个 1 GB 的 body 会直接把进程 OOM。
+ * 64 MiB 已覆盖"贴十几张高清截图"的极端场景，再大就该走文件上传，
+ * 而不是把网关当传输通道。
+ */
+const MAX_BODY_LIMIT_BYTES = 64 * 1024 * 1024;
 /**
  * 自动清理周期的安全上界（分钟）—— 代码硬约束，不是文档建议。
  *
@@ -115,6 +155,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const maxLogRows = parseBoundedInt(
     env, 'RETENTION_MAX_LOG_ROWS', DEFAULT_MAX_LOG_ROWS, MIN_ROW_LIMIT, MAX_ROW_LIMIT
   );
+  const bodyLimitBytes = parseBoundedInt(
+    env, 'BODY_LIMIT_BYTES', DEFAULT_BODY_LIMIT_BYTES, MIN_BODY_LIMIT_BYTES, MAX_BODY_LIMIT_BYTES
+  );
   /**
    * 策略必须是白名单内的值：拼错（`round-robin` / `leastconn` / 大小写不对）
    * 如果静默回落到 `priority`，使用者会以为"配了轮转但其实没有" ——
@@ -139,6 +182,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     retentionDays,
     retentionCleanupIntervalMin,
     maxLogRows,
+    bodyLimitBytes,
     routeStrategy,
   };
 }

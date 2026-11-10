@@ -19,8 +19,21 @@ import { registerCircuitRoutes } from './circuit-routes';
 import { registerPortabilityRoutes } from './portability-routes';
 import { registerCatalogRoutes } from './catalog-routes';
 import { registerPluginRoutes } from './plugin-routes';
-import { traceIdFor } from './trace';
+import { traceIdFor, markRequestStart } from './trace';
 import { createLegacyMarker } from './legacy-paths';
+import { hasBodyMethod, logPayloadTooLarge, payloadTooLargeBody } from './body-limit';
+
+/**
+ * 请求体上限默认值 16 MiB。
+ *
+ * 与 app 包 `AppConfig.bodyLimitBytes` 的默认值保持一致 —— 后者是**权威来源**
+ * （服务入口会显式传入），这里只是 `buildApp` 被直接调用时（测试、脚本）的兜底。
+ * 两处都写 16 MiB 而不是让 buildApp 依赖 app 包：依赖方向不允许
+ * （app → api），且 api 不该为了一个常量引入上层包。
+ *
+ * 为什么不是 Fastify 默认的 1 MiB：见 BuildAppOptions.bodyLimit。
+ */
+const DEFAULT_BODY_LIMIT = 16 * 1024 * 1024;
 
 export interface BuildAppOptions {
   plugins?: PluginRegistry;
@@ -109,6 +122,17 @@ export interface BuildAppOptions {
    */
   logRequests?: boolean;
   /**
+   * 请求体上限（字节）。**默认 16 MiB，不是 Fastify 的 1 MiB。**
+   *
+   * 1 MiB 是 Fastify 的默认值，而原项目（FastAPI）从不限制 —— 迁移后
+   * 它变成了一个没人注意到的功能退化：实测**一张 1 MB 截图**
+   * （base64 后约 1.37 MB）就会被 413 拒绝，而"把截图丢给 agent 看"
+   * 恰恰是这个网关最常见的用法之一。
+   *
+   * 取值依据见 app 包 `AppConfig.bodyLimitBytes` 的注释与 docs/21 §21。
+   */
+  bodyLimit?: number;
+  /**
    * 仅供测试注入：把 logger 输出导向内存，让「每请求日志确实被关闭」
    * 成为一条可执行断言，而不是只写在注释里的约定。生产不传，走 stdout。
    */
@@ -127,12 +151,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 详见 legacy-paths.ts —— 特别是 /api/v1/admin 不得被重写的安全约束。
    */
   const legacy = createLegacyMarker();
+  /**
+   * 请求体上限（单一来源）。既传给 Fastify，也用于 onRequest 预检与 413 响应体 ——
+   * 两处若各算一次，迟早出现"响应说 16 MiB、实际按 1 MiB 拒"的矛盾。
+   */
+  const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
   const loggerOption = options.logger === true && options.loggerStream
     ? { level: 'info' as const, stream: options.loggerStream }
     : (options.logger ?? false);
   const app = Fastify({
     logger: loggerOption,
-    bodyLimit: 1_048_576,
+    /**
+     * 上限来自配置（默认 16 MiB），**不是 Fastify 的 1 MiB**。
+     * 1 MiB 会让一张 1 MB 截图（base64 后 1.37 MB）被 413 拒绝 ——
+     * 见 BuildAppOptions.bodyLimit 注释。
+     */
+    bodyLimit,
     rewriteUrl: legacy.rewriteUrl,
     // 每请求日志是服务日志膨胀的唯一大头；默认关闭，见 BuildAppOptions.logRequests。
     // 保留 logger 本身，启动信息 / 应用级 error / janitor 告警照常输出。
@@ -220,6 +254,46 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   // FR-19：命中旧路径时补弃用头，规范路径不补（口径见 PRD FR-19）。
   app.addHook('onRequest', async (req, reply) => {
     reply.header('X-Trace-Id', traceIdFor(req));
+    /**
+     * 记下到达时刻。错误处理器补写日志时要用它当 `started_at` ——
+     * 若在出错时才取 now()，413/400 这类请求的 `latency_ms` 会恒为 0，
+     * 把"极快失败"伪装成"瞬间完成"，耗时指标直接失真（见 trace.ts）。
+     */
+    markRequestStart(req);
+
+    /**
+     * ── 超限预检：在**读 body 之前**就拒绝 ──
+     *
+     * 「不是已经有 bodyLimit 了吗？」有，但它拒绝的时机有问题：
+     * Fastify 在 content-type-parser 里发现超限后立刻 `done(err)`，
+     * **不排空剩余请求体**，随后 Node 带着未读数据关 socket ——
+     * 上游（浏览器 / vite 代理 / 任何反向代理）看到的是
+     * `ECONNRESET` / `ECONNABORTED`，最终报成一个**没有原因的 500**。
+     *
+     * 这不是理论推演，是本机实测：同一个 17 MiB 请求
+     *   直连 39000  → 413（我们的 JSON 错误体，正确）
+     *   经 vite 代理 → 500（代理的 `write ECONNABORTED`）
+     * 于是"发太大了"在经代理使用时退化成一个查不到原因的失败。
+     *
+     * 修法：有 `content-length` 且超限时，直接回 413 并
+     * `req.raw.resume()` 把剩下的字节读完再关。宁可多读一遍丢弃，
+     * 也不要让调用方拿到一个语义错误的 500。
+     *
+     * 只处理带 content-length 且方法带 body 的请求：
+     *  - chunked（无 content-length）走原来的 bodyLimit 路径，
+     *    因为提前判断不了大小 —— 那里仍可能是 500，但这不是常见形态
+     *  - GET/HEAD 没有 body，判断无意义
+     */
+    if (!reply.sent && hasBodyMethod(req.method)) {
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > bodyLimit) {
+        reply.code(413).send(payloadTooLargeBody(req, bodyLimit, declared));
+        logPayloadTooLarge(options.database, req);
+        req.raw.resume();
+        return reply;
+      }
+    }
+
     if (legacy.marker.get(req.raw)) {
       reply.header('Deprecation', 'true');
       reply.header('Sunset', 'AIRouter v2.0');
@@ -229,9 +303,37 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   registerLocalBoundary(app);
 
   app.setErrorHandler((err, req, reply) => {
-    const e = err as { statusCode?: number; message?: string };
+    const e = err as { statusCode?: number; message?: string; code?: string };
     const candidate = e.statusCode ?? 500;
     const status = candidate >= 400 && candidate < 600 ? candidate : 500;
+
+    /**
+     * ── 413：必须单独处理，否则它是一条**完全隐形**的失败 ──
+     *
+     * 问题不是"上限太小"（那已由 bodyLimit 配置解决），而是这类请求
+     * 在**任何地方都看不到**：它在 onRequest 之后、handler 之前就被
+     * Fastify 拒掉，数据面的 safeLog 根本没机会执行 ——
+     * 于是后台日志页干净得像什么都没发生，用户只看到客户端报 413，
+     * 无从判断"是我发太大了，还是网关出故障"。
+     *
+     * 这里补一条 `request_logs`，并用**专用错误码** `payload_too_large`。
+     * 不复用 `invalid_request`：用户看到 "invalid_request" 会去检查
+     * JSON 语法与必填字段，而真实原因是体积 —— 完全指错方向。
+     *
+     * details 里只放尺寸与上限（整数），不放任何正文片段（D-14）。
+     */
+    if (status === 413) {
+      const limit = bodyLimit;
+      const declared = Number(req.headers['content-length']);
+      reply.code(413).send(payloadTooLargeBody(req, limit, declared));
+      /**
+       * 补写日志（fire-and-forget）。走统一函数，理由见 body-limit.ts：
+       * 413 若不留痕，后台日志页会干净得像什么都没发生。
+       */
+      logPayloadTooLarge(options.database, req);
+      return;
+    }
+
     // 4xx 是调用方错误，回显 message 有助排障；5xx 可能夹带 SQL / 路径 / 上游主机，
     // 一律替换为固定文案，细节只进服务端日志（NFR-02 / 02 §5.2 details 禁含敏感信息）。
     const message = status >= 500 ? 'internal error' : (e.message ?? 'invalid request');

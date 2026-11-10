@@ -125,3 +125,39 @@ describe('FR-10 选路策略配置', () => {
       .toThrow(/ROUTE_STRATEGY/);
   });
 });
+
+describe('FR-02 / NFR-19 请求体上限', () => {
+  it('默认 16 MiB，而不是 Fastify 的 1 MiB', () => {
+    /**
+     * 1 MiB 是 Fastify 的默认值，不是我们的决策。原项目（FastAPI）从不限制，
+     * 迁移过来后它变成隐性功能退化：实测一张 1 MB 截图（base64 后约 1.37 MB）
+     * 就会被 413 拒绝，而"把截图丢给 agent 看"是本网关的常见用法。
+     */
+    const c = loadConfig({});
+    expect(c.bodyLimitBytes).toBe(16 * 1024 * 1024);
+    expect(c.bodyLimitBytes).toBeGreaterThan(1_400_000);
+  });
+
+  it('可显式调大 / 调小（落在 256 KiB ~ 64 MiB 内）', () => {
+    expect(loadConfig({ BODY_LIMIT_BYTES: String(32 * 1024 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
+      .toBe(32 * 1024 * 1024);
+    expect(loadConfig({ BODY_LIMIT_BYTES: String(256 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
+      .toBe(256 * 1024);
+    expect(loadConfig({ BODY_LIMIT_BYTES: String(64 * 1024 * 1024) } as NodeJS.ProcessEnv).bodyLimitBytes)
+      .toBe(64 * 1024 * 1024);
+  });
+
+  it('超上下界必须拒绝：上界防 OOM（body 是整段读进内存的）', () => {
+    // 1 MiB 以下：连"40 tools + 20 轮对话"（实测 0.08 MiB）都会紧张
+    expect(() => loadConfig({ BODY_LIMIT_BYTES: '1024' } as NodeJS.ProcessEnv))
+      .toThrow(/BODY_LIMIT_BYTES/);
+    // 64 MiB 以上：body 不流式解析，1 GB 的体会直接把进程打爆
+    expect(() => loadConfig({ BODY_LIMIT_BYTES: String(128 * 1024 * 1024) } as NodeJS.ProcessEnv))
+      .toThrow(/BODY_LIMIT_BYTES/);
+    // 非整数同样拒绝，不静默取整
+    expect(() => loadConfig({ BODY_LIMIT_BYTES: '1.5' } as NodeJS.ProcessEnv))
+      .toThrow(/BODY_LIMIT_BYTES/);
+    expect(() => loadConfig({ BODY_LIMIT_BYTES: 'abc' } as NodeJS.ProcessEnv))
+      .toThrow(/BODY_LIMIT_BYTES/);
+  });
+});

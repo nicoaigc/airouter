@@ -44,6 +44,12 @@ const app = await buildApp({
    * "以为自己配了 least_conn，其实一直在走 priority"。
    */
   strategy: config.routeStrategy,
+  /**
+   * 请求体上限。**必须显式传**：不传就用 buildApp 的兜底 16 MiB，
+   * 而 `.env` 里的 `BODY_LIMIT_BYTES` 会变成纯装饰 ——
+   * 与 `ROUTE_STRATEGY` 同理，"配了却没生效"是最难发现的一类失效。
+   */
+  bodyLimit: config.bodyLimitBytes,
 });
 
 // 唯一监听地址：仅本机（NFR-16 / ADR-014）。CI 由 check:boundary 静态断言守护。
@@ -62,6 +68,8 @@ app.log.info(
     retentionIntervalMin: config.retentionCleanupIntervalMin,
     /** 策略写进启动日志：排障时第一句话就能确认"到底用的是哪个" */
     routeStrategy: config.routeStrategy,
+    /** 体上限也写：413 报障时能立刻确认"是不是上限被改小了" */
+    bodyLimitMiB: Math.floor(config.bodyLimitBytes / 1024 / 1024),
   },
   'airouter started'
 );

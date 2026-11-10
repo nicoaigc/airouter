@@ -177,6 +177,7 @@ flowchart TB
 | 403 | `client_key_disabled` / `forbidden` | 停用 Key / 越权 | 否 |
 | 404 | `model_not_found` | 别名无绑定 | 否 |
 | 422 | `import_validation_failed` / `invalid_request` | 配置导入 / 请求体非法 | 否 |
+| 413 | `payload_too_large` | 请求体超过上限（默认 16 MiB，见 D-28） | 否（重发同样的体不会成功） |
 | 429 | `rate_limit` / `upstream_rate_limit` | 本地限流 / 上游 429 | 是（带 `Retry-After`） |
 | 502 | `empty_stream` / `conversion_error` | 空流 / 转换失败 | 是（内部已 fallback） |
 | 503 | `all_failed` / `storage_unavailable` | 全候选失败 / DB 不可用 | 视情形 |
