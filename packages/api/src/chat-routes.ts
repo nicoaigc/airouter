@@ -18,7 +18,8 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ERROR_CODES, errorBody } from '@airouter/contracts';
-import { redactText, summarizeFailures, tryCandidates, type ExpandedCandidate } from '@airouter/core';
+import { redactText, summarizeFailures, tryCandidates, classifyStopSignal, type ExpandedCandidate } from '@airouter/core';
+
 import { deliver, openStream, type StreamOpenOptions, type StreamOpenResult, type UpstreamFailure } from '@airouter/upstream';
 import {
   extractShape,
@@ -43,6 +44,8 @@ import {
   type RouteOrdering,
 } from '@airouter/core';
 import { createSseWriter } from './sse-writer';
+import { isAccountWideFailure, isTerminalFailure } from './stop-signal';
+import { skipIfAccountBlocked } from './account-skip';
 import { expandCandidates } from './candidate-expand';
 import { normalizeUsage } from './usage';
 import { prefetchUntilCommittable } from './stream-commit';
@@ -355,11 +358,19 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         // 只有瞬时错误才计入熔断；401/400 是配置问题，不该被"保护"起来
         breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode));
 
+        /**
+         * 是否「换候选也没用」：429 是账号级（同账号 Key 共享配额），
+         * 400/413/422 是请求级。见 core/route.ts classifyStopSignal ——
+         * 不判的实测后果是 7 个 Key 各重试 3 次，424 秒才返回。
+         */
+        const stop = classifyStopSignal(res.kind, res.statusCode);
+
         return {
           ok: false,
           kind: res.kind,
           ...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}),
           reason: safeReason(res),
+          ...stop,
         };
       },
     });
@@ -497,7 +508,18 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
       });
     }
 
+    /**
+     * 被限流的账号（429 TPM/RPM）。同账号其余 Key 共享配额，
+     * 继续试必然撞同一堵墙 —— 实测这会把 6 秒拉成 424 秒。
+     */
+    let accountWideBlocked: string | null = null;
     for (const c of filtered.passable) {
+      /* 同账号被限流 → 直接跳过、不投递（理由见 account-skip.ts） */
+      const accountSkip = skipIfAccountBlocked(c, accountWideBlocked);
+      if (accountSkip) {
+        failures.push(accountSkip);
+        continue;
+      }
       /**
        * 配额硬预占（流式路径，与非流式同源）。
        *
@@ -563,6 +585,13 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
           ...(streamed.statusCode !== undefined ? { statusCode: streamed.statusCode } : {}),
           reason: redactText(streamed.message).slice(0, 200),
         });
+        /**
+         * 流式同样要判「换候选有没有用」：429 会让同账号 7 个 Key 各撞一次
+         * （配额共享），而流式每次还带 20s 首块超时，比非流式更慢。
+         * 语义见 core/route.ts 的 classifyStopSignal。
+         */
+        if (isTerminalFailure(streamed.kind, streamed.statusCode)) break;
+        if (isAccountWideFailure(streamed.kind, streamed.statusCode)) accountWideBlocked = c.accountPk;
         continue;
       }
 
