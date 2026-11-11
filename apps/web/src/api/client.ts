@@ -390,7 +390,9 @@ export type PluginState =
   | 'loaded_no_credential'
   | 'ready'
   | 'load_failed'
-  | 'stopped_code_resident';
+  | 'stopped_code_resident'
+  /** 磁盘上没有目录（被手工删除或卸载不完整）—— 主操作是清理/重装 */
+  | 'missing_on_disk';
 
 export interface PluginSummary {
   id: string;
@@ -441,6 +443,12 @@ export interface PluginListResponse {
   meta?: {
     /** 授权了但代码未加载的插件数 —— 顶部横幅的口径（REQ-12） */
     restartPending: number;
+    /**
+     * 加载失败的插件数。**与 `restartPending` 分开显示** ——
+     * 待重启的是"重启就好"，加载失败的是"重启也修不好"，
+     * 并成一句话会给出错误的建议。
+     */
+    loadFailed: number;
   };
 }
 
@@ -481,6 +489,11 @@ export interface PluginInstallResult {
   /** 恒 true：代码进进程只有"启动时 import()"一条路 */
   requiresRestart: true;
   nextAction: 'enable';
+  /**
+   * 现在就能启用（授权立刻记进库），但代码要重启后才加载。
+   * 前端据此决定启用后**不**打开登录面板 —— 那必然 404。
+   */
+  enableBeforeRestart: boolean;
   overwritten: boolean;
   /** 覆盖等于撤销此前的执行授权（REQ-08） */
   revoked: boolean;

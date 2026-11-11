@@ -556,22 +556,20 @@ describe('E. base64 传输形态（REQ-16：JSON + base64，不用 multipart）'
     return std.replace(new RegExp(`(.{${width}})`, 'g'), `$1${eol}`);
   }
 
-  it('带 padding 时：尾随空白/换行会被**拒绝**（已知缺陷，见 gaps 报告）', async () => {
+  it('带 padding 时：MIME 折行与尾随空白同样被接受（GAP-05 已修）', async () => {
     /**
-     * ── 这是一条**钉住现状**的用例，不是"期望行为的断言" ──
+     * ── 这条原本钉的是**缺陷**，现在钉的是修复 ──
      *
-     * `BASE64_RE = /^[A-Za-z0-9+/\r\n\t ]+={0,2}$/` 要求 `=` 出现在**串尾**。
-     * 于是只要原文件长度 %3 != 0（base64 带 padding），任何尾随的
-     * `\r\n` / `\n` / 空格都会把 `=` 从串尾挤开 → 正则不匹配 → 400。
-     * 而不带 padding 的串则允许内部换行、也允许尾随换行（上一条用例已证）。
+     * 旧行为：`BASE64_RE` 要求 `=` 紧贴串尾，于是原文件长度 %3 != 0
+     * （base64 带 padding）时，任何尾随的 `\r\n` / `\n` / 空格都会把 `=`
+     * 从串尾挤开 → 400。而不带 padding 的串则允许内部换行也允许尾随换行。
+     * 同一个协议，接受与否取决于源文件长度 —— 而浏览器路径
+     * （`readAsDataURL`，不折行不尾随）永远撞不上，所以这个分歧长期隐形，
+     * 只有 MIME 风格（76 列 CRLF）的外部脚本会撞，且报的还是
+     * 「不是合法的 base64，不要传文件路径或文本内容」—— 指错方向。
      *
-     * 也就是说：**同一个协议，接受与否取决于源文件长度**。
-     * 浏览器路径（`FileReader.readAsDataURL`，不换行不尾随）不会撞上，
-     * 但任何 MIME 风格（76 列 CRLF）的外部脚本会撞上，且 message 说的是
-     * 「不是合法的 base64，不要传文件路径或文本内容」—— 指错了方向。
-     *
-     * 这条用例的作用是：一旦有人修好正则，它会**变红**，从而强制更新
-     * 这条记录；而不是让缺陷被静默修好、报告与代码长期不一致。
+     * 现在：解码前先 `trim()`，只留下内部空白（那本就合法）。
+     * 于是 padding 与无 padding 两条路径的行为**一致**了。
      */
     /* 找一个"带 padding 且长度是 76 倍数"的源码，MIME 折行才有意义 */
     let src = '';
@@ -596,20 +594,24 @@ describe('E. base64 传输形态（REQ-16：JSON + base64，不用 multipart）'
       });
       expect(plain.statusCode).toBe(200);
 
-      /* MIME 76 列 CRLF → 拒绝（这是缺陷：内部换行本该被允许） */
+      /* MIME 76 列 CRLF → 接受，且解出的哈希与原始内容一致 */
       const crlf = std.replace(/(.{76})/g, '$1\r\n');
       const mimeRes = await app.inject({
         method: 'POST', url: '/api/v1/admin/plugins/install/preview', headers: ADMIN,
         payload: { filename: 'z.mjs', contentBase64: crlf },
       });
-      expect(mimeRes.statusCode).toBe(400);
+      expect(mimeRes.statusCode, 'MIME 折行是合法 base64 形态，不该因 padding 被拒').toBe(200);
+      expect(mimeRes.json().sha256).toBe(sha(src));
 
-      /* 单纯尾随换行 → 同样拒绝 */
-      const trailing = await app.inject({
-        method: 'POST', url: '/api/v1/admin/plugins/install/preview', headers: ADMIN,
-        payload: { filename: 'z.mjs', contentBase64: std + '\r\n' },
-      });
-      expect(trailing.statusCode).toBe(400);
+      /* 单纯尾随换行 / 空格 → 同样接受 */
+      for (const tail of ['\r\n', '\n', '   ', '\t\r\n']) {
+        const trailing = await app.inject({
+          method: 'POST', url: '/api/v1/admin/plugins/install/preview', headers: ADMIN,
+          payload: { filename: 'z.mjs', contentBase64: std + tail },
+        });
+        expect(trailing.statusCode, `尾随 ${JSON.stringify(tail)} 应被接受`).toBe(200);
+        expect(trailing.json().sha256).toBe(sha(src));
+      }
     } finally {
       loginSessions.dispose();
       await app.close();

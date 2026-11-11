@@ -18,7 +18,8 @@ export type PluginState =
   | 'loaded_no_credential'
   | 'ready'
   | 'load_failed'
-  | 'stopped_code_resident';
+  | 'stopped_code_resident'
+  | 'missing_on_disk';
 
 export type Tone = 'off' | 'warn' | 'ok' | 'bad';
 
@@ -30,6 +31,7 @@ export type PrimaryAction =
   | 'credentials'
   | 'view_error'
   | 'restart_then_uninstall'
+  | 'reinstall'
   | null;
 
 export interface StatusView {
@@ -86,6 +88,23 @@ const TABLE: Record<PluginState, Omit<StatusView, 'state'>> = {
     primaryAction: 'restart_then_uninstall',
     hint: '已撤销授权或已卸载，但代码仍在进程内存里运行。执行权限要重启后才真正撤销。',
   },
+  /**
+   * 磁盘上没有目录。
+   *
+   * ── 这个状态的唯一意义是"不要给「启用」按钮" ──
+   * 曾经这一格落到 `installed_disabled`，于是界面说「已安装 · 未启用」并递上
+   * 一个「启用」按钮；点下去服务端会建出 active 账户并写回 `enabled=true` ——
+   * 而磁盘上没有代码可加载，那条授权永远无法兑现，且在界面上无法清理
+   * （重启后它不在列表里）。所以 `primaryAction` 必须是"重新安装"，
+   * 绝不能是 `enable`。
+   */
+  missing_on_disk: {
+    label: '文件已丢失',
+    tone: 'bad',
+    primaryAction: 'reinstall',
+    hint: '库里有记录但磁盘上没有 plugins/runtime/<id>/，可能被手工删除或卸载不完整。'
+      + '请重新安装；或点「卸载」把残留的库记录与账户清理掉。',
+  },
 };
 
 /** 全部状态（顺序即 UI 筛选顺序，与 PRD §3.1 表格一致） */
@@ -95,6 +114,7 @@ export const ALL_STATES: PluginState[] = [
   'awaiting_restart',
   'stopped_code_resident',
   'installed_disabled',
+  'missing_on_disk',
   'load_failed',
 ];
 
@@ -135,6 +155,28 @@ export function restartBanner(count: number): { title: string; detail: string } 
     title: `${count} 个插件变更待重启生效`,
     detail:
       '已授权但代码未加载，现在登录会失败。重启后自动加载，无需修改配置文件（授权已写进数据库）。',
+  };
+}
+
+/**
+ * 「加载失败」的独立汇总（与待重启横幅并列、但文案不同）。
+ *
+ * ── 为什么必须与待重启分开 ──
+ * 两者的下一步动作相反：待重启的是"重启就好"，加载失败的是"重启也修不好"
+ * （代码坏了、哈希不符、清单被改）。并进同一个横幅，那句话就会暗示重启能修好，
+ * 而使用者重启一次之后发现问题依旧、且没有任何新信息。
+ *
+ * 但完全不汇总也不行：实测构造出过"待重启 0 个、而有一张红色卡片"的页面，
+ * 此时顶部一片安静，只有把每张卡片都扫一遍才能发现异常。
+ */
+export function loadFailedBanner(count: number): { title: string; detail: string } | null {
+  if (count <= 0) return null;
+  return {
+    title: `${count} 个插件加载失败`,
+    /* 刻意不出现"重启"二字：重启不会修好坏掉的代码或哈希 */
+    detail:
+      '这些插件的代码没能加载（哈希不符、清单不合法或导入报错）。请看卡片上的错误原文，'
+      + '修好后重新安装会重新固定哈希。',
   };
 }
 

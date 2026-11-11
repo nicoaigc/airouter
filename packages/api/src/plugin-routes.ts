@@ -45,8 +45,10 @@ import {
   upsertPluginRegistry,
   type Database,
 } from '@airouter/storage';
+import { DEFAULT_PLUGIN_DIR } from '@airouter/plugins';
 import { registerPluginLoginRoutes } from './plugin-login-routes';
 import { registerPluginInstallRoutes } from './plugin-install-routes';
+import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
 import { buildPluginListView, type PluginState } from './plugin-summary';
 import { traceIdFor } from './trace';
 
@@ -84,6 +86,14 @@ export interface PluginRoutesOptions {
 
 export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOptions): void {
   const { database: db, registry } = opts;
+  /**
+   * 插件根目录的**单一来源**。
+   *
+   * 顶点处解一次默认值，下面三处（列表、安装路由、enable 的磁盘校验）全部用它 ——
+   * 各写一遍 `opts.pluginDir ?? 'plugins'` 的后果是总有一天某一处忘了默认值，
+   * 于是"装到 A 目录、从 B 目录读"，而三个文件各自看起来都对。
+   */
+  const pluginDir = opts.pluginDir ?? DEFAULT_PLUGIN_DIR;
 
   const guard = async <T>(
     req: FastifyRequest,
@@ -109,7 +119,7 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
    */
   app.get(`${P}/plugins`, (req, reply) =>
     guard(req, reply, async () =>
-      buildPluginListView(db, registry, opts.runtimeRegistry ?? null),
+      buildPluginListView(db, registry, opts.runtimeRegistry ?? null, pluginDir),
     ),
   );
 
@@ -136,25 +146,110 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
        * 那种"列表里有、点启用说没有"的错位最难自查。
        */
       const rtEntry = opts.runtimeRegistry?.get(pluginId) ?? null;
-      const summary = registry.summaries().find((s) => s.id === pluginId)
-        ?? (rtEntry
+      const declarativeSummary = registry.summaries().find((s) => s.id === pluginId) ?? null;
+
+      /**
+       * ── 运行时插件必须先有**磁盘上的清单**（GAP-01）──
+       *
+       * 「启用」的语义是"我同意执行这份代码"。磁盘上没有目录时**不存在
+       * 可授权的代码**，此时授权一个空身份只会在库里留下一行
+       * `enabled=true` 和一个 active 账户 —— 而那个账户会被候选展开选中，
+       * 投递时报 `plugin_not_loaded`，使用者看到的是一次没有原因的上游失败。
+       * 更糟的是它无法在界面上清理：重启后该插件不在列表里（注册表由磁盘扫出），
+       * 于是那条库行与账户对使用者彻底不可见。
+       *
+       * 判定放在**查注册表之前**，因为这一条要同时挡住两种入口：
+       *   · 卸载后 entry 仍在（REQ-14 刻意保留）→ 误点「启用」
+       *   · 手工 `rm -rf` 掉了目录但进程还没重启 → entry 也是旧的
+       */
+      if (!declarativeSummary) {
+        const disk = await readValidatedManifest(runtimeRootOf(pluginDir), pluginId);
+        if (!disk.ok && disk.reason === 'install_missing_on_disk') {
+          /**
+           * ── 「从来没听说过」与「认识但文件没了」必须分开 ──
+           *
+           * 只看磁盘会把这句都判成 400：`GET /plugins/nonexistent/enable`
+           * 与"卸载后误点启用"在磁盘上完全一样（都没目录）。但两者对使用者
+           * 的意思差得很远：前者是自己拼错了 id（该 404，说"没这个插件"），
+           * 后者是一个真实存在过、现在残留着库记录或内存 entry 的东西
+           * （该 400，说"目录没了，请重装或卸载清理"）。
+           *
+           * 判据用"注册表里有 entry 或库里有行"——这两处任意一处有记录，
+           * 就说明这个 id 曾经被安装/启用过。**不使用 fallthrough 让后面报 404**，
+           * 因为后面那句 404 的文案是 "plugin not found"，对"文件被手工删了"
+           * 这个场景会把人引向"是不是 id 打错了"。
+           */
+          const hasRecord = Boolean(rtEntry)
+            || (await listPluginRegistry(db)).some((r) => r.pluginId === pluginId);
+          if (!hasRecord) {
+            /* 完全未知的 id：交给下面的统一 404，文案是"插件不存在" */
+            return reply.code(404).send(errorBody(
+              ERROR_CODES.NOT_FOUND, 'plugin not found', traceIdFor(req),
+            ));
+          }
+          return reply.code(400).send(errorBody(
+            ERROR_CODES.INVALID_REQUEST,
+            `无法启用 "${pluginId}"：磁盘上没有 plugins/runtime/${pluginId}/manifest.json。`
+              + '目录不存在意味着不存在可授权的代码 —— 请重新安装后再启用，'
+              + '或在本页「卸载」把残留的库记录与账户清理掉',
+            traceIdFor(req),
+            { reason: 'install_missing_on_disk', pluginId },
+          ));
+        }
+        if (!disk.ok) {
+          return reply.code(400).send(errorBody(
+            ERROR_CODES.INVALID_REQUEST,
+            `无法启用 "${pluginId}"：磁盘清单不可用（${disk.reason}）。请覆盖安装一份合法清单后重试`,
+            traceIdFor(req),
+            { reason: disk.reason, pluginId },
+          ));
+        }
+        /**
+         * 磁盘上有、注册表里没有 → 启动之后才装的插件（GAP-03）。
+         *
+         * 用磁盘清单现补一个 entry。**不能就地加载代码**：`import()` 一个新插件
+         * 需要热替换注册表里所有引用（`findByProvider`、在途请求持有的 fetch），
+         * 风险远大于收益，那也是本需求明确不做的事。所以这里补的 entry 是
+         * `plugin: null`，`loadOutcome: 'skipped_not_enabled'` —— 语义正是
+         * "还没进过启动加载"，状态会如实变成 `awaiting_restart`。
+         *
+         * `!rtEntry` 这个条件是必须的：entry 已存在时**绝不能覆盖**。
+         * 覆盖会把 `plugin` 从已加载的实例改成 null —— 于是"启用一个正在运行的
+         * 插件"会把它的代码引用丢掉，`codeLoaded` 变 false、登录面板报"未加载"，
+         * 而进程里那段代码其实还在跑。一个纯粹的读-判断动作不该改动运行时状态。
+         */
+        if (!rtEntry) {
+          opts.runtimeRegistry?.set({
+            id: pluginId,
+            manifest: disk.manifest,
+            plugin: null,
+            error: 'not loaded yet (installed after startup; restart to load)',
+            providers: [...(disk.manifest.runtime?.providers ?? [])],
+            loadOutcome: 'skipped_not_enabled',
+          });
+        }
+      }
+
+      const rtEntryAfter = opts.runtimeRegistry?.get(pluginId) ?? rtEntry;
+      const summary = declarativeSummary
+        ?? (rtEntryAfter
           ? {
-              id: rtEntry.id,
-              version: rtEntry.manifest.version,
-              enabled: rtEntry.plugin !== null,
-              protocols: [...rtEntry.manifest.protocols],
+              id: rtEntryAfter.id,
+              version: rtEntryAfter.manifest.version,
+              enabled: rtEntryAfter.plugin !== null,
+              protocols: [...rtEntryAfter.manifest.protocols],
               permissions: {
-                readablePaths: [...rtEntry.manifest.permissions.readablePaths],
-                allowedOutboundHosts: [...rtEntry.manifest.permissions.allowedOutboundHosts],
-                mayDecryptSecrets: rtEntry.manifest.permissions.mayDecryptSecrets,
-                mayReadSystemCredentials: rtEntry.manifest.permissions.mayReadSystemCredentials,
+                readablePaths: [...rtEntryAfter.manifest.permissions.readablePaths],
+                allowedOutboundHosts: [...rtEntryAfter.manifest.permissions.allowedOutboundHosts],
+                mayDecryptSecrets: rtEntryAfter.manifest.permissions.mayDecryptSecrets,
+                mayReadSystemCredentials: rtEntryAfter.manifest.permissions.mayReadSystemCredentials,
               },
               fingerprint: null,
               autoDiscovery: false as const,
               executionModel: 'runtime' as const,
-              providers: [...rtEntry.providers],
-              loginHints: [...(rtEntry.manifest.runtime?.loginHints ?? [])],
-              pinnedSha256: rtEntry.manifest.runtime?.sha256 ?? null,
+              providers: [...rtEntryAfter.providers],
+              loginHints: [...(rtEntryAfter.manifest.runtime?.loginHints ?? [])],
+              pinnedSha256: rtEntryAfter.manifest.runtime?.sha256 ?? null,
             }
           : null);
 
@@ -167,11 +262,11 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
        *   ① 声明同意执行代码（`acknowledgedCode`）—— 这是闸门③
        *   ② 代码已加载（`enabledRuntimePlugins` 在启动时传入）
        *
-       * 当前实现里 ② 只能通过配置重启完成：动态 import 一个新插件
+       * 当前实现里 ② 只能通过重启完成：动态 import 一个新插件
        * 需要热替换注册表里所有引用，风险远大于收益。所以这里如实
        * 告诉使用者"要重启"，而不是假装启用了。
        */
-      if (summary.executionModel === 'runtime' && !rtEntry) {
+      if (summary.executionModel === 'runtime' && !rtEntryAfter) {
         return reply.code(404).send(errorBody(
           ERROR_CODES.NOT_FOUND,
           `runtime plugin "${pluginId}" is not present in the runtime plugin dir`,
@@ -228,7 +323,7 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
        * 而实际一切正常。
        */
       const enabled = summary.executionModel === 'runtime'
-        ? rtEntry?.manifest ?? null
+        ? rtEntryAfter?.manifest ?? null
         : registry.enabledPlugins().find((m) => m.id === pluginId);
       if (!enabled) {
         // 声明式插件 enable 成功却拿不到 manifest，说明 registry 实现有问题；回滚并报错
@@ -420,7 +515,7 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
        * 再加 `requiresRestart` 与 `RUNTIME_PLUGINS=<id>` 的具体指引。
        */
       const codeLoaded = summary.executionModel === 'runtime'
-        ? rtEntry?.plugin !== null && rtEntry?.plugin !== undefined
+        ? rtEntryAfter?.plugin !== null && rtEntryAfter?.plugin !== undefined
         : true;
 
       return {
@@ -611,7 +706,7 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
   if (opts.runtimeRegistry && opts.loginSessions) {
     registerPluginInstallRoutes(app, {
       database: db,
-      pluginDir: opts.pluginDir ?? 'plugins',
+      pluginDir,
       runtimeRegistry: opts.runtimeRegistry,
       loginSessions: opts.loginSessions,
       guard,

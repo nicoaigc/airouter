@@ -1,20 +1,20 @@
 /**
- * **已知缺陷的钉桩**（用 `it.fails`：缺陷存在时套件是绿的，修好后会变红）。
+ * **GAP-01 ~ GAP-07 的回归**（原为 `it.fails` 钉桩，缺陷修好后转为正常 `it`）。
  *
- * ── 为什么用 `it.fails` 而不是 `it.skip` 或注释 ──
- * `skip` 会让缺陷从门禁上消失，慢慢地没人记得它；
- * 而写进注释的东西与代码的**一致性无人校验**，三个月后必然对不上。
- * `it.fails` 的语义正好是"我断言正确行为，而它目前不成立"：
- *   · 缺陷还在 → 用例失败 → 标记为 expected fail → 套件仍是绿的
- *   · 缺陷被修好 → 用例通过 → 变成 **unexpected pass** → 套件变红
- * 也就是说它**逼着**修的人回来更新这里的记录，不会让报告与代码长期漂移。
+ * ── 这些用例的来历值得记下来，因为它们全都不是"接口报错"型缺陷 ──
+ * 每一格的共同特征是**接口返回 200、页面显示一句人话，而那句话是错的**：
+ * 文件被删了却说"已安装"、授权被撤了却说"已启用"、刚允许的动作下一步 404。
+ * 这类缺陷不会被任何"响应码对不对"的断言抓到，只能靠把**事实**回表核对
+ * （磁盘有没有、库行是什么、账户能不能被选路）。
  *
- * 每条都写明：怎么触发的、危害是什么、正确行为该是什么。
+ * 最初用 `it.fails` 是因为它们当时确实不成立；按"修好后必须回来更新记录"
+ * 的约定，现在全部转为正常断言 —— 它们从此是回归防线，而不是待办清单。
+ *
+ * 每条都保留：怎么触发的、危害是什么、正确行为是什么。
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { buildApp } from '@airouter/api';
 import { listSuppliers } from '@airouter/admin';
@@ -98,7 +98,7 @@ describe('GAP-01 · 卸载后仍可"启用" → 幽灵授权（UI 可直接触�
    * `enable` 必须拒绝"磁盘上没有目录"的插件：目录不存在意味着不存在可授权的代码，
    * 授权一个空身份没有语义。或者卡片在 `present=false` 时不给 `enable` 主操作。
    */
-  it.fails('卸载后 enable 应被拒绝（目录不存在 → 无代码可授权）', async () => {
+  it('卸载后 enable 被拒绝（目录不存在 → 无代码可授权）', async () => {
     const { app, loginSessions } = await appWith({
       enabledRuntimePlugins: new Set([DEMO_PLUGIN_ID]),
     });
@@ -113,14 +113,18 @@ describe('GAP-01 · 卸载后仍可"启用" → 幽灵授权（UI 可直接触�
       expect(existsSync(join(F.root(), 'runtime', DEMO_PLUGIN_ID))).toBe(false);
 
       const res = await enable(app);
-      expect(res.statusCode, '目录已删，不该还能启用').not.toBe(200);
+      expect(res.statusCode, '目录已删，不该还能启用').toBe(400);
+      expect(res.json().error.details.reason).toBe('install_missing_on_disk');
+      /* 文案必须指向"目录不存在"这个真因，而不是含糊的"插件不存在" */
+      expect(res.json().error.message).toContain('manifest.json');
+      expect(res.json().error.message).toContain('重新安装');
     } finally {
       loginSessions.dispose();
       await app.close();
     }
   });
 
-  it.fails('卸载后即使误点启用，也不该留下 active 账户 / enabled=true 的库行', async () => {
+  it('卸载后即使误点启用，也不会留下 active 账户 / enabled=true 的库行', async () => {
     const { app, loginSessions } = await appWith({
       enabledRuntimePlugins: new Set([DEMO_PLUGIN_ID]),
     });
@@ -165,7 +169,7 @@ describe('GAP-02 · 卸载后卡片仍显示「已安装」（computePluginState
    *
    * 这条同时是 GAP-01 的**上游成因**：正是这个标签给了「启用」按钮。
    */
-  it.fails('磁盘上没有目录时，state 不该是 installed_disabled', async () => {
+  it('磁盘上没有目录时，state 是 missing_on_disk（不是"已安装"）', async () => {
     const { app, loginSessions } = await appWith({ enabledRuntimePlugins: new Set<string>() });
     try {
       await app.inject({
@@ -177,10 +181,13 @@ describe('GAP-02 · 卸载后卡片仍显示「已安装」（computePluginState
       const rt = (list.json().data as Array<Record<string, unknown>>).find(
         (p) => p.id === DEMO_PLUGIN_ID,
       )!;
-      /* 事实：present=false，但 state 说"已安装" */
+      /* 事实：present=false → 必须是一个不暗示"已安装"、也不给「启用」的状态 */
       expect(rt.present).toBe(false);
       expect(rt.state, 'present=false 却说"已安装"，且给了「启用」主操作')
-        .not.toBe('installed_disabled');
+        .toBe('missing_on_disk');
+      /* 主操作必须消失 —— 否则又出现一个点了就写幽灵授权的按钮 */
+      expect(rt.authorized).toBe(false);
+      expect(rt.codeLoaded).toBe(false);
     } finally {
       loginSessions.dispose();
       await app.close();
@@ -204,7 +211,7 @@ describe('GAP-03 · 安装成功后新插件在列表里看不见（REQ-09 验�
    * 看到并点启用"，与实现不符；而 commit 响应里的 `nextAction: 'enable'`
    * 会让前端给出一个点了就 404 的按钮。
    */
-  it.fails('安装后列表应能看到新插件（state=installed_disabled）', async () => {
+  it('安装后列表能看到新插件（state=installed_disabled）', async () => {
     const { app, loginSessions } = await appWith({ enabledRuntimePlugins: new Set<string>() });
     try {
       const src = source();
@@ -229,7 +236,7 @@ describe('GAP-03 · 安装成功后新插件在列表里看不见（REQ-09 验�
     }
   });
 
-  it.fails('commit 响应说 nextAction=enable，那 enable 就该能用（实际 404）', async () => {
+  it('commit 响应说 nextAction=enable，那 enable 就真的能用（不再是 404）', async () => {
     const { app, loginSessions } = await appWith({ enabledRuntimePlugins: new Set<string>() });
     try {
       const src = source();
@@ -242,7 +249,15 @@ describe('GAP-03 · 安装成功后新插件在列表里看不见（REQ-09 验�
       expect(ins.json().nextAction).toBe('enable');
 
       const en = await enable(app, 'fresh2');
-      expect(en.statusCode, 'nextAction 说 enable，实际却 404').not.toBe(404);
+      expect(en.statusCode, 'nextAction 说 enable，实际却 404').toBe(200);
+      /**
+       * 但代码一定没加载 —— 所以必须是"已记录授权 + 待重启"，
+       * 不能是 `nextAction: 'login_required'`（那会打开一个必然 404 的登录面板）。
+       */
+      expect(en.json().acknowledged).toBe(true);
+      expect(en.json().enabled).toBe(false);
+      expect(en.json().requiresRestart).toBe(true);
+      expect(en.json().nextAction).toBe('restart_required');
     } finally {
       loginSessions.dispose();
       await app.close();
@@ -269,7 +284,7 @@ describe('GAP-04 · 覆盖修好坏的插件后，卡片仍报「加载失败」
    *
    * 危害：使用者照着"去修代码/哈希"的引导去做，而该做的是重启。
    */
-  it.fails('覆盖修复后不该报 manifestModified（磁盘没被外部改动）', async () => {
+  it('覆盖修复后不报 manifestModified（磁盘没被外部改动）', async () => {
     const dir = join(F.root(), 'runtime', DEMO_PLUGIN_ID);
     const { writeFile } = await import('node:fs/promises');
     await writeFile(join(dir, 'index.mjs'), '// tampered\n', 'utf8');
@@ -332,7 +347,7 @@ describe('GAP-05 · base64 尾随空白：能否通过取决于源文件长度�
    * 正确行为：先剥除尾随空白（`\r\n\t ` 已在字符集里），再校验 `=` 的位置；
    * 或者直接 `trim()` 后再匹配。
    */
-  it.fails('带 padding 的 base64 + 尾随 CRLF 应被接受（与无 padding 时一致）', async () => {
+  it('带 padding 的 base64 + 尾随 CRLF 被接受（与无 padding 时一致）', async () => {
     /* 找一个"带 padding"的源码 */
     let src = '';
     for (let n = 0; n < 400; n += 1) {
@@ -375,7 +390,7 @@ describe('GAP-06 · 0 字节文件的 message 指向"缺字段"而不是"文件�
    * 而 `decodeUpload` 里"0 字节"那一段的文案（"解码后是 0 字节"）反而永远
    * 走不到 —— 只有传纯空白串才能到那里。
    */
-  it.fails('0 字节文件应提示"0 字节"而不是"缺少字段"', async () => {
+  it('0 字节文件提示"0 字节"而不是"缺少字段"', async () => {
     const { app, loginSessions } = await appWith();
     try {
       const res = await app.inject({
@@ -412,7 +427,7 @@ describe('GAP-07 · 手工填的 provider 完全不做字符校验（可写入�
    * 正确行为：`providers` 应复用与 `PLUGIN_ID_RE` 同款的字符集约束，
    * 并在预览页就给出可读的拒绝原因（而不是落盘后加载时才失败）。
    */
-  it.fails('含空格/斜杠/超长的 provider 应被拒绝', async () => {
+  it('含空格/斜杠/超长的 provider 被拒绝，且不落盘', async () => {
     const { app, loginSessions } = await appWith();
     try {
       const src = source();
@@ -429,14 +444,117 @@ describe('GAP-07 · 手工填的 provider 完全不做字符校验（可写入�
         },
       });
       expect(res.statusCode, '任意串都被当成合法 provider 写进清单').toBe(400);
+      expect(res.json().error.details.reason).toBe('install_bad_provider');
+      /* 三个非法值都要在 details 里点出来，否则使用者得逐个试 */
+      expect(res.json().error.details.invalid).toEqual(
+        expect.arrayContaining(['a b', '../evil', 'A'.repeat(200)]),
+      );
+      /* 关键：什么都没落盘 */
+      expect(existsSync(join(F.root(), 'runtime', 'q-prov'))).toBe(false);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
 
-      /* 即便放宽到 200，也不该落进清单 */
-      if (res.statusCode === 200) {
-        const manifest = JSON.parse(
-          await readFile(join(F.root(), 'runtime', 'q-prov', 'manifest.json'), 'utf8'),
-        );
-        expect(manifest.runtime.providers).not.toContain('../evil');
-      }
+describe('GAP-08 · 加载失败的汇总提示（QA 指出的真实盲区）', () => {
+  /**
+   * `restartPending` 不含 `load_failed` 这个取舍是对的（两者该做的动作相反），
+   * 但代价是一个真实盲区：构造出过 `restartPending=0` 而某张卡片是红色
+   * `load_failed` 的页面 —— 此时**顶部一片安静**，只有逐张卡片扫一遍
+   * 才能发现异常。而"顶部有没有汇总"正是使用者判断"要不要往下看"的依据。
+   *
+   * 所以补一个**独立**的 `meta.loadFailed`。它必须与 `restartPending` 分开：
+   * 合并会让横幅说"重启就能好"，而重启修不好坏掉的代码。
+   */
+  it('有加载失败的插件时，meta.loadFailed 计数 > 0 而 restartPending 仍为 0', async () => {
+    /* 造一个哈希不符：改文件不动清单 */
+    const dir = join(F.root(), 'runtime', DEMO_PLUGIN_ID);
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(join(dir, 'index.mjs'), '// tampered\n', 'utf8');
+    await upsertPluginRegistry(F.db, {
+      pluginId: DEMO_PLUGIN_ID,
+      version: '1.0.0',
+      permissions: {
+        readablePaths: [],
+        allowedOutboundHosts: ['demo.example.com'],
+        mayDecryptSecrets: false,
+        mayReadSystemCredentials: false,
+      },
+      enabled: true,
+      fingerprint: '0000000000000000',
+      enabledAt: new Date(),
+    });
+
+    const { app, loginSessions } = await appWith();
+    try {
+      const res = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
+      const meta = res.json().meta as { restartPending: number; loadFailed: number };
+      const card = (res.json().data as Array<Record<string, unknown>>)
+        .find((p) => p.id === DEMO_PLUGIN_ID)!;
+
+      expect(card.state).toBe('load_failed');
+      expect(meta.loadFailed).toBe(1);
+      /**
+       * 关键：`restartPending` **不**包含它。
+       * 否则横幅会说"1 个变更待重启"，而重启之后它仍然是红的。
+       */
+      expect(meta.restartPending).toBe(0);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('一切正常时两个计数都是 0（不制造噪音横幅）', async () => {
+    const { app, loginSessions } = await appWith();
+    try {
+      const res = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
+      expect(res.json().meta).toEqual({ restartPending: 0, loadFailed: 0 });
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
+
+describe('GAP-09 · missing_on_disk 的清理路径（残留库记录必须能被卸载）', () => {
+  /**
+   * GAP-02 让这种卡片显示「文件已丢失」，主操作是「重新安装」。
+   * 但还有一个收尾动作：**卸载** —— 它要能把残留的库行与账户清掉。
+   *
+   * 若不支持，用户只剩"重新安装"一条路 —— 而他可能就是想彻底不要它了。
+   * 而手工删库对使用者不可行（要连数据库）。
+   */
+  it('磁盘无目录但库有行时，DELETE 仍能清理干净而不是 404', async () => {
+    const { rm } = await import('node:fs/promises');
+    await rm(join(F.root(), 'runtime', DEMO_PLUGIN_ID), { recursive: true, force: true });
+    await upsertPluginRegistry(F.db, {
+      pluginId: DEMO_PLUGIN_ID,
+      version: '1.0.0',
+      permissions: {
+        readablePaths: [],
+        allowedOutboundHosts: ['demo.example.com'],
+        mayDecryptSecrets: false,
+        mayReadSystemCredentials: false,
+      },
+      enabled: true,
+      fingerprint: 'abcdef0123456789',
+      enabledAt: new Date(),
+    });
+
+    const { app, loginSessions } = await appWith({ runtimePluginEnvIds: [DEMO_PLUGIN_ID] });
+    try {
+      const res = await app.inject({
+        method: 'DELETE',
+        url: `/api/v1/admin/plugins/${DEMO_PLUGIN_ID}`,
+        headers: ADMIN,
+      });
+      /* 目录本来就没有 → removed=false，但库行必须被清掉 */
+      expect(res.statusCode).toBe(200);
+      expect((await listPluginRegistry(F.db)).find((r) => r.pluginId === DEMO_PLUGIN_ID))
+        .toBeUndefined();
     } finally {
       loginSessions.dispose();
       await app.close();

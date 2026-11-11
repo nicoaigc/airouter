@@ -16,11 +16,24 @@
  */
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
-import { assertPluginId } from '@airouter/plugins';
+import type { PluginManifest } from '@airouter/contracts';
+import { assertPluginId, validateManifest } from '@airouter/plugins';
 
 /** 落盘目录名。恒定 `index.mjs`，理由见 `plugin-source-scan.ts` 的 `buildRuntimeManifest` */
 export const ENTRY_FILENAME = 'index.mjs';
 export const MANIFEST_FILENAME = 'manifest.json';
+
+/**
+ * 插件根目录下的 `runtime/` 子目录 —— 运行时插件的落盘位置。
+ *
+ * 抽成函数而不是各文件各拼一次字符串：这个路径同时被**写**（安装 / 删除）、
+ * **读**（列表判断 present / manifestModified）与**启动加载**三处使用。
+ * 三处拼法只要有一处不同（尾斜杠、分隔符、子目录名），症状就是
+ * "装好了、重启了、还是没出现"，而三个文件各自看起来都对。
+ */
+export function runtimeRootOf(pluginDir: string): string {
+  return `${pluginDir.replace(/[\\/]+$/, '')}/runtime`;
+}
 
 /** 已安装插件的可读视图（只读，不含代码内容） */
 export interface ExistingManifest {
@@ -136,6 +149,54 @@ export async function listInstalledIds(root: string): Promise<string[]> {
     }
   }
   return out.sort();
+}
+
+/**
+ * 读并**校验**磁盘上的完整清单，供"启动后才装的插件"使用（GAP-03）。
+ *
+ * ── 为什么非要走 `validateManifest` 而不是 `JSON.parse` 一下就用 ──
+ * 这份清单是**启动之后**才被界面写进来的，没有经过启动加载那条路径的校验。
+ * 直接拿它去建账户，等于让一份未经 schema 校验的 `permissions` 进入授权判定
+ * —— 而 `permissions` 正是四道闸门里④的输入。
+ *
+ * 返回 null 表示"没有"或"不可用"：
+ *  - 没有清单文件 → null（调用方据此拒绝 enable，见 GAP-01）
+ *  - 清单损坏 / schema 不合法 / `runtime` 块缺失 → null
+ * 两者的调用方处理相同（都拒绝），但错误文案由调用方按场景给。
+ */
+export async function readValidatedManifest(
+  root: string,
+  id: string,
+): Promise<{ ok: true; manifest: PluginManifest } | { ok: false; reason: string }> {
+  const safe = assertSafePluginDir(root, id);
+  if (!safe.ok) return { ok: false, reason: safe.reason };
+
+  let raw: string;
+  try {
+    raw = await readFile(join(safe.dir, MANIFEST_FILENAME), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { ok: false, reason: 'install_missing_on_disk' };
+    }
+    return { ok: false, reason: 'install_manifest_unreadable' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: 'install_manifest_corrupted' };
+  }
+
+  const check = validateManifest(parsed);
+  if (!check.ok) return { ok: false, reason: `install_manifest_invalid:${check.reason}` };
+  /**
+   * 放在 `runtime/` 下却没声明 `runtime` 块 —— 一定是放错了位置或清单被改坏。
+   * 当成"不可用"而不是"用空的 runtime 块凑一下"：后者会让 enable 建出一个
+   * 永远不会被加载的账户，而使用者以为启用成功了。
+   */
+  if (!check.manifest.runtime) return { ok: false, reason: 'install_manifest_not_runtime' };
+  return { ok: true, manifest: check.manifest };
 }
 
 /**

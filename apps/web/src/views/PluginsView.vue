@@ -23,7 +23,7 @@ import {
   type PluginSummary, type PluginEnableResult,
 } from '../api/client';
 import {
-  ALL_STATES, RESTART_COMMAND, labelOf, restartBanner, statusOf, toneOf,
+  ALL_STATES, RESTART_COMMAND, labelOf, loadFailedBanner, restartBanner, statusOf, toneOf,
   type PluginState,
 } from '../plugin-status';
 import AppButton from '../components/AppButton.vue';
@@ -41,6 +41,12 @@ const enableResult = ref<PluginEnableResult | null>(null);
 
 /** REQ-12：授权了但代码未加载的插件数（口径来自后端 meta） */
 const restartPending = ref(0);
+/**
+ * 加载失败的插件数（同样来自后端 meta，**不与待重启合并**）。
+ *
+ * 两者合并在页面上会变成一句"重启就好"的暗示，而重启修不好坏掉的代码。
+ */
+const loadFailed = ref(0);
 
 /** 状态筛选（REQ-20）。null = 不筛选 */
 const filterState = ref<PluginState | null>(null);
@@ -92,6 +98,7 @@ const counts = computed<Record<PluginState, number>>(() => {
 });
 
 const banner = computed(() => restartBanner(restartPending.value));
+const failedBanner = computed(() => loadFailedBanner(loadFailed.value));
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -100,6 +107,7 @@ async function load(): Promise<void> {
     const r = await api.plugins();
     plugins.value = r.data;
     restartPending.value = r.meta?.restartPending ?? 0;
+    loadFailed.value = r.meta?.loadFailed ?? 0;
   } catch (e) {
     error.value = errText(e);
   } finally {
@@ -261,6 +269,11 @@ function runPrimary(p: PluginSummary): void {
     case 'view_restart_guide': copyText(RESTART_COMMAND); break;
     case 'view_error': copyText(p.loadError ?? ''); break;
     case 'restart_then_uninstall': copyText(RESTART_COMMAND); break;
+    /**
+     * 「重新安装」没有可自动完成的动作 —— 它需要人重新选文件。
+     * 所以这里打开安装抽屉，而不是弹一句"请重新安装"。
+     */
+    case 'reinstall': installing.value = true; break;
     default: break;
   }
 }
@@ -274,6 +287,7 @@ function primaryLabel(p: PluginSummary): string {
     case 'view_restart_guide': return '重启指引';
     case 'view_error': return '复制错误';
     case 'restart_then_uninstall': return '重启指引';
+    case 'reinstall': return '重新安装';
     default: return '操作';
   }
 }
@@ -311,6 +325,12 @@ function canUninstall(p: PluginSummary): boolean {
         <code class="env">{{ RESTART_COMMAND }}</code>
         <AppButton variant="subtle" @click="copyText(RESTART_COMMAND)">复制命令</AppButton>
       </p>
+    </div>
+
+    <!-- 加载失败独立汇总：与待重启横幅分开，文案不出现"重启能修好" ── -->
+    <div v-if="failedBanner" class="banner banner--bad" role="status">
+      <p class="banner__title banner__title--bad">✕ {{ failedBanner.title }}</p>
+      <p class="banner__detail">{{ failedBanner.detail }}</p>
     </div>
 
     <div class="notice">
@@ -469,7 +489,7 @@ function canUninstall(p: PluginSummary): boolean {
             @click="disable(p)"
           >停用</AppButton>
           <AppButton
-            v-if="canUninstall(p) && p.present"
+            v-if="canUninstall(p) && (p.present || p.state === 'missing_on_disk')"
             variant="danger"
             :disabled="busy"
             @click="uninstalling = p"
@@ -605,6 +625,12 @@ function canUninstall(p: PluginSummary): boolean {
 }
 .banner__title { font-weight: 600; color: var(--warn); margin-bottom: var(--s-3); }
 .banner__detail { color: var(--fg-3); }
+/* 加载失败：用错误色而不是警告色 —— 它不是"还没生效"，是"没能生效" */
+.banner--bad {
+  background: color-mix(in srgb, var(--bad) 8%, var(--card));
+  border-color: var(--bad);
+}
+.banner__title--bad { color: var(--bad); }
 
 .notice {
   padding: var(--s-5); margin-bottom: var(--s-6);

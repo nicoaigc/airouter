@@ -42,6 +42,7 @@ import {
   countAccountBindings,
   deletePluginRegistry,
   listPluginCredentials,
+  listPluginRegistry,
   recordOperation,
   upsertPluginRegistry,
   type Database,
@@ -51,6 +52,7 @@ import {
   ENTRY_FILENAME,
   readExistingManifest,
   removePluginDir,
+  runtimeRootOf,
   writeStaged,
 } from './plugin-disk';
 import { traceIdFor } from './trace';
@@ -87,19 +89,49 @@ type Decoded =
 /**
  * 解码并校验上传体。
  *
- * 四个条件都在这里判，且**顺序有意**：先扩展名（最贴近使用者的真实意图），
- * 再 base64 合法性（否则 Buffer.from 会静默丢掉非法字符，解出一个"看起来
- * 短了一截"的源码，于是哈希对不上却查不到原因），最后才是体积。
+ * 条件顺序有意：先"字段缺失"，再扩展名（最贴近使用者的真实意图），
+ * 再 base64 合法性（否则 `Buffer.from` 会静默丢掉非法字符，解出一个
+ * "看起来短了一截"的源码，于是哈希对不上却查不到原因），最后才是体积。
+ *
+ * ── 尾随空白必须先剥掉再判 `=` 的位置（GAP-05）──
+ * `BASE64_RE` 要求 `=` 紧贴串尾。于是同一份协议出现了一个荒唐的分歧：
+ * 源文件长度 %3==0（无 padding）时尾随 CRLF/空格**全部接受**，
+ * 而 %3!=0（有 padding）时**全部拒绝** —— 接受与否取决于源文件字节数。
+ * 浏览器（`readAsDataURL`）不会撞上，但 MIME 风格（76 列 CRLF 折行）的
+ * 外部脚本会，而且报的还是「不是合法的 base64，不要传文件路径或文本内容」
+ * —— 使用者传的正是 base64，这句话把人引到完全错误的方向。
  */
 function decodeUpload(raw: unknown): Decoded {
   const body = (raw ?? {}) as { filename?: unknown; contentBase64?: unknown };
   const filename = typeof body.filename === 'string' ? body.filename.trim() : '';
-  const contentBase64 = typeof body.contentBase64 === 'string' ? body.contentBase64 : '';
+  const rawBase64 = typeof body.contentBase64 === 'string' ? body.contentBase64 : '';
 
-  if (filename === '' || contentBase64 === '') {
+  if (filename === '') {
     return {
       ok: false, status: 400, reason: 'install_empty',
-      message: '缺少 `filename` 或 `contentBase64` —— 上传体必须是 JSON `{ filename, contentBase64 }`',
+      message: '缺少 `filename` —— 上传体必须是 JSON `{ filename, contentBase64 }`',
+    };
+  }
+  /**
+   * ── 字段缺失与"文件是空的"必须分开（GAP-06）──
+   *
+   * 使用者选了一个 0 字节文件时，前端自然传 `contentBase64: ''`。
+   * 若与"根本没传这个字段"共用一句「缺少 filename 或 contentBase64」，
+   * 文案就把人指向"我是不是漏传了参数"，而他其实只是选了个空文件。
+   * 两者 reason 相同（`install_empty`，调用方分支不受影响），
+   * 但 message 必须各自指向真因。
+   */
+  if (typeof body.contentBase64 !== 'string') {
+    return {
+      ok: false, status: 400, reason: 'install_empty',
+      message: '缺少 `contentBase64` —— 上传体必须是 JSON `{ filename, contentBase64 }`',
+    };
+  }
+  const contentBase64 = rawBase64.trim();
+  if (contentBase64 === '') {
+    return {
+      ok: false, status: 400, reason: 'install_empty',
+      message: `文件 "${filename}" 是 0 字节，没有可安装的内容`,
     };
   }
   if (!filename.toLowerCase().endsWith('.mjs')) {
@@ -150,17 +182,41 @@ function diffHosts(oldHosts: string[], newHosts: string[]): { added: string[]; r
   };
 }
 
-/** 人工填的 provider：逗号分隔也认，去空去重 */
-function normalizeProviders(input: unknown): string[] {
+/**
+ * 单个 provider id 的字符集与长度约束（GAP-07）。
+ *
+ * ── 为什么与插件 id 不同一套正则 ──
+ * provider 会被加载器拼成 `{Camel}AuthPlugin`（`autoclaw-cn` → `AutoclawCnAuthPlugin`），
+ * 所以它的字母表必须能被这套驼峰规则**无损往返**。大写字母会让往返不唯一
+ * （`Autoclaw` 与 `autoclaw` 拼出同一个导出名），故只允许小写。
+ *
+ * 上限 64：真实 provider 都在 20 字符内（最长实测 `github-copilot`），
+ * 留 3 倍余量。没有上限的话，一个 200 字符的串会被忠实地写进清单、
+ * 写进 `accounts.plugin_provider`，然后在加载时才以"没有对应导出"报错 ——
+ * 那条因果链太长了。
+ */
+const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/** 人工填的 provider：逗号分隔也认，去空去重，并做字符/长度校验 */
+function normalizeProviders(input: unknown): {
+  providers: string[];
+  invalid: string[];
+} {
   const list = Array.isArray(input)
     ? input
     : typeof input === 'string' ? input.split(',') : [];
-  const out: string[] = [];
+  const providers: string[] = [];
+  const invalid: string[] = [];
   for (const item of list) {
     const v = String(item ?? '').trim();
-    if (v !== '' && !out.includes(v)) out.push(v);
+    if (v === '') continue;
+    if (!PROVIDER_ID_RE.test(v)) {
+      if (!invalid.includes(v)) invalid.push(v);
+      continue;
+    }
+    if (!providers.includes(v)) providers.push(v);
   }
-  return out;
+  return { providers, invalid };
 }
 
 export function registerPluginInstallRoutes(
@@ -169,7 +225,7 @@ export function registerPluginInstallRoutes(
 ): void {
   const { database: db, runtimeRegistry, loginSessions, guard } = opts;
   /** 落盘根：`<pluginDir>/runtime` —— 与 `loadRuntimePluginsFromDir` 读的位置必须同一个 */
-  const root = `${opts.pluginDir.replace(/[\\/]+$/, '')}/runtime`;
+  const root = runtimeRootOf(opts.pluginDir);
 
   /**
    * 阶段一 · 预检（REQ-01：**不落盘**）。
@@ -292,8 +348,26 @@ export function registerPluginInstallRoutes(
 
       /* ── ② 重新推断 provider / 域名，并回报来源 ── */
       const manual = normalizeProviders(body.providers);
-      const providers = manual.length > 0 ? manual : facts.providers;
-      const providersSource: 'inferred' | 'manual' = manual.length > 0 ? 'manual' : 'inferred';
+      /**
+       * 人工填的 provider 里有非法项时**直接拒绝**，不做"过滤掉非法的、留下合法的"。
+       *
+       * 静默丢弃的后果：使用者填了 `autoclaw-cn, auto claw`，界面成功装上一个
+       * 只有 `autoclaw-cn` 的插件，而那个人以为两个都生效了 —— 直到登录时
+       * 发现某个通道永远没有登录方式，报错说"这个 provider 不支持登录"，
+       * 与"你那个 provider 名字有空格"毫无关系。
+       */
+      if (manual.invalid.length > 0) {
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST,
+          `provider 不合法：${manual.invalid.map((v) => JSON.stringify(v)).join('、')} —— `
+            + '只允许小写字母/数字/点/下划线/连字符，1~64 字符，且不能以符号开头'
+            + '（它会被加载器拼成 `{Camel}AuthPlugin` 去找导出，大写会让往返不唯一）',
+          traceIdFor(req),
+          { reason: 'install_bad_provider', invalid: manual.invalid },
+        ));
+      }
+      const providers = manual.providers.length > 0 ? manual.providers : facts.providers;
+      const providersSource: 'inferred' | 'manual' = manual.providers.length > 0 ? 'manual' : 'inferred';
       if (providers.length === 0) {
         return reply.code(400).send(errorBody(
           ERROR_CODES.INVALID_REQUEST,
@@ -433,7 +507,30 @@ export function registerPluginInstallRoutes(
         version,
         /** 唯一允许的说法：已安装，重启后生效 */
         requiresRestart: true as const,
+        /**
+         * ── `nextAction` 为什么仍然是 `'enable'` ──
+         *
+         * 曾经它指向一个 404：列表的运行时条目只来自启动时扫出的注册表，
+         * 刚装的插件不在里面，于是"commit 说去启用 → 点启用说没这个插件"。
+         *
+         * 修法不是把 `nextAction` 改成"去重启"（那会让使用者多重启一次，
+         * 而授权其实可以立刻记下），而是**让 enable 真的能用**：
+         * 列表补上"磁盘有、注册表无"的条目，enable 从磁盘清单现补 entry
+         * 再走授权流程（见 `plugin-routes.ts` 里那段）。
+         *
+         * 所以这两个字段现在都是真的：
+         *   · 现在就出现在列表里，现在就能启用（授权立刻记进库）
+         *   · 代码要重启后才加载（`requiresRestart`，不可协商）
+         */
         nextAction: 'enable' as const,
+        /**
+         * 说明"启用 ≠ 现在就生效"。
+         *
+         * 单独一个字段而不是只写进 `message`：前端要按它决定**启用之后**
+         * 是否打开登录面板。代码没加载时打开登录面板必然 404，
+         * 会把"代码还没加载"误诊成"登录坏了"（D-33 踩过一次）。
+         */
+        enableBeforeRestart: true,
         overwritten: overwrite && exists,
         /** 覆盖等于撤销此前的执行授权（REQ-08） */
         revoked: overwrite && exists,
@@ -445,7 +542,7 @@ export function registerPluginInstallRoutes(
         hosts: facts.hosts,
         message: overwrite && exists
           ? `已安装 ${id}，重启后生效。覆盖安装撤销了此前的执行授权，需重新启用`
-          : `已安装 ${id}，重启后生效`,
+          : `已安装 ${id}，重启后生效。现在就可以在列表里启用（授权立即记下），代码要重启后才加载`,
       };
     }),
   );
@@ -504,8 +601,9 @@ export function registerPluginInstallRoutes(
         ));
       }
 
-      /* 什么都没有 —— 既无目录也无账户无库行无 entry，才是真的 404 */
-      if (!removed && !acc && credentials.length === 0 && !entry) {
+      /* 什么都没有 —— 既无目录、无账户、无凭据、无 entry、也无库行，才是真的 404 */
+      const registryRow = (await listPluginRegistry(db)).find((r) => r.pluginId === pluginId);
+      if (!removed && !acc && credentials.length === 0 && !entry && !registryRow) {
         return reply.code(404).send(errorBody(
           ERROR_CODES.NOT_FOUND,
           `插件 "${pluginId}" 不存在（目录、账户、库记录都没有）`,
@@ -571,11 +669,6 @@ export function registerPluginInstallRoutes(
       };
     }),
   );
-}
-
-/** 落盘根目录（导出给测试与列表侧复用，避免两处各拼一次路径） */
-export function runtimeRootOf(pluginDir: string): string {
-  return `${pluginDir.replace(/[\\/]+$/, '')}/runtime`;
 }
 
 /** 落盘文件名（与 `plugin-disk.ts` 同源，避免清单里写出别的名字） */
