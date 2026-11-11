@@ -41,6 +41,19 @@ export interface PluginSummary {
   };
   fingerprint: string | null;
   autoDiscovery: false;
+  /**
+   * 执行模型（D-30）。前端必须区分展示 ——
+   * `declarative` 只读文件，`runtime` 会**执行第三方代码**，
+   * 两者给使用者的风险提示完全不同。合并成一个"插件"标签
+   * 会让人以为它们是一个安全级别。
+   */
+  executionModel: 'declarative' | 'runtime';
+  /** 运行时插件声明的 provider id（声明式插件为空数组） */
+  providers: string[];
+  /** 运行时插件的登录方式提示，让启用前就知道会要求什么 */
+  loginHints: string[];
+  /** 运行时入口的固定哈希（前 16 位），供启用时人工核对 */
+  pinnedSha256: string | null;
 }
 
 interface PluginRecord {
@@ -52,6 +65,14 @@ interface PluginRecord {
 
 export interface EnableAuthorization {
   acknowledgedPaths: string[];
+  /**
+   * 运行时插件必填（D-30）：明确表示"我知道这会执行第三方代码"。
+   *
+   * 与 `acknowledgedPaths` 分开而不是复用一个字段，因为它们是**两种不同的风险**：
+   * 前者是"允许它读这些文件"，后者是"允许它在我的进程里运行代码"。
+   * 合成一个会让启用声明式插件时也显得像在授权执行代码。
+   */
+  acknowledgedCode?: boolean;
 }
 
 export class PluginRegistry {
@@ -83,6 +104,13 @@ export class PluginRegistry {
     if (declared.length > 0 && !declared.every((p) => acknowledged.includes(p))) return false;
     // 声明读取系统凭据却没有列出任何路径，属清单自身矛盾，拒绝启用（与注册期校验对齐）。
     if (rec.manifest.permissions.mayReadSystemCredentials && declared.length === 0) return false;
+    /**
+     * 运行时插件必须额外确认"执行代码"（D-30 闸门③）。
+     *
+     * 缺这一条就能悄悄启用一个会跑任意 JS 的插件 ——
+     * 而使用者以为自己只是"打开了某个供应商"。
+     */
+    if (rec.manifest.runtime && authorization.acknowledgedCode !== true) return false;
     rec.enabled = true;
     rec.enabledAt = new Date();
     return true;
@@ -118,6 +146,10 @@ export class PluginRegistry {
       },
       fingerprint: r.fingerprint,
       autoDiscovery: false,
+      executionModel: r.manifest.runtime ? 'runtime' : 'declarative',
+      providers: r.manifest.runtime ? [...r.manifest.runtime.providers] : [],
+      loginHints: r.manifest.runtime ? [...r.manifest.runtime.loginHints] : [],
+      pinnedSha256: r.manifest.runtime?.sha256 ?? null,
     }));
   }
 }

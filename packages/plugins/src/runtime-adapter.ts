@@ -1,0 +1,141 @@
+/**
+ * 运行时插件的投递适配（D-30）。
+ *
+ * ── 这个文件解决什么问题 ──
+ * `runtime.ts` 把插件加载进来之后，插件通过 `loader(getAuth)` 交出一个
+ * **自定义 fetch**。数据面投递时要用它，而不是网关自己的 `prepareSecureDispatcher`。
+ *
+ * 但这里有一个**必须先想清楚的冲突**：
+ *
+ *   网关自己的 deliver 有一整套出站防护（SSRF 校验、DNS pinning、
+ *   超时、重试、响应限长）；插件的 fetch 是它自己实现的，
+ *   可能什么都不做 —— magpie 的 AutoClaw 插件就是直接 `fetch(host + path)`。
+ *
+ * 如果我们把插件 fetch 直接塞给 `deliver`，就会**绕过全部出站防护**。
+ * 那不是放宽，那是拆掉。
+ *
+ * ── 折中：把插件 fetch 当作「传输层」，防护留在我们自己这层 ──
+ * 做法是让 `deliver` 仍然做：
+ *   - 出站 URL 校验（`checkUpstreamUrl`）
+ *   - 超时（`AbortSignal.timeout`）
+ *   - 状态码归一化、响应限长
+ * 而把"实际发字节"这一步交给插件的 fetch：
+ *
+ *   deliver({ baseUrl, path, ..., fetchImpl: pluginFetch })
+ *
+ * `fetchImpl` 本来就是为测试注入设计的，形状完全吻合
+ * （`(url, init) => Promise<Response>`）。复用它而不是新开一条投递路径，
+ * 好处是**超时/重试/状态码处理全部自动继承**，不会出现"插件路径的行为
+ * 和普通路径不一样"这种最难查的分裂。
+ *
+ * ── 一处无法自动继承的东西：DNS pinning ──
+ * `deliver` 的 DNS pinning 靠 `dispatcher` 实现，而 dispatcher 是 undici
+ * 的概念，插件的 fetch 未必走 undici。所以对运行时插件，
+ * **我们只能保证 URL 级校验，不能保证 IP 钉死**。这是明确的残余风险：
+ * 插件声明了 `api.example.com`，我们就信它连的是那个域名解析出的 IP。
+ *
+ * 这与 `allowedOutboundHosts` 的定位一致 —— 白名单约束的是"连哪个域名"，
+ * 不是"连哪个 IP"。想做到 IP 钉死，只能在插件侧实现，我们无能为力。
+ */
+import type { UpstreamResult } from '@airouter/upstream';
+import { deliver, type DeliveryOptions } from '@airouter/upstream';
+import type { LoadedRuntimePlugin, RuntimeAuth } from './runtime';
+
+/** 运行时插件的凭据读取器（由持久层提供） */
+export type AuthGetter = () => Promise<RuntimeAuth | undefined>;
+
+export interface RuntimeDispatchDeps {
+  plugin: LoadedRuntimePlugin;
+  getAuth: AuthGetter;
+  /** 测试注入：替代真实 deliver（真实场景不传） */
+  deliverImpl?: typeof deliver;
+}
+
+export interface RuntimeDispatcher {
+  /** 该插件声明的 baseURL（loader 返回的，可能为 undefined） */
+  baseUrl: string | undefined;
+  /** 走插件 fetch 的一次投递 */
+  send: (opts: Omit<DeliveryOptions, 'fetchImpl'>) => Promise<UpstreamResult>;
+}
+
+export type PrepareResult =
+  | { ok: true; dispatcher: RuntimeDispatcher }
+  | { ok: false; reason: string };
+
+/**
+ * 准备一个运行时插件的投递器。
+ *
+ * 每次调用都会重新 `loader(getAuth)` —— 因为 access token 会轮换，
+ * 而插件把 token 封在它返回的 fetch 闭包里。缓存的结果会在 token
+ * 过期后静默失效（表现为请求莫名 401），这个代价比多调一次 loader 大得多。
+ *
+ * 注：如果将来发现 loader 本身很贵（有些插件会在这里查余额），
+ * 可以按 `expires` 做缓存 —— 但那需要先确认插件如实返回了过期时间。
+ */
+export async function prepareRuntimeDispatcher(
+  deps: RuntimeDispatchDeps,
+): Promise<PrepareResult> {
+  const authApi = deps.plugin.instance.auth;
+  if (!authApi) return { ok: false, reason: 'plugin_exposes_no_auth' };
+  if (typeof authApi.loader !== 'function') {
+    return { ok: false, reason: 'plugin_auth_has_no_loader' };
+  }
+
+  let loaded: { baseURL?: string; fetch?: (i: string | URL | Request, init?: RequestInit) => Promise<Response> };
+  try {
+    loaded = await authApi.loader(deps.getAuth);
+  } catch (err) {
+    return { ok: false, reason: `loader_failed: ${(err as Error).message}` };
+  }
+
+  if (!loaded || typeof loaded !== 'object') {
+    return { ok: false, reason: 'loader_returned_non_object' };
+  }
+  if (typeof loaded.fetch !== 'function') {
+    return { ok: false, reason: 'loader_returned_no_fetch' };
+  }
+
+  const pluginFetch = loaded.fetch;
+  const doDeliver = deps.deliverImpl ?? deliver;
+
+  return {
+    ok: true,
+    dispatcher: {
+      baseUrl: loaded.baseURL,
+      send: (opts) =>
+        doDeliver({
+          ...opts,
+          /**
+           * 把插件 fetch 当传输层。
+           *
+           * 注意 `deliver` 会用 `buildUpstreamUrl(baseUrl, path)` 拼出完整
+           * URL 再交给 fetchImpl —— 所以插件 fetch 收到的已是完整地址，
+           * 与它自己 `fetch(host + CHAT_PATH)` 的用法一致。
+           */
+          fetchImpl: pluginFetch as never,
+        }),
+    },
+  };
+}
+
+/**
+ * 尝试用插件 RPC 刷新凭据。
+ *
+ * 返回 `undefined` 表示插件没提供 refresh（纯 api-key 型插件），
+ * 这不是错误 —— 调用方应当当作"无需刷新"继续。
+ */
+export async function refreshRuntimeAuth(
+  plugin: LoadedRuntimePlugin,
+  current: RuntimeAuth,
+): Promise<RuntimeAuth | undefined> {
+  const fn = plugin.instance.auth?.refresh;
+  if (typeof fn !== 'function') return undefined;
+  const next = await fn(current);
+  if (!next || typeof next !== 'object') return undefined;
+  /**
+   * 合并不是替换：插件通常只返回 `{ access, refresh, expires }`，
+   * 直接替换会把 `accountId` / `device_id` 等辅助字段丢掉 ——
+   * 而 AutoClaw 的续期**强依赖** refresh token 里的 device_id claim。
+   */
+  return { ...current, ...(next as RuntimeAuth) };
+}

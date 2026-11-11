@@ -1,0 +1,26 @@
+{
+  "id": "autoclaw",
+  "version": "1.0.0",
+  "description": "AutoClaw（智谱澳龙 / OpenClaw 云端账号）—— 来自 magpie-community/plugins 的可执行插件。使用你自己的 AutoClaw 账号额度。",
+  "protocols": ["openai_chat"],
+  "permissions": {
+    "readablePaths": [],
+    "allowedOutboundHosts": [
+      "autoglm-api.autoglm.ai",
+      "autoglm-api.zhipuai.cn",
+      "autoglm-acceleration-api.zhipuai.cn"
+    ],
+    "mayDecryptSecrets": false,
+    "mayReadSystemCredentials": false
+  },
+  "runtime": {
+    "kind": "esm",
+    "entry": "index.mjs",
+    "sha256": "c3ca1c375190bb80c6cb88067d93fe1463c82382a36b2ac76b0e70f9c3145148",
+    "providers": ["autoclaw", "autoclaw-cn"],
+    "loginHints": [
+      "国际版：浏览器网页登录（Google / z.ai）",
+      "国内版：手机号 + 短信验证码"
+    ]
+  }
+}

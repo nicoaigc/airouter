@@ -11,6 +11,19 @@ const valid = {
     mayReadSystemCredentials: true,
   },
   protocols: ['openai_chat'],
+  /**
+   * D-30 之后清单必须声明执行模型（声明式 `subscription` 或可执行 `runtime`），
+   * 二者互斥。这里补上最小合法 subscription —— 真实清单
+   * （copilot-sub / cursor-sub）本来就有这个字段。
+   */
+  subscription: {
+    credentialPath: 'C:/Users/me/.agent/auth.json',
+    credentialSource: { kind: 'json_field', fieldPath: 'token' },
+    baseUrl: 'https://api.example.com',
+    protocol: 'openai_chat',
+    authStyle: 'bearer',
+    models: [{ id: 'm1' }],
+  },
 };
 
 describe('FR-23 插件清单与默认全停', () => {

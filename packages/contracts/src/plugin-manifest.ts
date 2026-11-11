@@ -32,6 +32,55 @@ export const subscriptionConfigSchema = z.object({
   })).min(1),
 });
 
+/**
+ * 运行时插件声明（D-30）。
+ *
+ * ── 这是对 D-11「不执行代码」的一次**显式放宽**，必须留下知情同意的痕迹 ──
+ * 声明式清单能表达"读哪个文件、发到哪个域名"，但表达不了**逻辑**：
+ *  - OAuth 授权码流程（跳浏览器、回调换 token）
+ *  - access token 过期后用 refresh token 续期（且旧 refresh 立即失效）
+ *  - 请求头/请求体的运行时改写（官方客户端指纹、模型名映射）
+ *
+ * magpie / OpenCode 生态的插件全都是可执行 JS，靠 JSON 无法复刻。
+ * 所以这里开一个口子，但把它做成**四道闸门**，而不是"装上就跑"：
+ *
+ *  ① `entry` 必须在插件目录**内部**（不允许 `../../../etc/passwd`）
+ *  ② 代码哈希写进清单，**代码一改就必须重新确认**（防止启用后被替换）
+ *  ③ 启用时须传 `acknowledgedCode: true`（明确表示已审阅此份代码）
+ *  ④ `allowedOutboundHosts` 仍然生效（复用现有域名白名单）
+ *
+ * 为什么②要写哈希而不是只标记 trusted：`trusted: true` 是静态的，
+ * 而插件目录是可写的 —— 启用时审的是 A 版本，之后换成 B 版本，
+ * 标记还在，代码已经变了。哈希把"你同意的到底是什么"钉死。
+ */
+export const runtimeConfigSchema = z.object({
+  kind: z.literal('esm'),
+  /** 相对插件目录的入口文件，如 `index.mjs` */
+  entry: z.string().min(1),
+  /**
+   * 入口文件的 sha256（十六进制，允许只写前 16 位）。
+   *
+   * 留空表示"尚未确认"：加载器会算出实际哈希并**拒绝启用**，
+   * 提示使用者把该值填进清单。这是刻意的摩擦 ——
+   * 让人必须看一眼代码才能启用。
+   */
+  sha256: z.string().min(16).optional(),
+  /**
+   * 插件要注册的 provider id 列表。
+   *
+   * 必须声明在清单里，而不是让插件自己决定：启用前使用者应当能读到
+   * "它会往我的系统里塞哪几个 provider"。
+   */
+  providers: z.array(z.string().min(1)).min(1),
+  /**
+   * 登录方式提示（仅用于管理面展示，不参与执行）。
+   *
+   * 真实能力由插件代码导出，这里写一遍是为了让使用者**启用前**就知道
+   * 它会要求什么（手机号？浏览器授权？），而不是点了启用才被弹窗吓到。
+   */
+  loginHints: z.array(z.string().min(1)).default([]),
+});
+
 export const pluginManifestSchema = z.object({
   id: z.string().min(1),
   version: z.string().min(1),
@@ -48,7 +97,35 @@ export const pluginManifestSchema = z.object({
    * 只是数据被静默裁剪 —— 正是那种"看起来对但行为不对"的 bug。
    */
   subscription: subscriptionConfigSchema.optional(),
+  /**
+   * 运行时（可执行）配置。与 `subscription` **互斥**：
+   * 一个插件要么是声明式的，要么是可执行的，不允许两种并存 ——
+   * 并存会让"它到底会做什么"变得无法回答。
+   */
+  runtime: runtimeConfigSchema.optional(),
+}).superRefine((m, ctx) => {
+  if (m.subscription && m.runtime) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['runtime'],
+      message: 'plugin cannot declare both `subscription` and `runtime`; pick one execution model',
+    });
+  }
+  if (!m.subscription && !m.runtime) {
+    /**
+     * path 指到 `subscription` 而不是留空。
+     *
+     * 留空会让错误变成 `(root)=custom` —— 校验确实失败了，但**不告诉人哪一项不对**。
+     * 这种"拒绝了但说不清原因"的报错在排障时最费时间，而这里明明能给出精确位置。
+     */
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['subscription'],
+      message: 'plugin must declare either `subscription` (declarative) or `runtime` (executable)',
+    });
+  }
 });
 
 export type PluginManifest = z.infer<typeof pluginManifestSchema>;
 export type PluginPermissions = z.infer<typeof pluginPermissionSchema>;
+export type RuntimeConfig = z.infer<typeof runtimeConfigSchema>;

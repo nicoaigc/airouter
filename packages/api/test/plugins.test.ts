@@ -555,14 +555,27 @@ describe('F. 故障隔离（FR-25：一个插件挂了不影响别的供应商�
 });
 
 describe('G. materializePlugin 的失败路径', () => {
-  it('清单缺 subscription 配置 → 明确报错', async () => {
+  it('清单既无 subscription 也无 runtime → 在校验阶段就拒绝（D-30）', async () => {
+    /**
+     * 行为变化：D-30 之后清单必须声明**执行模型**（声明式 subscription
+     * 或可执行 runtime），两者互斥且必须二选一。
+     *
+     * 旧行为是"校验通过、到 materialize 才报缺少配置"。现在提前到校验阶段，
+     * 原因：一个既不是声明式也不是可执行的清单，语义上根本不是一个插件 ——
+     * 让它通过校验再在别处失败，会让人以为"配置只是漏填了一项"。
+     */
     const m = subscriptionManifest();
     delete (m as Record<string, unknown>).subscription;
     const v = validateManifest(m);
-    if (!v.ok) throw new Error('invalid');
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.reason).toContain('subscription');
+  });
 
-    const r = await materializePlugin(v.manifest, { homeDir: fakeHome });
-    expect(r.ok).toBe(false);
+  it('同时声明 subscription 与 runtime → 拒绝（两种执行模型互斥）', async () => {
+    const m = subscriptionManifest() as Record<string, unknown>;
+    m.runtime = { kind: 'esm', entry: 'index.mjs', providers: ['p'], loginHints: [] };
+    const v = validateManifest(m);
+    expect(v.ok).toBe(false);
   });
 
   it('域名不在白名单时，在读凭据之前就拒（不产生任何文件读）', async () => {

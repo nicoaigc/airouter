@@ -1,0 +1,323 @@
+/**
+ * 可执行插件运行时（D-30）。
+ *
+ * ⚠️ **本文件打开了一个原本刻意关闭的口子。**
+ *
+ * `subscription.ts` 的头注释写着：
+ *
+ * > 没有"插件执行任意代码"的机制……那等于让插件在网关进程里跑任意代码，
+ * > 而网关手里有全部上游密钥。
+ *
+ * 那个判断在"只为新增供应商"的前提下是对的。但 magpie / OpenCode 生态的
+ * 插件（40 个订阅插件）**全都是可执行 JS**，它们的价值不在"读一个文件取
+ * 一个 token"，而在**运行时逻辑**：
+ *
+ *  - OAuth 授权码流程（跳浏览器、回调换 token）
+ *  - access token 过期后用 refresh token 续期（旧 refresh 立即失效）
+ *  - 请求头/请求体的逐次改写（官方客户端指纹、模型名映射、多 host 重试）
+ *
+ * 这三件事用 JSON 表达不了。所以要"用别人的插件"，就**必须**有运行时。
+ *
+ * ── 那怎么不把安全基线整个丢掉 ──
+ * 不是"装上就跑"，而是**四道闸门**，缺一不可：
+ *
+ *  ① **路径私有**：入口文件必须在插件目录内。防 `../../../ secrets`。
+ *  ② **哈希钉死**：入口的 sha256 必须与清单一致。插件目录可写，
+ *     启用时审的是 A 版、之后换成 B 版是最容易漏的攻击面 ——
+ *     哈希把"你同意的到底是哪份代码"钉死。
+ *  ③ **显式确认**：启用时必须传 `acknowledgedCode: true`。
+ *     不是勾选框走过场，而是留下"我知道这会执行代码"的记录。
+ *  ④ **域名白名单**：`permissions.allowedOutboundHosts` 仍然生效。
+ *
+ * ── 闸门做不到什么（必须如实说） ──
+ * 代码一旦 `import()` 进来，**就与网关同权限**：它能读 `process.env`、
+ * 能 `fetch` 任意地址、能改全局状态。④ 的白名单只能约束**我们代它发出的**
+ * 请求，管不住它自己直接 `fetch`。
+ *
+ * 所以 `acknowledgedCode` 的语义是**"我信任这份代码"**，
+ * 不是"我限制住了这份代码"。这一点在管理面的提示文案里必须写明，
+ * 不能让使用者误以为只是"多装了个配置"。
+ */
+import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { dirname, join, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { PluginManifest } from '@airouter/contracts';
+
+/** 加载成功后的插件实例（形状对齐 magpie / OpenCode 的 V1 插件契约） */
+export interface LoadedRuntimePlugin {
+  id: string;
+  /** 实际加载成功的 provider id（由插件 `config()` 注册的那些） */
+  providers: string[];
+  /** 入口文件真实的 sha256（十六进制），供管理面展示与二次核对 */
+  sha256: string;
+  /** 插件导出的原始对象，后续由 adapter 按需调用 */
+  instance: RuntimePluginInstance;
+}
+
+/** magpie/OpenCode V1 插件的返回形状（只声明我们实际要用到的部分） */
+export interface RuntimePluginInstance {
+  config?: (cfg: RuntimeConfigTarget) => void | Promise<void>;
+  auth?: {
+    provider: string | string[];
+    methods?: Array<Record<string, unknown>>;
+    /** 用 refresh token 换新的 access token */
+    refresh?: (auth: RuntimeAuth) => Promise<Record<string, unknown>>;
+    /**
+     * 返回 `{ baseURL, fetch }` —— 数据面投递时用它替代网关自己的 deliver。
+     *
+     * 这是整个运行时里最关键的一个钩子：插件通过自定义 fetch 做
+     * header 改写、body 重写、多 host 重试，这些都无法用声明表达。
+     */
+    loader?: (getAuth: () => Promise<RuntimeAuth | undefined>) =>
+      Promise<{ baseURL?: string; fetch?: RuntimeFetch }>;
+  };
+}
+
+export type RuntimeFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface RuntimeAuth {
+  type: 'oauth' | 'api';
+  access?: string;
+  refresh?: string;
+  expires?: number;
+  [k: string]: unknown;
+}
+
+/** 插件初始化时拿到的宿主能力（对齐 magpie 的 `{ client }` 第一参） */
+export interface RuntimeHost {
+  /** 把刷新后的凭据写回持久层。插件靠它保存轮换后的 refresh token */
+  auth: { set: (provider: string, auth: RuntimeAuth) => Promise<void> };
+}
+
+export interface RuntimeConfigTarget {
+  provider?: Record<string, unknown>;
+  [k: string]: unknown;
+}
+
+export type PluginLoadResult =
+  | { ok: true; plugin: LoadedRuntimePlugin }
+  | { ok: false; reason: string; detail?: string };
+
+/** 计算文件 sha256（十六进制）。导出给管理面算"待确认哈希"用 */
+export async function fileSha256(path: string): Promise<string> {
+  const buf = await readFile(path);
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+/**
+ * 校验入口路径必须落在插件目录内。
+ *
+ * ── 为什么不能只做字符串前缀比较 ──
+ * `resolve()` 之后再比，才能挡住 `plugins/x/../../secret.mjs` 这种
+ * 用相对路径跳出目录的写法。纯字符串 `startsWith` 会被
+ * `plugins/x/../x-evil/` 这类前缀相同的兄弟目录绕过。
+ *
+ * 另外要补一个 `sep`：`/a/bc` 不该被 `/a/b` 的 `startsWith` 判为子路径。
+ */
+export function isInsideDir(child: string, parent: string): boolean {
+  const c = resolve(child);
+  const p = resolve(parent);
+  if (c === p) return false;
+  return c.startsWith(p.endsWith(sep) ? p : p + sep);
+}
+
+export interface LoadRuntimeOptions {
+  /** 插件目录（含 manifest.json 与入口文件） */
+  dir: string;
+  manifest: PluginManifest;
+  /** 插件初始化时拿到的宿主能力 */
+  host: RuntimeHost;
+  /** 插件自身的 options（对应 magpie 插件第二参） */
+  options?: Record<string, unknown>;
+  /**
+   * 是否已由使用者显式确认执行此份代码。
+   *
+   * 为 false 时**不加载**，返回 `ok:false` 并附上实际哈希 ——
+   * 这样管理面可以把哈希展示出来，让人填进清单再启用。
+   */
+  acknowledgedCode?: boolean;
+}
+
+/**
+ * 加载一个可执行插件。
+ *
+ * **调用前请先读文件头注释**：这一步之后代码与网关同权限。
+ */
+export async function loadRuntimePlugin(
+  opts: LoadRuntimeOptions,
+): Promise<PluginLoadResult> {
+  const { dir, manifest, host } = opts;
+  const rt = manifest.runtime;
+  if (!rt) return { ok: false, reason: 'manifest has no `runtime` block' };
+
+  /* ── 闸门①：入口必须在插件目录内 ── */
+  const entryPath = resolve(dir, rt.entry);
+  if (!isInsideDir(entryPath, dir)) {
+    return {
+      ok: false,
+      reason: 'entry_escapes_plugin_dir',
+      detail: `entry "${rt.entry}" resolves outside the plugin directory`,
+    };
+  }
+
+  /* ── 文件必须存在且是普通文件（不接受目录/设备/软链到外部） ── */
+  let st;
+  try {
+    st = await stat(entryPath);
+  } catch {
+    return { ok: false, reason: 'entry_not_found', detail: entryPath };
+  }
+  if (!st.isFile()) {
+    return { ok: false, reason: 'entry_not_a_file', detail: entryPath };
+  }
+
+  /* ── 闸门②：哈希必须与清单一致 ── */
+  const actual = await fileSha256(entryPath);
+  if (!rt.sha256) {
+    /**
+     * 清单没写哈希 → 拒绝，并把实际值告诉调用方。
+     *
+     * 这一步的"摩擦"是刻意的：使用者必须先看一眼这份代码，
+     * 才会把哈希填进清单。若这里默默接受，就等于"启用即信任任意代码"。
+     */
+    return {
+      ok: false,
+      reason: 'sha256_not_pinned',
+      detail: actual,
+    };
+  }
+  /**
+   * 允许只写前 16 位（清单里写全 64 位太长，肉眼核对困难）。
+   * 用前缀比较而不是宽松包含：`startsWith` 保证方向唯一。
+   */
+  const pinned = rt.sha256.toLowerCase();
+  if (!actual.startsWith(pinned)) {
+    return {
+      ok: false,
+      reason: 'sha256_mismatch',
+      detail: `pinned ${pinned.slice(0, 16)}… but file is ${actual.slice(0, 16)}…`,
+    };
+  }
+
+  /* ── 闸门③：显式确认 ── */
+  if (opts.acknowledgedCode !== true) {
+    return { ok: false, reason: 'code_not_acknowledged', detail: actual.slice(0, 16) };
+  }
+
+  /* ── 加载：这一步开始，代码与网关同权限 ── */
+  let mod: Record<string, unknown>;
+  try {
+    /**
+     * 用 `pathToFileURL` 而不是裸路径：Windows 下 `C:\...` 会被当成
+     * 协议名（`c:`）导致 ERR_UNSUPPORTED_ESM_URL_SCHEME。
+     */
+    mod = (await import(pathToFileURL(entryPath).href)) as Record<string, unknown>;
+  } catch (err) {
+    return { ok: false, reason: 'import_failed', detail: (err as Error).message };
+  }
+
+  /**
+   * 找插件导出。
+   *
+   * magpie/OpenCode 的插件导出**不是一个固定名字** ——
+   * AutoClaw 的包导出 `AutoclawAuthPlugin` / `AutoclawCnAuthPlugin`，
+   * 别的包可能叫 `default` 或别的名字。所以按优先级找：
+   *  1. `default`（ESM 常规）
+   *  2. 清单声明的 providers 对应的命名导出（少见但存在）
+   *  3. 第一个函数导出（兜底，但要打印出来让人知道选了哪个）
+   */
+  const fn = pickPluginExport(mod, rt.providers);
+  if (!fn) {
+    return {
+      ok: false,
+      reason: 'no_plugin_export',
+      detail: `exports: ${Object.keys(mod).join(', ')}`,
+    };
+  }
+
+  let instance: RuntimePluginInstance;
+  try {
+    /**
+     * 插件签名是 `async ({ client }, options) => {...}`。
+     *
+     * `client.auth.set` 用来把刷新后的凭据写回去 —— 不提供它，
+     * 插件会在 token 轮换后无法持久化，下次请求就得重新登录。
+     */
+    const produced = await fn({ client: host }, opts.options ?? {});
+    instance = produced as RuntimePluginInstance;
+  } catch (err) {
+    return { ok: false, reason: 'init_failed', detail: (err as Error).message };
+  }
+
+  if (!instance || typeof instance !== 'object') {
+    return { ok: false, reason: 'init_returned_non_object' };
+  }
+
+  return {
+    ok: true,
+    plugin: {
+      id: manifest.id,
+      providers: rt.providers,
+      sha256: actual,
+      instance,
+    },
+  };
+}
+
+/**
+ * 从模块导出里挑出插件工厂函数。
+ *
+ * 单独抽出来是因为"挑错导出"的失败很难查：插件装上了、日志说加载成功，
+ * 但 `auth` 永远是空的 —— 因为挑中的是个辅助函数。
+ * 所以返回时会用 `_pickedExport` 记下选了哪个名字，供日志核对。
+ */
+export function pickPluginExport(
+  mod: Record<string, unknown>,
+  providers: string[],
+): { (host: { client: RuntimeHost }, options: Record<string, unknown>): unknown; _pickedExport?: string } | null {
+  const isFactory = (v: unknown): v is (h: unknown, o: unknown) => unknown =>
+    typeof v === 'function';
+
+  if (isFactory(mod['default'])) {
+    (mod['default'] as { _pickedExport?: string })._pickedExport = 'default';
+    return mod['default'] as never;
+  }
+
+  /**
+   * 按 provider 名猜命名导出：`autoclaw` → `AutoclawAuthPlugin`。
+   * 大写首字母 + 去掉连字符后驼峰。
+   */
+  for (const p of providers) {
+    const camel = p
+      .split(/[-_]/)
+      .map((s) => (s ? s[0]!.toUpperCase() + s.slice(1) : ''))
+      .join('');
+    const guess = `${camel}AuthPlugin`;
+    if (isFactory(mod[guess])) {
+      (mod[guess] as { _pickedExport?: string })._pickedExport = guess;
+      return mod[guess] as never;
+    }
+  }
+
+  // 兜底：第一个函数导出
+  for (const [k, v] of Object.entries(mod)) {
+    if (k.startsWith('_')) continue;
+    if (isFactory(v)) {
+      (v as { _pickedExport?: string })._pickedExport = k;
+      return v as never;
+    }
+  }
+  return null;
+}
+
+/** 插件目录的默认位置（与声明式插件同级，但独立子目录便于区别对待） */
+export const RUNTIME_PLUGIN_DIRNAME = 'runtime';
+
+/** 解析某插件的运行时目录 */
+export function runtimeDirOf(pluginRoot: string, id: string): string {
+  return join(pluginRoot, RUNTIME_PLUGIN_DIRNAME, id);
+}
+
+/** 仅供测试：确认 dirname 引用不会因未使用而报错 */
+void dirname;
