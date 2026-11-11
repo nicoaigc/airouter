@@ -496,6 +496,116 @@ describe('E. 启用流程：运行时插件不读本机凭据', () => {
   });
 });
 
+describe('E2. 管理面可见性：运行时插件必须出现在列表里', () => {
+  /**
+   * 这一组防的是"能力已实现但不可见"。
+   *
+   * 运行时插件在 `runtimeRegistry`，声明式在 `registry`，是两个注册表。
+   * `/plugins` 最初只回 `registry.summaries()`，结果是：autoclaw 代码
+   * 已加载、`/auth` 端点也能用，但**列表里根本没有它** ——
+   * 使用者在页面上既看不到、也无从启用、更点不到登录，只能靠 curl。
+   */
+  it('GET /plugins 合并返回运行时插件，并带 executionModel/providers', async () => {
+    const { app, loginSessions } = await appWithPlugin();
+    try {
+      const res = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
+      expect(res.statusCode).toBe(200);
+      const list = res.json().data as Array<Record<string, unknown>>;
+
+      const rt = list.find((p) => p.id === 'demo-runtime');
+      expect(rt).toBeTruthy();
+      expect(rt!.executionModel).toBe('runtime');
+      expect(rt!.providers).toEqual(['demo']);
+      expect(rt!.enabled).toBe(true);
+      /* 运行时插件没有声明式那种清单指纹，哈希走 pinnedSha256 */
+      expect(rt!.fingerprint).toBeNull();
+      expect(typeof rt!.pinnedSha256).toBe('string');
+      /* 加载成功时 loadError 为 null —— 前端靠它区分"没启用"和"加载炸了" */
+      expect(rt!.loadError).toBeNull();
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('未启用（未加载）时仍在列表里，但 enabled=false 且带原因', async () => {
+    /**
+     * "装了但没开"必须可见：否则使用者不知道有这个插件，
+     * 也就不会去启用它。
+     */
+    const { app, loginSessions } = await appWithPlugin({
+      enabledRuntimePlugins: new Set<string>(),
+    });
+    try {
+      const res = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
+      const rt = (res.json().data as Array<Record<string, unknown>>)
+        .find((p) => p.id === 'demo-runtime');
+      expect(rt).toBeTruthy();
+      expect(rt!.enabled).toBe(false);
+      expect(String(rt!.loadError)).toContain('not enabled');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('列表绝不泄漏凭据（合并后仍成立）', async () => {
+    const { app, loginSessions } = await appWithPlugin();
+    try {
+      /* 先真的登一次，让内存与数据库里都有 token */
+      const start = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/auth/start', headers: ADMIN,
+        payload: { methodIndex: 0, inputs: { phone: '13800138000' } },
+      });
+      const view = start.json();
+      await app.inject({
+        method: 'POST',
+        url: `/api/v1/admin/plugins/demo-runtime/auth/sessions/${view.sessionId}/code`,
+        headers: ADMIN,
+        payload: { code: '888888' },
+      });
+
+      const res = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
+      expect(res.body).not.toContain('access-token-demo');
+      expect(res.body).not.toContain('refresh-token-demo');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('停用运行时插件不再 404，并如实要求重启才彻底撤销', async () => {
+    /**
+     * 只查声明式注册表会让 `POST /plugins/<rt>/disable` 恒 404 ——
+     * 而列表里明明有它、也刚从这里启用过。"启用能成、停用说不存在"
+     * 是最容易让人以为"是不是点错了"的错位。
+     *
+     * 同时必须如实说明代码还在内存里：假装停用等于谎报执行权限已撤销。
+     */
+    const { app, loginSessions } = await appWithPlugin();
+    try {
+      const enable = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/enable', headers: ADMIN,
+        payload: { acknowledgedPaths: [], acknowledgedCode: true },
+      });
+      expect(enable.statusCode).toBe(200);
+
+      const res = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/disable', headers: ADMIN,
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.enabled).toBe(false);
+      expect(body.accountDisabled).toBe(true);
+      expect(body.requiresRestart).toBe(true);
+      expect(body.note).toContain('restart');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
+
 describe('F. 数据面：插件账户走插件 fetch', () => {
   it('注册了运行时插件后，未登录的插件账户明确报 not_logged_in', async () => {
     /**

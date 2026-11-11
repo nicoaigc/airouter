@@ -84,9 +84,50 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
     }
   };
 
-  /** 列表：清单、启用状态、权限，**绝不返回凭据**（FR-23） */
-  app.get(`${P}/plugins`, (_req, reply) =>
-    guard(_req, reply, async () => ({ data: registry.summaries() }))
+  /**
+   * 列表：清单、启用状态、权限，**绝不返回凭据**（FR-23）。
+   *
+   * ── 必须把两类插件合并返回 ──
+   * 声明式在 `registry`，运行时在 `runtimeRegistry`，两者是**不同的注册表**
+   * （目录层级、生命周期、风险等级都不同）。只返回 `registry.summaries()`
+   * 的后果是：运行时插件（如 autoclaw）代码已加载、登录端点也能用，
+   * 但**列表里根本看不到它** —— 使用者在页面上无从启用、无从登录，
+   * 只能靠 curl 摸到那些端点。这属于"能力已实现但不可见"，
+   * 比功能缺失更难自查。
+   */
+  app.get(`${P}/plugins`, (req, reply) =>
+    guard(req, reply, async () => {
+      const declarative = registry.summaries();
+      /**
+       * 运行时插件的 summary 形状与声明式不同源：`enabled` 的语义是
+       * **代码已加载**（不是"清单里勾了勾"），`fingerprint` 恒为 null
+       * （它没有声明式那种清单指纹），哈希以 `pinnedSha256` 单独给出。
+       */
+      const runtimeSummaries = (opts.runtimeRegistry?.all() ?? []).map((rt) => ({
+        id: rt.id,
+        version: rt.manifest.version,
+        enabled: rt.plugin !== null,
+        protocols: [...rt.manifest.protocols],
+        permissions: {
+          readablePaths: [...rt.manifest.permissions.readablePaths],
+          allowedOutboundHosts: [...rt.manifest.permissions.allowedOutboundHosts],
+          mayDecryptSecrets: rt.manifest.permissions.mayDecryptSecrets,
+          mayReadSystemCredentials: rt.manifest.permissions.mayReadSystemCredentials,
+        },
+        fingerprint: null,
+        autoDiscovery: false as const,
+        executionModel: 'runtime' as const,
+        providers: [...rt.providers],
+        loginHints: [...(rt.manifest.runtime?.loginHints ?? [])],
+        pinnedSha256: rt.manifest.runtime?.sha256 ?? null,
+        /**
+         * 加载失败原因。前端要能区分"没启用"和"启用了但加载炸了" ——
+         * 两者的下一步动作完全不同（前者去启用，后者去修哈希/代码）。
+         */
+        loadError: rt.error,
+      }));
+      return { data: [...declarative, ...runtimeSummaries] };
+    })
   );
 
   /**
@@ -369,12 +410,27 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
     `${P}/plugins/:id/disable`,
     (req, reply) => guard(req, reply, async () => {
       const pluginId = req.params.id;
+      /**
+       * 与 `enable` 一样要**先查运行时注册表**（D-31）。
+       *
+       * 只查声明式会让 `POST /plugins/autoclaw/disable` 恒 404 ——
+       * 而列表里明明有它、也刚从这里启用过。启用能成、停用说不存在，
+       * 是最容易让人怀疑"是不是点错了"的一种错位。
+       */
+      const rtEntry = opts.runtimeRegistry?.get(pluginId) ?? null;
       const summary = registry.summaries().find((s) => s.id === pluginId);
-      if (!summary) {
+      if (!summary && !rtEntry) {
         return reply.code(404).send(errorBody(ERROR_CODES.NOT_FOUND, 'plugin not found', traceIdFor(req)));
       }
 
-      registry.disable(pluginId);
+      /**
+       * 运行时插件的"停用"无法只靠这里完成 —— 代码已经在进程里，
+       * 停掉注册项也不会 unloading 已被闭包持有的实例。所以如实返回
+       * `requiresRestart`，而不是假装停掉了：假装停用的后果是
+       * 使用者以为撤销了执行权限，实际那段代码仍在跑。
+       */
+      const isRuntime = Boolean(rtEntry) && summary === undefined;
+      if (!isRuntime) registry.disable(pluginId);
 
       const providerType = pluginProviderType(pluginId);
       const acc = (await listSuppliers(db)).find((s) => s.providerType === providerType);
@@ -387,11 +443,14 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
         pluginId,
         enabled: false,
         accountDisabled: Boolean(acc),
+        ...(isRuntime ? { requiresRestart: true } : {}),
         /**
          * 明确说明绑定还在。使用者可能疑惑"停了为什么别名还列着它"——
          * 因为绑定是配置，不是运行时状态。请求时它会因为账户停用被跳过。
          */
-        note: 'existing alias bindings are kept but will be skipped at routing time',
+        note: isRuntime
+          ? 'account disabled immediately; plugin code stays loaded until restart — remove it from RUNTIME_PLUGINS to fully revoke'
+          : 'existing alias bindings are kept but will be skipped at routing time',
       };
     })
   );

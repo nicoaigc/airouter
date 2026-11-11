@@ -94,6 +94,16 @@ const retentionPolicy = {
   maxLogRows: config.maxLogRows,
 };
 
+/**
+ * 后端端口。
+ *
+ * 默认仍是 39000，只有显式设 `PORT` 才改 —— 这样"另起一个验证实例"
+ * 不需要改动任何代码，也不会误把主实例的端口顶掉。
+ * 前端端口随之 +1，避免两个 vite 抢同一个端口。
+ */
+const BACKEND_PORT = Number(process.env.PORT ?? 39000);
+const WEB_PORT = BACKEND_PORT + 1;
+
 const app = await buildApp({
   logger: false,
   database: h.db,
@@ -106,8 +116,8 @@ const app = await buildApp({
   /* 体上限同源：否则本地 413 而生产正常（或反之），排查方向会被带偏 */
   bodyLimit: config.bodyLimitBytes,
 });
-await app.listen({ port: 39000, host: '127.0.0.1' });
-console.log('backend listening on 127.0.0.1:39000');
+await app.listen({ port: BACKEND_PORT, host: '127.0.0.1' });
+console.log(`backend listening on 127.0.0.1:${BACKEND_PORT}`);
 
 /**
  * 自动清理必须在这条路径上也跑起来。
@@ -155,7 +165,7 @@ console.log(
 console.log(`[body] 请求体上限：${Math.floor(config.bodyLimitBytes / 1024 / 1024)} MiB`);
 
 // 启动前端 dev server
-const web = spawn('npx', ['vite', '--port', '39001'], {
+const web = spawn('npx', ['vite', '--port', String(WEB_PORT)], {
   cwd: WEB_DIR,
   stdio: 'pipe',
   shell: true,

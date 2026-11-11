@@ -393,6 +393,78 @@ export interface PluginSummary {
   };
   fingerprint: string | null;
   autoDiscovery: boolean;
+  /**
+   * 执行模型。`declarative` 只读文件，`runtime` 会执行第三方代码 ——
+   * 两者的风险提示完全不同，页面必须分开讲，不能合成一个"插件"标签。
+   */
+  executionModel?: 'declarative' | 'runtime';
+  /** 运行时插件声明的 provider（声明式为空） */
+  providers?: string[];
+  loginHints?: string[];
+  /** 运行时入口的固定哈希（前 16 位），供人工核对 */
+  pinnedSha256?: string | null;
+  /** 运行时插件的加载错误；null 表示加载成功或未启用 */
+  loadError?: string | null;
+}
+
+/** 单个 provider 的登录方式（`GET /plugins/:id/auth`） */
+export interface PluginAuthMethod {
+  index: number;
+  label: string;
+  type: string;
+  prompts: Array<{
+    type?: string;
+    key?: string;
+    message?: string;
+    placeholder?: string;
+    options?: Array<{ label: string; value: string }>;
+  }>;
+}
+
+export interface PluginAuthMethodGroup {
+  provider: string;
+  methods: PluginAuthMethod[];
+}
+
+/** 凭据摘要。**不含 token** —— 这是该端点唯一的硬约束 */
+export interface PluginCredentialSummary {
+  pluginId: string;
+  provider: string;
+  hasAccess: boolean;
+  hasRefresh: boolean;
+  expiresAt: string | null;
+  /** 已过期 / 未过期。`null` = 没有过期信息，谈不上"是否过期" */
+  expired: boolean | null;
+  accountId: string | null;
+  updatedAt: string;
+}
+
+export interface PluginAuthState {
+  pluginId: string;
+  loaded: boolean;
+  loadError: string | null;
+  declaredProviders: string[];
+  methods: PluginAuthMethodGroup[];
+  credentials: PluginCredentialSummary[];
+}
+
+export type LoginState = 'awaiting_input' | 'pending' | 'success' | 'failed' | 'expired';
+
+/** 登录会话视图（轮询用） */
+export interface LoginSessionView {
+  sessionId: string;
+  pluginId: string;
+  provider: string;
+  methodLabel: string;
+  state: LoginState;
+  url: string | null;
+  instructions: string | null;
+  prompts: PluginAuthMethod['prompts'];
+  error: string | null;
+  accountId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  ttlMs: number;
 }
 
 export interface PluginEnableResult {
@@ -408,6 +480,8 @@ export interface PluginDisableResult {
   pluginId: string;
   enabled: boolean;
   accountDisabled: boolean;
+  /** 运行时插件停用后代码仍在内存里，需重启才真正撤销 */
+  requiresRestart?: boolean;
   note: string;
 }
 
@@ -511,12 +585,40 @@ export const api = {
 
   /* 插件：启用必须逐项确认清单声明的可读路径，缺一条服务端就拒绝 */
   plugins: () => request<{ data: PluginSummary[] }>('/plugins'),
-  enablePlugin: (id: string, acknowledgedPaths: string[]) =>
+  enablePlugin: (
+    id: string,
+    acknowledgedPaths: string[],
+    /** 运行时插件必填：确认执行第三方代码（与路径授权是两种风险） */
+    acknowledgedCode?: boolean,
+  ) =>
     request<PluginEnableResult>(`/plugins/${encodeURIComponent(id)}/enable`, {
-      method: 'POST', body: { acknowledgedPaths },
+      method: 'POST',
+      body: { acknowledgedPaths, ...(acknowledgedCode ? { acknowledgedCode: true } : {}) },
     }),
   disablePlugin: (id: string) =>
     request<PluginDisableResult>(`/plugins/${encodeURIComponent(id)}/disable`, { method: 'POST' }),
+
+  /* 运行时插件登录（D-31）：凭据只在服务端，前端只看摘要 */
+  pluginAuth: (id: string) =>
+    request<PluginAuthState>(`/plugins/${encodeURIComponent(id)}/auth`),
+  startPluginLogin: (id: string, body: { provider: string; methodIndex?: number; inputs?: Record<string, unknown> }) =>
+    request<LoginSessionView>(`/plugins/${encodeURIComponent(id)}/auth/start`, {
+      method: 'POST', body,
+    }),
+  pluginLoginSession: (id: string, sid: string) =>
+    request<LoginSessionView>(
+      `/plugins/${encodeURIComponent(id)}/auth/sessions/${encodeURIComponent(sid)}`,
+    ),
+  submitPluginLoginCode: (id: string, sid: string, code: string) =>
+    request<LoginSessionView>(
+      `/plugins/${encodeURIComponent(id)}/auth/sessions/${encodeURIComponent(sid)}/code`,
+      { method: 'POST', body: { code } },
+    ),
+  logoutPlugin: (id: string, provider?: string) =>
+    request<{ pluginId: string; provider: string | null; cleared: number }>(
+      `/plugins/${encodeURIComponent(id)}/auth`,
+      { method: 'DELETE', query: { provider } },
+    ),
 
   /* 限流策略 */
   rateLimit: () => request<RateLimitState>('/rate-limit'),
