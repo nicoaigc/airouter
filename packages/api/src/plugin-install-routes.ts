@@ -523,14 +523,6 @@ export function registerPluginInstallRoutes(
          *   · 代码要重启后才加载（`requiresRestart`，不可协商）
          */
         nextAction: 'enable' as const,
-        /**
-         * 说明"启用 ≠ 现在就生效"。
-         *
-         * 单独一个字段而不是只写进 `message`：前端要按它决定**启用之后**
-         * 是否打开登录面板。代码没加载时打开登录面板必然 404，
-         * 会把"代码还没加载"误诊成"登录坏了"（D-33 踩过一次）。
-         */
-        enableBeforeRestart: true,
         overwritten: overwrite && exists,
         /** 覆盖等于撤销此前的执行授权（REQ-08） */
         revoked: overwrite && exists,

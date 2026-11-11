@@ -561,3 +561,77 @@ describe('GAP-09 · missing_on_disk 的清理路径（残留库记录必须能�
     }
   });
 });
+
+describe('GAP-10 · enable 一个已加载插件不得动它的运行时状态（回归护栏）', () => {
+  /**
+   * ── 这条守的是一个**修过的真实 bug**，而不是假想风险 ──
+   *
+   * 修 GAP-03 时我为了让"刚装完的插件也能启用"，在 enable 里从磁盘清单
+   * 现补一个 `plugin: null` 的 entry。第一版**无条件** `registry.set(...)`，
+   * 于是 enable 一个**正在运行**的插件会把它的 `plugin` 从已加载实例改成 null：
+   *   · `codeLoaded` 变 false → 卡片从「运行中」跳成「已启用 · 待重启」
+   *   · `GET /plugins/:id/auth` 说 `loaded: false` → 登录面板报"未加载"
+   * 而进程里那段代码其实还在跑、还能投递。
+   *
+   * 一个读-判断动作（"我同意执行"）不该改动运行时状态。修法是 `if (!rtEntry)`
+   * 守卫。
+   *
+   * ── 为什么这条护栏必须单独存在 ──
+   * 当初我是靠 5 个**别的**既有用例变红才发现的（它们测的是启用语义、
+   * 账户建没建、列表字段，不是"实例引用有没有被换掉"）。
+   * 也就是说：去掉 `if (!rtEntry)` 之后，那 5 条会红，但**红的理由**与
+   * 这个不变式无关，下一个人可能顺手改断言把它"修绿"。
+   * 这里用 `toBe`（同一对象引用）直接钉住不变式本身。
+   */
+  it('enable 已加载插件后：plugin 实例是同一个引用、loadOutcome 不降级、登录仍可用', async () => {
+    const runtimePlugins = createRuntimePluginRegistry();
+    const loginSessions = new LoginSessionManager();
+    const app = await buildApp({
+      logger: false,
+      database: F.db as Database,
+      pluginDir: F.root(),
+      /* 声明已启用 → 启动时就 import，得到"已加载"这个前提 */
+      enabledRuntimePlugins: new Set([DEMO_PLUGIN_ID]),
+      runtimePlugins,
+      loginSessions,
+    });
+    try {
+      /* 前提：确实已加载。否则这条用例证明不了一件事 */
+      const before = runtimePlugins.get(DEMO_PLUGIN_ID);
+      expect(before?.plugin, '前提不成立：插件没被加载，用例无效').not.toBeNull();
+      expect(before?.loadOutcome).toBe('loaded');
+      const instanceBefore = before!.plugin;
+
+      const res = await enable(app);
+      expect(res.statusCode).toBe(200);
+
+      const after = runtimePlugins.get(DEMO_PLUGIN_ID);
+      /**
+       * `toBe` 而不是 `toEqual`：`toEqual` 会深比较两个结构相同的对象，
+       * 而"实例被换成了一个长得一样的新对象"恰恰是这个 bug 的危害
+       * （闭包里握着的旧引用与新引用不是一回事）。
+       */
+      expect(after?.plugin, 'plugin 实例被换掉或清空了 —— enable 不该动运行时状态')
+        .toBe(instanceBefore);
+      expect(after?.loadOutcome, 'loadOutcome 不该被降级').toBe('loaded');
+      expect(after?.error).toBeNull();
+
+      /* 列表口径必须一致：否则界面会说"待重启"而代码还在跑 */
+      const list = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
+      const card = (list.json().data as Array<Record<string, unknown>>)
+        .find((p) => p.id === DEMO_PLUGIN_ID)!;
+      expect(card.codeLoaded).toBe(true);
+      expect(card.state).not.toBe('awaiting_restart');
+
+      /* 登录端点仍认这个插件 —— 实例丢了它会 404/报未加载 */
+      const auth = await app.inject({
+        method: 'GET', url: `/api/v1/admin/plugins/${DEMO_PLUGIN_ID}/auth`, headers: ADMIN,
+      });
+      expect(auth.statusCode).toBe(200);
+      expect(auth.json().loaded).toBe(true);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});

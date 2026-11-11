@@ -203,6 +203,20 @@ export async function buildPluginListView(
    * `enable` 侧也要配合（`plugin-routes.ts` 会从磁盘补一个 entry 再处理），
    * 否则 commit 响应里那句 `nextAction: 'enable'` 指向的动作仍然 404 ——
    * 一个"照着指引做却失败"的入口比没有指引更糟。
+   *
+   * ── 已知缝隙：清单**损坏**时这一格仍然不可见（下一版处理）──
+   * 下面用 `readValidatedManifest` 取清单，损坏 / schema 不合法 / 缺 `runtime`
+   * 块时**跳过**这个条目。于是"库里有授权、磁盘有目录、但清单是坏的"这种
+   * 状态在列表里查不到：`restartPending=0`、`loadFailed=0`，顶部一片安静，
+   * 而库里 `enabled=true` 明明白白。
+   *
+   * 跳过的理由是**不能用一份不合法清单去渲染卡片**（它的 `permissions`
+   * 正是四道闸门④的输入，而且字段可能缺）。但代价是"发现问题"这一步断了：
+   *   enable → 400 `install_manifest_corrupted`（拒绝得对，但没人知道要试）
+   *   DELETE → 200 且库行被清（有救，同样要人先想到）
+   * 修复路径（同 id 覆盖安装）不依赖列表，所以**不阻断交付**；
+   * 缺的只是"有人告诉你这里坏了"。下一版会给它一个独立可见状态，
+   * 届时**不要**以为"列表已经完整覆盖磁盘状态"——它没有。
    */
   const known = new Set((runtimeRegistry?.all() ?? []).map((rt) => rt.id));
   const onDiskOnly: Array<{

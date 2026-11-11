@@ -489,11 +489,6 @@ export interface PluginInstallResult {
   /** 恒 true：代码进进程只有"启动时 import()"一条路 */
   requiresRestart: true;
   nextAction: 'enable';
-  /**
-   * 现在就能启用（授权立刻记进库），但代码要重启后才加载。
-   * 前端据此决定启用后**不**打开登录面板 —— 那必然 404。
-   */
-  enableBeforeRestart: boolean;
   overwritten: boolean;
   /** 覆盖等于撤销此前的执行授权（REQ-08） */
   revoked: boolean;
