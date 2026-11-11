@@ -114,6 +114,21 @@ async function submitEnable(): Promise<void> {
     const target = d.plugin;
     draft.value = null;
     await load();
+    /**
+     * ── 区分"启用成功"与"代码已加载"（D-33）──
+     *
+     * 运行时插件的启用分两层：① 授权（本次请求能做到）② 代码加载
+     * （只能靠 RUNTIME_PLUGINS + 重启）。没配环境变量时接口仍会成功，
+     * 但 `r.enabled` 是 false —— 此时**绝不能**引导去登录：
+     * `/auth/start` 必然 404 `runtime plugin not loaded`，
+     * 使用者会以为"登录坏了"，而真实原因是代码没加载。
+     *
+     * 所以这里分成两条路：能登录 → 直接开面板；不能 → 停在下方的重启指引上。
+     */
+    if (r.requiresRestart) {
+      toast(`已记录授权，但插件代码未加载 —— 需重启`, 'info', 8000);
+      return;
+    }
     toast(`已启用 ${r.pluginId}`, 'ok');
     /**
      * 运行时插件启用后**立刻引导去登录** —— 启用本身不产生可用凭据，
@@ -157,6 +172,22 @@ function openLogin(p: PluginSummary): void {
   loginFor.value = p;
 }
 
+/**
+ * 复制环境变量值。
+ *
+ * `navigator.clipboard` 在非 HTTPS 下可能不可用（本机 127.0.0.1 属安全上下文，
+ * 一般没问题），失败时退化为"选中提示"—— 而不是静默什么都不发生，
+ * 那会让人反复点按钮。
+ */
+async function copyEnv(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制', 'ok');
+  } catch {
+    toast('复制失败，请手动选中', 'info');
+  }
+}
+
 /** 登录抽屉里状态变了（登录成功/登出）→ 刷新列表上的标签 */
 async function onLoginChanged(): Promise<void> {
   await load();
@@ -197,6 +228,21 @@ async function onLoginChanged(): Promise<void> {
         {{ enableResult.pluginId }} · {{ enableResult.protocol }} ·
         可用模型 {{ enableResult.modelsAvailable.length }} 个
       </p>
+
+      <!--
+        代码未加载：这是最关键的一种状态。
+        接口成功 ≠ 能用，必须给出可照抄的下一步，而不是只说"需要重启"。
+      -->
+      <div v-if="enableResult.requiresRestart" class="warn-box">
+        <p><strong>授权已记录，但插件代码还没加载</strong> —— 现在登录会失败。</p>
+        <p class="card__hint">{{ enableResult.note }}</p>
+        <p v-if="enableResult.requiredEnv" class="env-row">
+          <code class="env">{{ enableResult.requiredEnv }}</code>
+          <AppButton variant="subtle" @click="copyEnv(enableResult.requiredEnv)">复制</AppButton>
+        </p>
+        <p class="card__hint">改完环境变量后<strong>重启服务</strong>，再回到本页登录。</p>
+      </div>
+
       <p class="card__hint">{{ enableResult.nextStep }} —— 需要到「智能路由」手工建立别名绑定。</p>
       <div v-if="enableResult.modelsAvailable.length > 0" class="chips">
         <span v-for="m in enableResult.modelsAvailable" :key="m" class="chip mono">{{ m }}</span>
@@ -408,6 +454,15 @@ async function onLoginChanged(): Promise<void> {
 }
 .pill--rt { color: var(--warn); border-color: var(--warn); }
 .err-inline { color: var(--bad); word-break: break-all; }
+.env-row { display: flex; align-items: center; gap: var(--s-4); margin: var(--s-4) 0; flex-wrap: wrap; }
+.env {
+  padding: var(--s-3) var(--s-4); background: var(--elevated);
+  border: 1px solid var(--border-light); border-radius: var(--r-sm);
+  font-family: var(--font); font-size: var(--t-sm); color: var(--neon);
+  word-break: break-all; user-select: all;
+}
+.result .warn-box { margin: var(--s-5) 0; }
+.result .warn-box .card__hint { margin-top: var(--s-3); }
 .grant--code { align-items: flex-start; border-color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, var(--elevated)); }
 .grant--code span { line-height: 1.7; }
 .grant--code strong { color: var(--warn); }

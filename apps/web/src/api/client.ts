@@ -469,7 +469,18 @@ export interface LoginSessionView {
 
 export interface PluginEnableResult {
   pluginId: string;
+  /** 代码是否真的在进程里（运行时插件没配 RUNTIME_PLUGINS 时为 false） */
   enabled: boolean;
+  /** 本次授权是否已记录（运行时插件专用） */
+  acknowledged?: boolean;
+  /** 代码未加载，需改 RUNTIME_PLUGINS 并重启 */
+  requiresRestart?: boolean;
+  nextAction?: 'login_required' | 'restart_required';
+  /** 可直接照抄的环境变量值，如 `RUNTIME_PLUGINS=autoclaw,foo` */
+  requiredEnv?: string;
+  note?: string;
+  loginEndpoint?: string;
+  providers?: string[];
   accountPk: string;
   protocol: string;
   modelsAvailable: string[];

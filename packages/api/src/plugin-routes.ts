@@ -24,10 +24,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { errorBody, ERROR_CODES, type PluginManifest } from '@airouter/contracts';
 import {
-  LoginSessionManager,
   materializePlugin,
   pluginIdFromProviderType,
   pluginProviderType,
+  type LoginSessionManager,
   type PluginRegistry,
   type RuntimePluginRegistry,
 } from '@airouter/plugins';
@@ -39,14 +39,11 @@ import {
   patchSupplier,
 } from '@airouter/admin';
 import {
-  clearPluginCredential,
-  listAllPluginCredentials,
   listAccountKeys,
-  listPluginCredentials,
   setAccountPluginProvider,
-  setPluginCredential,
   type Database,
 } from '@airouter/storage';
+import { registerPluginLoginRoutes } from './plugin-login-routes';
 import { traceIdFor } from './trace';
 
 const P = '/api/v1/admin';
@@ -373,19 +370,61 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
         }
       }
 
+      /**
+       * ── `enabled` 必须反映**代码是否真的在进程里**，不是"接口调成功了" ──
+       *
+       * 运行时插件的启用分两层（见上方注释）：
+       *   ① `acknowledgedCode` —— 本次请求能做到
+       *   ② 代码加载 —— 只能靠 `RUNTIME_PLUGINS` + 重启
+       *
+       * 原先这里恒定返回 `enabled: true`，而没配 `RUNTIME_PLUGINS` 时
+       * `rtEntry.plugin` 仍是 `null`。实测后果：
+       *   POST /plugins/autoclaw/enable → {"enabled": true}
+       *   GET  /plugins                 → enabled: false
+       *   POST /auth/start              → 404 runtime plugin not loaded
+       * 使用者看到"启用成功"，然后登录失败，且不知道差在哪 ——
+       * 而真正要做的事（改配置 + 重启）在界面上一次都没提过。
+       *
+       * 所以这里拆成两个字段：
+       *   `enabled`       = 代码已加载（与列表口径一致，避免两处互相矛盾）
+       *   `acknowledged`  = 本次授权已记录（账户已建好，等代码加载）
+       * 再加 `requiresRestart` 与 `RUNTIME_PLUGINS=<id>` 的具体指引。
+       */
+      const codeLoaded = summary.executionModel === 'runtime'
+        ? rtEntry?.plugin !== null && rtEntry?.plugin !== undefined
+        : true;
+
       return {
         pluginId,
-        enabled: true,
-        accountPk,
-        accountKind: summary.executionModel,
-        /* 运行时插件还要走登录；声明式插件在启用时就已读到 token */
+        enabled: codeLoaded,
         ...(summary.executionModel === 'runtime'
           ? {
-              nextAction: 'login_required',
-              loginEndpoint: `/api/v1/admin/plugins/${pluginId}/auth/start`,
+              acknowledged: true,
+              /**
+               * 没加载时必须把"下一步动作"写成可照抄的形式。
+               * 只说"需要重启"仍会让人去猜变量名和格式。
+               */
+              ...(codeLoaded
+                ? {}
+                : {
+                    requiresRestart: true,
+                    nextAction: 'restart_required',
+                    requiredEnv: `RUNTIME_PLUGINS=${runtimeEnvWith(pluginId)}`,
+                    note:
+                      'account created and code execution acknowledged, but the plugin code is NOT loaded yet — '
+                      + `add \`${pluginId}\` to RUNTIME_PLUGINS and restart. Until then every request will report not_logged_in.`,
+                  }),
+              ...(codeLoaded
+                ? {
+                    nextAction: 'login_required',
+                    loginEndpoint: `/api/v1/admin/plugins/${pluginId}/auth/start`,
+                  }
+                : {}),
               providers: summary.providers,
             }
           : {}),
+        accountPk,
+        accountKind: summary.executionModel,
         protocol: m.protocol,
         /**
          * 明确告诉调用方"模型还没被绑定"。
@@ -476,253 +515,28 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
     })
   );
 
-  /* ══════════════════════════════════════════════════════════
-   * 运行时插件 · 登录（D-31）
-   *
-   * 这一段解决的是"插件装上、启用、但用不了"——因为 OAuth 凭据还没拿到。
-   * 声明式插件是"读本机已有的 token"，运行时插件是"现场走一遍登录"，
-   * 后者必须有端点驱动，否则只能靠脚本。
-   * ══════════════════════════════════════════════════════════ */
+  registerPluginLoginRoutes(app, {
+    database: db,
+    ...(opts.runtimeRegistry ? { runtimeRegistry: opts.runtimeRegistry } : {}),
+    ...(opts.loginSessions ? { loginSessions: opts.loginSessions } : {}),
+    guard,
+  });
+}
 
-  const runtime = opts.runtimeRegistry;
-  const sessions = opts.loginSessions ?? new LoginSessionManager();
-
-  const noRuntime = (req: FastifyRequest, reply: FastifyReply) =>
-    reply.code(503).send(errorBody(
-      ERROR_CODES.STORAGE_UNAVAILABLE,
-      'runtime plugin support is not wired in this build',
-      traceIdFor(req),
-    ));
-
-  /**
-   * 某插件的登录方式与当前凭据状态。
-   *
-   * 一次返回"能怎么登"和"现在是什么状态"：分成两个端点会让前端
-   * 必须串行请求，且登录成功后要记得再查一次状态 —— 而漏查的表现是
-   * "登录成功了页面还显示未登录"。
-   */
-  app.get<{ Params: { id: string } }>(`${P}/plugins/:id/auth`, (req, reply) =>
-    guard(req, reply, async () => {
-      if (!runtime) return noRuntime(req, reply);
-      const pluginId = req.params.id;
-      const entry = runtime.get(pluginId);
-      if (!entry) {
-        return reply.code(404).send(
-          errorBody(ERROR_CODES.NOT_FOUND, 'runtime plugin not found', traceIdFor(req)),
-        );
-      }
-
-      const creds = await listPluginCredentials(db, pluginId);
-
-      /**
-       * 插件代码没加载成功时，仍然把**声明**的登录方式返回出去 ——
-       * 让使用者能看到"这个插件本来会要求手机号"，同时带上加载错误。
-       * 只回错误码会让"为什么登录按钮是灰的"无从判断。
-       */
-      if (!entry.plugin) {
-        return {
-          pluginId,
-          loaded: false,
-          loadError: entry.error,
-          declaredProviders: entry.providers,
-          methods: [],
-          credentials: creds,
-        };
-      }
-
-      const methods = entry.providers.map((provider) => ({
-        provider,
-        methods: LoginSessionManager.methodsOf(entry.plugin!, provider).map((m, i) => ({
-          index: i,
-          label: m.label ?? `method #${i}`,
-          type: m.type ?? 'oauth',
-          prompts: m.prompts ?? [],
-        })),
-      }));
-
-      return {
-        pluginId,
-        loaded: true,
-        loadError: null,
-        declaredProviders: entry.providers,
-        methods,
-        /**
-         * 只回摘要（hasAccess / expiresAt / accountId），**不含 token**。
-         * 这是这个端点唯一需要被反复确认的一点：一旦回显明文，
-         * token 就会出现在浏览器、日志、Network 面板里。
-         */
-        credentials: creds,
-      };
-    })
-  );
-
-  /**
-   * 发起登录。
-   *
-   * 返回 `sessionId` 后由前端轮询 `GET /plugins/:id/auth/sessions/:sid`：
-   * 手机验证码流程要等用户输码，OAuth 流程要等浏览器回跳，
-   * 两者都不是一次请求能完成的。
-   */
-  app.post<{
-    Params: { id: string };
-    Body: { provider?: string; methodIndex?: number; inputs?: Record<string, unknown> };
-  }>(`${P}/plugins/:id/auth/start`, (req, reply) =>
-    guard(req, reply, async () => {
-      if (!runtime) return noRuntime(req, reply);
-      const pluginId = req.params.id;
-      const entry = runtime.get(pluginId);
-      if (!entry || !entry.plugin) {
-        return reply.code(404).send(errorBody(
-          ERROR_CODES.NOT_FOUND,
-          entry ? `runtime plugin not loaded: ${entry.error ?? 'unknown'}` : 'runtime plugin not found',
-          traceIdFor(req),
-        ));
-      }
-
-      const provider = req.body?.provider ?? entry.providers[0];
-      if (!provider) {
-        return reply.code(400).send(errorBody(
-          ERROR_CODES.INVALID_REQUEST, 'plugin declares no provider', traceIdFor(req),
-        ));
-      }
-      /**
-       * provider 必须是清单声明过的。
-       * 不校验会让调用方用任意字符串去碰插件的 auth.provider 匹配，
-       * 匹配不上时的报错是"login method not available"，与"这个插件
-       * 根本不支持该 provider"完全是两件事。
-       */
-      if (!entry.providers.includes(provider)) {
-        return reply.code(400).send(errorBody(
-          ERROR_CODES.INVALID_REQUEST,
-          `provider "${provider}" is not declared by this plugin`,
-          traceIdFor(req),
-          { declaredProviders: entry.providers },
-        ));
-      }
-
-      const started = await sessions.start(
-        entry.plugin,
-        provider,
-        req.body?.methodIndex ?? 0,
-        req.body?.inputs ?? {},
-      );
-
-      if (!started.ok) {
-        /**
-         * 插件用 throw 表达输入错误（"请输入 11 位手机号"）。
-         * 映射成 **400 + 插件原文**，不是 500。
-         *
-         * 这条如果用通用错误处理器兜底，使用者只会看到 "internal error"，
-         * 而真实原因就在抛出的消息里 —— 白白多排查一轮。
-         */
-        return reply.code(400).send(errorBody(
-          ERROR_CODES.INVALID_REQUEST, started.reason, traceIdFor(req),
-        ));
-      }
-
-      return started.view;
-    })
-  );
-
-  /** 轮询登录会话状态。成功时**顺手落库**，让凭据尽早可用 */
-  app.get<{ Params: { id: string; sid: string } }>(
-    `${P}/plugins/:id/auth/sessions/:sid`,
-    (req, reply) => guard(req, reply, async () => {
-      if (!runtime) return noRuntime(req, reply);
-      const view = sessions.get(req.params.sid);
-      if (!view) {
-        return reply.code(404).send(
-          errorBody(ERROR_CODES.NOT_FOUND, 'login session not found or already cleaned up', traceIdFor(req)),
-        );
-      }
-      if (view.pluginId !== req.params.id) {
-        /* 会话与路径插件不符 → 当作不存在，不泄漏"这个 sid 属于别的插件" */
-        return reply.code(404).send(
-          errorBody(ERROR_CODES.NOT_FOUND, 'login session not found', traceIdFor(req)),
-        );
-      }
-
-      if (view.state === 'success') {
-        const auth = sessions.consumeAuth(req.params.sid);
-        if (auth) await persistLoginAuth(db, view.pluginId, view.provider, auth);
-        /**
-         * `consumeAuth` 取走凭据后会话里不再有 token，
-         * 后续轮询仍能读到 success（前端不必在成功瞬间停止轮询），
-         * 但拿不到第二次明文。
-         */
-      }
-
-      return view;
-    })
-  );
-
-  /** 提交验证码（`code` 型流程） */
-  app.post<{ Params: { id: string; sid: string }; Body: { code?: string } }>(
-    `${P}/plugins/:id/auth/sessions/:sid/code`,
-    (req, reply) => guard(req, reply, async () => {
-      if (!runtime) return noRuntime(req, reply);
-      const code = String(req.body?.code ?? '').trim();
-      if (!code) {
-        return reply.code(400).send(
-          errorBody(ERROR_CODES.INVALID_REQUEST, '`code` is required', traceIdFor(req)),
-        );
-      }
-
-      const result = await sessions.submitCode(req.params.sid, code);
-      if (!result.ok && !result.view) {
-        return reply.code(404).send(
-          errorBody(ERROR_CODES.NOT_FOUND, result.reason, traceIdFor(req)),
-        );
-      }
-
-      const view = result.view!;
-      if (view.state === 'success') {
-        const auth = sessions.consumeAuth(req.params.sid);
-        if (auth) await persistLoginAuth(db, view.pluginId, view.provider, auth);
-      }
-      return view;
-    })
-  );
-
-  /**
-   * 登出（清掉凭据）。
-   *
-   * 只删凭据、**不动账户与绑定**：账户还在，别名还指着它，
-   * 只是没有 token 可用 → 候选会被跳过并如实报 `not_logged_in`。
-   * 反过来（顺手删账户）会级联删掉绑定，重新登录后要重建路由，
-   * 那是把"暂时不可用"升级成"配置丢失"。
-   */
-  app.delete<{ Params: { id: string }; Querystring: { provider?: string } }>(
-    `${P}/plugins/:id/auth`,
-    (req, reply) => guard(req, reply, async () => {
-      if (!runtime) return noRuntime(req, reply);
-      const pluginId = req.params.id;
-      const entry = runtime.get(pluginId);
-      if (!entry) {
-        return reply.code(404).send(
-          errorBody(ERROR_CODES.NOT_FOUND, 'runtime plugin not found', traceIdFor(req)),
-        );
-      }
-
-      const provider = req.query.provider;
-      if (provider) {
-        const n = await clearPluginCredential(db, pluginId, provider);
-        return { pluginId, provider, cleared: n };
-      }
-
-      /* 不指定 provider 时清掉该插件的全部 —— 登出通常是"这个插件别用了" */
-      let cleared = 0;
-      for (const p of entry.providers) {
-        cleared += await clearPluginCredential(db, pluginId, p);
-      }
-      return { pluginId, provider: null, cleared };
-    })
-  );
-
-  /** 当前全部运行时插件的凭据状态（总览页用，不含 token） */
-  app.get(`${P}/plugin-credentials`, (req, reply) =>
-    guard(req, reply, async () => ({ data: await listAllPluginCredentials(db) }))
-  );
+/**
+ * 把 `id` 加进当前 `RUNTIME_PLUGINS`，返回可直接照抄的完整值。
+ *
+ * 为什么返回整个变量值而不是只返回 id：使用者要改的是**环境变量**，
+ * 而它可能是逗号分隔的一串。只给 id 的话得自己拼、自己判断要不要加逗号，
+ * 而这正是最容易出现 `autoclaw,,workbuddy` 或漏掉旧值的地方。
+ *
+ * 顺序保留已有项（人写的顺序通常有意义），新 id 追加到末尾。
+ */
+function runtimeEnvWith(id: string): string {
+  const raw = process.env.RUNTIME_PLUGINS ?? '';
+  const ids = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!ids.includes(id)) ids.push(id);
+  return ids.join(',');
 }
 
 /**
@@ -736,33 +550,4 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
 function firstDeclaredHost(manifest: PluginManifest): string | null {
   const host = manifest.permissions.allowedOutboundHosts[0];
   return host ? `https://${host}` : null;
-}
-
-/**
- * 把登录拿到的 auth 落库。
- *
- * `meta` 只保留**插件自己给的**附加字段（`device_id` / `uid` 等），
- * 但要把 access/refresh/expires/accountId 剔掉 —— 它们有专用列，
- * 混进 meta 会产生两份可能不一致的真相。
- */
-async function persistLoginAuth(
-  db: Database,
-  pluginId: string,
-  provider: string,
-  auth: Record<string, unknown>,
-): Promise<void> {
-  const { access, refresh, expires, accountId, email, account_id, uid, type, ...rest } = auth;
-  void email;
-  void account_id;
-  void type;
-
-  await setPluginCredential(db, {
-    pluginId,
-    provider,
-    accessToken: String(access ?? ''),
-    refreshToken: (refresh as string | undefined) ?? null,
-    expiresAt: typeof expires === 'number' ? expires : null,
-    accountId: (accountId as string | undefined) ?? (uid as string | undefined) ?? null,
-    meta: Object.keys(rest).length > 0 ? rest : null,
-  });
 }

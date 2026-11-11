@@ -1,0 +1,325 @@
+/**
+ * 运行时插件 · 登录端点（D-31）。
+ *
+ * ── 为什么单独一个文件 ──
+ * 这一段解决的是"插件装上、启用、但用不了" —— 因为 OAuth 凭据还没拿到。
+ * 声明式插件是"读本机已有的 token"，运行时插件是"现场走一遍登录"，
+ * 后者必须有端点驱动，否则只能靠脚本 curl。
+ *
+ * 从 `plugin-routes.ts` 拆出来有两个原因：
+ *  ① 那个文件已经贴着 800 行门禁（加几个字段就超），
+ *     而这段和"启用/停用/账户"是**不同的关注点**，本就该分开；
+ *  ② 登录相关的端点数量（5 个）与启用相关（3 个）相当，
+ *     混在一起会让"改了登录要连带读一遍启用逻辑"。
+ *
+ * ── 一条贯穿始终的约束：token 永不出现在响应里 ──
+ * 所有端点只回摘要（hasAccess / expiresAt / accountId）。
+ * 一旦某个端点回显明文，token 就会出现在浏览器、日志、Network 面板里，
+ * 而且它是"看起来正常"的那种泄漏 —— 功能照样能用，没人会察觉。
+ */
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { errorBody, ERROR_CODES } from '@airouter/contracts';
+import { LoginSessionManager, type RuntimePluginRegistry } from '@airouter/plugins';
+import {
+  clearPluginCredential,
+  listAllPluginCredentials,
+  listPluginCredentials,
+  setPluginCredential,
+  type Database,
+} from '@airouter/storage';
+import { traceIdFor } from './trace';
+
+/** 管理面前缀（与 plugin-routes.ts 保持一致） */
+const P = '/api/v1/admin';
+
+export interface PluginLoginRoutesOptions {
+  database: Database;
+  /**
+   * 运行时插件注册表。不传时登录端点一律返回 503
+   * `runtime_plugins_unavailable` —— 明确说"这个能力没装配"，
+   * 而不是 404 让人以为路由写错了。
+   */
+  runtimeRegistry?: RuntimePluginRegistry;
+  /** 登录会话管理器（进程内）；不传则每进程一个 */
+  loginSessions?: LoginSessionManager;
+  /**
+   * 统一错误包装器，由 `plugin-routes.ts` 传入。
+   *
+   * 复用而不是各写一份：两份实现的差异会表现为"某些端点的异常
+   * 回 traceId、另一些不回"，而排障时 traceId 恰恰是最先要找的东西。
+   */
+  guard: <T>(req: FastifyRequest, reply: FastifyReply, run: () => Promise<T>) => Promise<T | void>;
+}
+
+export function registerPluginLoginRoutes(
+  app: FastifyInstance,
+  opts: PluginLoginRoutesOptions,
+): LoginSessionManager {
+  const { database: db, guard } = opts;
+  const runtime = opts.runtimeRegistry;
+  const sessions = opts.loginSessions ?? new LoginSessionManager();
+
+  const noRuntime = (req: FastifyRequest, reply: FastifyReply) =>
+    reply.code(503).send(errorBody(
+      ERROR_CODES.STORAGE_UNAVAILABLE,
+      'runtime plugin support is not wired in this build',
+      traceIdFor(req),
+    ));
+
+  /**
+   * 某插件的登录方式与当前凭据状态。
+   *
+   * 一次返回"能怎么登"和"现在是什么状态"：分成两个端点会让前端
+   * 必须串行请求，且登录成功后要记得再查一次状态 —— 而漏查的表现是
+   * "登录成功了页面还显示未登录"。
+   */
+  app.get<{ Params: { id: string } }>(`${P}/plugins/:id/auth`, (req, reply) =>
+    guard(req, reply, async () => {
+      if (!runtime) return noRuntime(req, reply);
+      const pluginId = req.params.id;
+      const entry = runtime.get(pluginId);
+      if (!entry) {
+        return reply.code(404).send(
+          errorBody(ERROR_CODES.NOT_FOUND, 'runtime plugin not found', traceIdFor(req)),
+        );
+      }
+
+      const creds = await listPluginCredentials(db, pluginId);
+
+      /**
+       * 插件代码没加载成功时，仍然把**声明**的登录方式返回出去 ——
+       * 让使用者能看到"这个插件本来会要求手机号"，同时带上加载错误。
+       * 只回错误码会让"为什么登录按钮是灰的"无从判断。
+       */
+      if (!entry.plugin) {
+        return {
+          pluginId,
+          loaded: false,
+          loadError: entry.error,
+          declaredProviders: entry.providers,
+          methods: [],
+          credentials: creds,
+        };
+      }
+
+      const methods = entry.providers.map((provider) => ({
+        provider,
+        methods: LoginSessionManager.methodsOf(entry.plugin!, provider).map((m, i) => ({
+          index: i,
+          label: m.label ?? `method #${i}`,
+          type: m.type ?? 'oauth',
+          prompts: m.prompts ?? [],
+        })),
+      }));
+
+      return {
+        pluginId,
+        loaded: true,
+        loadError: null,
+        declaredProviders: entry.providers,
+        methods,
+        /** 只回摘要，**不含 token**（本文件头注释已说明理由） */
+        credentials: creds,
+      };
+    })
+  );
+
+  /**
+   * 发起登录。
+   *
+   * 返回 `sessionId` 后由前端轮询 `GET /plugins/:id/auth/sessions/:sid`：
+   * 手机验证码流程要等用户输码，OAuth 流程要等浏览器回跳，
+   * 两者都不是一次请求能完成的。
+   */
+  app.post<{
+    Params: { id: string };
+    Body: { provider?: string; methodIndex?: number; inputs?: Record<string, unknown> };
+  }>(`${P}/plugins/:id/auth/start`, (req, reply) =>
+    guard(req, reply, async () => {
+      if (!runtime) return noRuntime(req, reply);
+      const pluginId = req.params.id;
+      const entry = runtime.get(pluginId);
+      if (!entry || !entry.plugin) {
+        return reply.code(404).send(errorBody(
+          ERROR_CODES.NOT_FOUND,
+          entry ? `runtime plugin not loaded: ${entry.error ?? 'unknown'}` : 'runtime plugin not found',
+          traceIdFor(req),
+        ));
+      }
+
+      const provider = req.body?.provider ?? entry.providers[0];
+      if (!provider) {
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST, 'plugin declares no provider', traceIdFor(req),
+        ));
+      }
+      /**
+       * provider 必须是清单声明过的。
+       * 不校验会让调用方用任意字符串去碰插件的 auth.provider 匹配，
+       * 匹配不上时的报错是"login method not available"，与"这个插件
+       * 根本不支持该 provider"完全是两件事。
+       */
+      if (!entry.providers.includes(provider)) {
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST,
+          `provider "${provider}" is not declared by this plugin`,
+          traceIdFor(req),
+          { declaredProviders: entry.providers },
+        ));
+      }
+
+      const started = await sessions.start(
+        entry.plugin,
+        provider,
+        req.body?.methodIndex ?? 0,
+        req.body?.inputs ?? {},
+      );
+
+      if (!started.ok) {
+        /**
+         * 插件用 throw 表达输入错误（"请输入 11 位手机号"）。
+         * 映射成 **400 + 插件原文**，不是 500。
+         *
+         * 这条如果用通用错误处理器兜底，使用者只会看到 "internal error"，
+         * 而真实原因就在抛出的消息里 —— 白白多排查一轮。
+         */
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST, started.reason, traceIdFor(req),
+        ));
+      }
+
+      return started.view;
+    })
+  );
+
+  /** 轮询登录会话状态。成功时**顺手落库**，让凭据尽早可用 */
+  app.get<{ Params: { id: string; sid: string } }>(
+    `${P}/plugins/:id/auth/sessions/:sid`,
+    (req, reply) => guard(req, reply, async () => {
+      if (!runtime) return noRuntime(req, reply);
+      const view = sessions.get(req.params.sid);
+      if (!view) {
+        return reply.code(404).send(
+          errorBody(ERROR_CODES.NOT_FOUND, 'login session not found or already cleaned up', traceIdFor(req)),
+        );
+      }
+      if (view.pluginId !== req.params.id) {
+        /* 会话与路径插件不符 → 当作不存在，不泄漏"这个 sid 属于别的插件" */
+        return reply.code(404).send(
+          errorBody(ERROR_CODES.NOT_FOUND, 'login session not found', traceIdFor(req)),
+        );
+      }
+
+      if (view.state === 'success') {
+        const auth = sessions.consumeAuth(req.params.sid);
+        if (auth) await persistLoginAuth(db, view.pluginId, view.provider, auth);
+        /**
+         * `consumeAuth` 取走凭据后会话里不再有 token，
+         * 后续轮询仍能读到 success（前端不必在成功瞬间停止轮询），
+         * 但拿不到第二次明文。
+         */
+      }
+
+      return view;
+    })
+  );
+
+  /** 提交验证码（`code` 型流程） */
+  app.post<{ Params: { id: string; sid: string }; Body: { code?: string } }>(
+    `${P}/plugins/:id/auth/sessions/:sid/code`,
+    (req, reply) => guard(req, reply, async () => {
+      if (!runtime) return noRuntime(req, reply);
+      const code = String(req.body?.code ?? '').trim();
+      if (!code) {
+        return reply.code(400).send(
+          errorBody(ERROR_CODES.INVALID_REQUEST, '`code` is required', traceIdFor(req)),
+        );
+      }
+
+      const result = await sessions.submitCode(req.params.sid, code);
+      if (!result.ok && !result.view) {
+        return reply.code(404).send(
+          errorBody(ERROR_CODES.NOT_FOUND, result.reason, traceIdFor(req)),
+        );
+      }
+
+      const view = result.view!;
+      if (view.state === 'success') {
+        const auth = sessions.consumeAuth(req.params.sid);
+        if (auth) await persistLoginAuth(db, view.pluginId, view.provider, auth);
+      }
+      return view;
+    })
+  );
+
+  /**
+   * 登出（清掉凭据）。
+   *
+   * 只删凭据、**不动账户与绑定**：账户还在，别名还指着它，
+   * 只是没有 token 可用 → 候选会被跳过并如实报 `not_logged_in`。
+   * 反过来（顺手删账户）会级联删掉绑定，重新登录后要重建路由，
+   * 那是把"暂时不可用"升级成"配置丢失"。
+   */
+  app.delete<{ Params: { id: string }; Querystring: { provider?: string } }>(
+    `${P}/plugins/:id/auth`,
+    (req, reply) => guard(req, reply, async () => {
+      if (!runtime) return noRuntime(req, reply);
+      const pluginId = req.params.id;
+      const entry = runtime.get(pluginId);
+      if (!entry) {
+        return reply.code(404).send(
+          errorBody(ERROR_CODES.NOT_FOUND, 'runtime plugin not found', traceIdFor(req)),
+        );
+      }
+
+      const provider = req.query.provider;
+      if (provider) {
+        const n = await clearPluginCredential(db, pluginId, provider);
+        return { pluginId, provider, cleared: n };
+      }
+
+      /* 不指定 provider 时清掉该插件的全部 —— 登出通常是"这个插件别用了" */
+      let cleared = 0;
+      for (const p of entry.providers) {
+        cleared += await clearPluginCredential(db, pluginId, p);
+      }
+      return { pluginId, provider: null, cleared };
+    })
+  );
+
+  /** 当前全部运行时插件的凭据状态（总览页用，不含 token） */
+  app.get(`${P}/plugin-credentials`, (req, reply) =>
+    guard(req, reply, async () => ({ data: await listAllPluginCredentials(db) }))
+  );
+
+  return sessions;
+}
+
+/**
+ * 把登录拿到的 auth 落库。
+ *
+ * `meta` 只保留**插件自己给的**附加字段（`device_id` / `uid` 等），
+ * 但要把 access/refresh/expires/accountId 剔掉 —— 它们有专用列，
+ * 混进 meta 会产生两份可能不一致的真相。
+ */
+export async function persistLoginAuth(
+  db: Database,
+  pluginId: string,
+  provider: string,
+  auth: Record<string, unknown>,
+): Promise<void> {
+  const { access, refresh, expires, accountId, email, account_id, uid, type, ...rest } = auth;
+  void email;
+  void account_id;
+  void type;
+
+  await setPluginCredential(db, {
+    pluginId,
+    provider,
+    accessToken: String(access ?? ''),
+    refreshToken: (refresh as string | undefined) ?? null,
+    expiresAt: typeof expires === 'number' ? expires : null,
+    accountId: (accountId as string | undefined) ?? (uid as string | undefined) ?? null,
+    meta: Object.keys(rest).length > 0 ? rest : null,
+  });
+}

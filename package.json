@@ -23,6 +23,7 @@
     "db:check": "drizzle-kit check",
     "audit:high": "pnpm audit --audit-level high",
     "check:design": "node scripts/verify/design-system-audit.cjs",
+    "plugin:install": "tsx scripts/plugin-install.ts",
     "check:clone": "node scripts/verify/clone-check.cjs",
     "check:interaction": "node scripts/verify/interaction-check.cjs",
     "check:proto": "node scripts/verify/design-system-audit.cjs && node scripts/verify/clone-check.cjs && node scripts/verify/interaction-check.cjs",
