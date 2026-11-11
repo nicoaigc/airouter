@@ -1,0 +1,201 @@
+classDiagram
+  direction LR
+
+  %% ─────────────────────────────────────────────
+  %% 静态扫描（B 点：从 scripts/ 下沉到 @airouter/plugins）
+  %% 入参出参全为纯值类型 —— 类型层面就不存在 import 插件的可能
+  %% ─────────────────────────────────────────────
+  %% 外部依赖（@airouter/contracts，不复制实现）
+  class PluginManifest {
+    <<external>>
+    +string id
+    +string version
+    +PluginPermissions permissions
+    +RuntimeConfig runtime
+    +SubscriptionConfig subscription
+  }
+
+  class PluginSourceFacts {
+    <<value object>>
+    +number bytes
+    +string sha256
+    +string[] providers
+    +string[] hosts
+    +string[] cdnHosts
+    +string[] exportedNames
+    +string[] declaredProviderIds
+    +string[] warnings
+  }
+
+  %% packages/plugins/src/plugin-source-scan.ts
+  class PluginSourceScan {
+    <<module>>
+    +scanPluginSource(source) PluginSourceFacts
+    +scanPluginFile(path) PluginSourceFacts
+    +providerIdFromExportName(name) string|null
+    +buildRuntimeManifest(input) PluginManifest
+    +assertPluginId(id) IdCheck
+    +PLUGIN_ID_RE RegExp
+    +RESERVED_PLUGIN_IDS ReadonlySet
+  }
+
+  %% ─────────────────────────────────────────────
+  %% 授权求解（A 点：DB 覆盖 env，唯一语义来源）
+  %% ─────────────────────────────────────────────
+  class PluginRegistryRow {
+    +string pluginId
+    +string version
+    +Record permissions
+    +boolean enabled
+    +string|null fingerprint
+    +Date|null enabledAt
+  }
+
+  class EnabledResolution {
+    <<value object>>
+    +Set~string~ enabled
+    +string[] backfill
+    +string[] shadowed
+  }
+
+  %% packages/storage/src/plugin-registry-repo.ts
+  class PluginRegistryRepo {
+    <<module>>
+    +resolveEnabledPluginIds(db, envIds) EnabledResolution
+    +backfillPluginRegistry(db, rows) number
+    +upsertPluginRegistry(db, row) void
+    +deletePluginRegistry(db, pluginId) number
+    +listPluginRegistry(db) PluginRegistryRow[]
+  }
+
+  %% ─────────────────────────────────────────────
+  %% 运行时注册表（E1：卸载不摘实例，改打标记）
+  %% ─────────────────────────────────────────────
+  class RuntimePluginEntry {
+    +string id
+    +PluginManifest manifest
+    +LoadedRuntimePlugin|null plugin
+    +string|null error
+    +string[] providers
+    +Date|null uninstalledAt
+  }
+
+  class RuntimePluginRegistry {
+    -Map~string,RuntimePluginEntry~ entries
+    +set(entry) void
+    +get(id) RuntimePluginEntry|null
+    +loadedPlugin(id) LoadedRuntimePlugin|null
+    +findByProvider(provider) EntryPluginPair
+    +all() RuntimePluginEntry[]
+    +countLoaded() number
+    +markUninstalled(id) void
+    +presentIds() Set~string~
+  }
+
+  %% ─────────────────────────────────────────────
+  %% 落盘（E4：正则 + resolve 后比对，双保险）
+  %% ─────────────────────────────────────────────
+  %% packages/api/src/plugin-disk.ts
+  class PluginDisk {
+    <<module>>
+    +assertSafePluginDir(root, id) Result
+    +readExistingManifest(root, id) ExistingManifest|null
+    +writeStaged(root, id, entry, manifest) void
+    +removePluginDir(root, id) void
+    +listInstalledIds(root) string[]
+  }
+
+  %% ─────────────────────────────────────────────
+  %% 路由层
+  %% ─────────────────────────────────────────────
+  %% packages/api/src/plugin-install-routes.ts
+  class InstallRoutes {
+    <<module>>
+    +preview(req, reply)
+    +commit(req, reply)
+    +uninstall(req, reply)
+    -validatePayload(body) PayloadCheck
+    -diffHosts(oldHosts, newHosts) HostDiff
+  }
+
+  %% packages/api/src/plugin-routes.ts
+  class PluginRoutes {
+    <<module>>
+    +registerPluginRoutes(app, opts)
+    -listWithState(db, registry, runtime) PluginSummary[]
+    -enableWritesRegistry(db, pluginId, manifest) void
+  }
+
+  class PluginState {
+    <<enumeration>>
+    installed_disabled
+    awaiting_restart
+    loaded_no_credential
+    ready
+    load_failed
+    stopped_code_resident
+  }
+
+  class PluginSummary {
+    +string id
+    +string version
+    +boolean enabled
+    +boolean authorized
+    +boolean present
+    +boolean codeLoaded
+    +boolean codeResident
+    +boolean credentialsPresent
+    +boolean manifestModified
+    +PluginState state
+    +string[] providers
+    +string|null pinnedSha256
+    +string|null originalFilename
+    +string|null loadError
+  }
+
+  %% ─────────────────────────────────────────────
+  %% 前端（显示口径的唯一来源）
+  %% ─────────────────────────────────────────────
+  %% apps/web/src/plugin-status.ts
+  class PluginStatusMap {
+    <<module>>
+    +statusOf(summary) StatusView
+    +labelOf(state) string
+    +toneOf(state) Tone
+    +primaryActionOf(state) string
+  }
+
+  class PluginInstallDrawer {
+    <<component>>
+    +preview() void
+    +commit() void
+    +setManualProviders(text) void
+  }
+
+  class PluginUninstallDialog {
+    <<component>>
+    +confirm() void
+    +requiresRestartAck boolean
+  }
+
+  %% ─────────────────────────────────────────────
+  %% 关系
+  %% ─────────────────────────────────────────────
+  PluginSourceScan ..> PluginSourceFacts : 产出
+  PluginSourceScan ..> PluginManifest : 构建 runtime 清单
+  PluginRegistryRepo ..> PluginRegistryRow : 读写
+  PluginRegistryRepo ..> EnabledResolution : 求解结果
+  PluginRegistryRepo ..> PluginSourceFacts : fingerprint 取自 sha256 前 16 位
+  InstallRoutes ..> PluginSourceScan : scanPluginSource（preview 与 commit 各一次）
+  InstallRoutes ..> PluginDisk : 落盘 / 删除 / 只读清单
+  InstallRoutes ..> PluginRegistryRepo : upsert / delete
+  InstallRoutes ..> RuntimePluginRegistry : markUninstalled / get
+  PluginRoutes ..> RuntimePluginRegistry : all / get
+  PluginRoutes ..> PluginRegistryRepo : list / upsert / delete
+  PluginRoutes ..> PluginSummary : 合并两类注册表并计算 state
+  PluginSummary ..> PluginState : state 字段
+  PluginStatusMap ..> PluginSummary : 只读消费
+  PluginInstallDrawer ..> InstallRoutes : preview / commit
+  PluginUninstallDialog ..> InstallRoutes : DELETE
+  RuntimePluginRegistry o-- RuntimePluginEntry
+  RuntimePluginEntry ..> PluginState : uninstalledAt 参与判定

@@ -124,7 +124,15 @@ describe('E3. 启用返回值必须反映"代码是否真在进程里"', () => {
       expect(body.nextAction).toBe('restart_required');
       /* 必须给出可照抄的完整变量值，而不是只说"去配一下" */
       expect(body.requiredEnv).toMatch(/^RUNTIME_PLUGINS=.*demo-runtime/);
-      expect(body.note).toContain('not_logged_in');
+      /**
+       * `note` 已改成中文（面向使用者的文案必须是中文），且不再把
+       * `RUNTIME_PLUGINS` 说成"必须做"——授权源迁到数据库后（REQ-10），
+       * 改环境变量对加载决策毫无作用。所以这里断言的是"说清了现在登录会失败"
+       * 与"重启才加载"，而不是某句具体英文。
+       */
+      expect(body.note).toContain('登录会失败');
+      expect(body.note).toContain('重启');
+      expect(body.requiredEnvOptional).toBe(true);
 
       /* 列表口径与 enable 口径必须一致 */
       const list = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
@@ -318,7 +326,8 @@ describe('E2. 管理面可见性：运行时插件必须出现在列表里', () 
       expect(body.enabled).toBe(false);
       expect(body.accountDisabled).toBe(true);
       expect(body.requiresRestart).toBe(true);
-      expect(body.note).toContain('restart');
+      /* 文案已中文化（面向使用者必须是中文），语义不变：撤销要重启 */
+      expect(body.note).toContain('重启');
     } finally {
       loginSessions.dispose();
       await app.close();

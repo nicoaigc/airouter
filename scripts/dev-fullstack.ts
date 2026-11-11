@@ -111,8 +111,12 @@ const app = await buildApp({
   retention: retentionPolicy,
   /* 与 server.ts 同源：本地跑也要能验证 ROUTE_STRATEGY 是否真的生效 */
   strategy: config.routeStrategy,
-  /* 运行时插件：只有列在这里的才会被 import（默认空 = 不执行任何第三方代码） */
-  enabledRuntimePlugins: new Set(config.enabledRuntimePlugins),
+  /*
+   * 运行时插件（REQ-10）：授权源以数据库为准，RUNTIME_PLUGINS 降级为兼容层。
+   * 传数组而不是 Set，让 buildApp 走"DB 覆盖 env"的求解 ——
+   * 传 Set 是"显式覆写"，会让界面上刚点过的停用在重启后被 env 顶回来。
+   */
+  runtimePluginEnvIds: config.enabledRuntimePlugins,
   /* 体上限同源：否则本地 413 而生产正常（或反之），排查方向会被带偏 */
   bodyLimit: config.bodyLimitBytes,
 });

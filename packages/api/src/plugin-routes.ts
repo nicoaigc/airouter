@@ -40,13 +40,24 @@ import {
 } from '@airouter/admin';
 import {
   listAccountKeys,
+  listPluginRegistry,
   setAccountPluginProvider,
+  upsertPluginRegistry,
   type Database,
 } from '@airouter/storage';
 import { registerPluginLoginRoutes } from './plugin-login-routes';
+import { registerPluginInstallRoutes } from './plugin-install-routes';
+import { buildPluginListView, type PluginState } from './plugin-summary';
 import { traceIdFor } from './trace';
 
 const P = '/api/v1/admin';
+
+/**
+ * 四维状态的类型与判定在 `plugin-summary.ts`。这里只 re-export 一次，
+ * 因为 `PluginState` 是 `GET /plugins` 的契约字段，调用方（测试、前端）
+ * 从 api 包里取它比深挖子模块更自然。
+ */
+export type { PluginState };
 
 export interface PluginRoutesOptions {
   database: Database;
@@ -61,6 +72,14 @@ export interface PluginRoutesOptions {
   loginSessions?: LoginSessionManager;
   /** 测试注入：插件要读的 home 目录 */
   homeDir?: string;
+  /**
+   * 插件根目录（安装/卸载落盘位置）。
+   *
+   * 必须与 `buildApp` 传给 `loadRuntimePluginsFromDir` 的是**同一个值** ——
+   * 不一致的后果是"界面装到 A 目录、启动从 B 目录加载"，表现为
+   * "装好了、重启了、还是没出现"，而两处代码各自看起来都对。
+   */
+  pluginDir?: string;
 }
 
 export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOptions): void {
@@ -84,47 +103,14 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
   /**
    * 列表：清单、启用状态、权限，**绝不返回凭据**（FR-23）。
    *
-   * ── 必须把两类插件合并返回 ──
-   * 声明式在 `registry`，运行时在 `runtimeRegistry`，两者是**不同的注册表**
-   * （目录层级、生命周期、风险等级都不同）。只返回 `registry.summaries()`
-   * 的后果是：运行时插件（如 autoclaw）代码已加载、登录端点也能用，
-   * 但**列表里根本看不到它** —— 使用者在页面上无从启用、无从登录，
-   * 只能靠 curl 摸到那些端点。这属于"能力已实现但不可见"，
-   * 比功能缺失更难自查。
+   * 装配逻辑在 `plugin-summary.ts`（那里是 PRD §3.4 四维状态的唯一来源）。
+   * 这个 handler 只负责守卫与转发 —— 800 行门禁之外，更重要的是
+   * 列表口径这套组合逻辑值得被单独测，而不是每次都要起一个 app 打 HTTP。
    */
   app.get(`${P}/plugins`, (req, reply) =>
-    guard(req, reply, async () => {
-      const declarative = registry.summaries();
-      /**
-       * 运行时插件的 summary 形状与声明式不同源：`enabled` 的语义是
-       * **代码已加载**（不是"清单里勾了勾"），`fingerprint` 恒为 null
-       * （它没有声明式那种清单指纹），哈希以 `pinnedSha256` 单独给出。
-       */
-      const runtimeSummaries = (opts.runtimeRegistry?.all() ?? []).map((rt) => ({
-        id: rt.id,
-        version: rt.manifest.version,
-        enabled: rt.plugin !== null,
-        protocols: [...rt.manifest.protocols],
-        permissions: {
-          readablePaths: [...rt.manifest.permissions.readablePaths],
-          allowedOutboundHosts: [...rt.manifest.permissions.allowedOutboundHosts],
-          mayDecryptSecrets: rt.manifest.permissions.mayDecryptSecrets,
-          mayReadSystemCredentials: rt.manifest.permissions.mayReadSystemCredentials,
-        },
-        fingerprint: null,
-        autoDiscovery: false as const,
-        executionModel: 'runtime' as const,
-        providers: [...rt.providers],
-        loginHints: [...(rt.manifest.runtime?.loginHints ?? [])],
-        pinnedSha256: rt.manifest.runtime?.sha256 ?? null,
-        /**
-         * 加载失败原因。前端要能区分"没启用"和"启用了但加载炸了" ——
-         * 两者的下一步动作完全不同（前者去启用，后者去修哈希/代码）。
-         */
-        loadError: rt.error,
-      }));
-      return { data: [...declarative, ...runtimeSummaries] };
-    })
+    guard(req, reply, async () =>
+      buildPluginListView(db, registry, opts.runtimeRegistry ?? null),
+    ),
   );
 
   /**
@@ -371,6 +357,49 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
       }
 
       /**
+       * ── REQ-11：通过闸门后写库，授权源从此在数据库 ──
+       *
+       * 只在运行时插件上写：声明式插件的启用是纯内存态（读文件即生效），
+       * 给它写一行 `plugin_registry` 会让启动求解把声明式 id 也当成
+       * "要加载的运行时插件"，然后 warn 一句"磁盘没有目录"。
+       *
+       * `fingerprint` 取**入口 sha256 前 16 位**（§8-1 拍板），与运行时
+       * `manifest.runtime.sha256` 同源，因此启动时可以直接前缀比对（REQ-21）。
+       */
+      if (summary.executionModel === 'runtime' && enabled) {
+        try {
+          await upsertPluginRegistry(db, {
+            pluginId,
+            version: enabled.version,
+            permissions: {
+              readablePaths: [...enabled.permissions.readablePaths],
+              allowedOutboundHosts: [...enabled.permissions.allowedOutboundHosts],
+              mayDecryptSecrets: enabled.permissions.mayDecryptSecrets,
+              mayReadSystemCredentials: enabled.permissions.mayReadSystemCredentials,
+            },
+            enabled: true,
+            fingerprint: (enabled.runtime?.sha256 ?? '').slice(0, 16) || null,
+            enabledAt: new Date(),
+          });
+        } catch (err) {
+          /**
+           * 写库失败要**回滚本请求已做的副作用**，否则库里说没授权、
+           * 内存里账户却是 active 的 —— 下一次请求照样会被选路打过去，
+           * 而界面（读库）显示"未启用"。
+           */
+          req.log.error({ error: (err as Error).message }, '[plugins] enable registry write failed');
+          if (summary.executionModel !== 'runtime') registry.disable(pluginId);
+          await changeSupplierStatus(db, accountPk, { status: 'disabled' }).catch(() => {});
+          return reply.code(500).send(errorBody(
+            ERROR_CODES.INTERNAL_ERROR,
+            '授权已校验但写入 plugin_registry 失败，已回滚账户状态；请重试',
+            traceIdFor(req),
+            { reason: 'registry_write_failed', pluginId },
+          ));
+        }
+      }
+
+      /**
        * ── `enabled` 必须反映**代码是否真的在进程里**，不是"接口调成功了" ──
        *
        * 运行时插件的启用分两层（见上方注释）：
@@ -409,10 +438,22 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
                 : {
                     requiresRestart: true,
                     nextAction: 'restart_required',
+                    /**
+                     * ── 这里的措辞改过，因为授权源搬家了 ──
+                     *
+                     * 原先给出 `RUNTIME_PLUGINS=<id>` 作为"必须做"的一步。
+                     * REQ-10 之后数据库才是权威，改环境变量对加载决策
+                     * **毫无作用**（顶多污染 `shadowed` 那一支），
+                     * 照着做是纯无用功 —— 而且会让人以为"配了却没生效"。
+                     *
+                     * 所以：重启指引是主体，`RUNTIME_PLUGINS` 降级为可选。
+                     */
                     requiredEnv: `RUNTIME_PLUGINS=${runtimeEnvWith(pluginId)}`,
+                    requiredEnvOptional: true,
                     note:
-                      'account created and code execution acknowledged, but the plugin code is NOT loaded yet — '
-                      + `add \`${pluginId}\` to RUNTIME_PLUGINS and restart. Until then every request will report not_logged_in.`,
+                      '已记录执行授权并建好账户，但插件代码**还没有加载** —— 现在登录会失败。'
+                      + '重启服务后会自动加载（授权已写进数据库，无需修改 RUNTIME_PLUGINS）。'
+                      + ` \`RUNTIME_PLUGINS=${runtimeEnvWith(pluginId)}\` 仅在你不使用界面时需要，属可选兼容层。`,
                   }),
               ...(codeLoaded
                 ? {
@@ -478,18 +519,53 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
         await changeSupplierStatus(db, acc.accountPk, { status: 'disabled' });
       }
 
+      /**
+       * ── REQ-11 对称：停用也要写库 ──
+       *
+       * 只停账户不写库的后果是"撤销是假的"：库里 `enabled` 仍是 true，
+       * 下次启动照样加载代码 —— 而界面读库，会显示插件仍处于授权状态。
+       *
+       * 写库失败不阻断响应：账户已经停用（数据面立即生效），而库里的
+       * `enabled=true` 会让代码在下次启动时被加载 —— 这个后果必须说出来，
+       * 不能当成"停用成功"。所以 `registryWriteFailed` 如实回传。
+       */
+      let registryWriteFailed = false;
+      if (isRuntime) {
+        try {
+          const existingRow = (await listPluginRegistry(db)).find((r) => r.pluginId === pluginId);
+          await upsertPluginRegistry(db, {
+            pluginId,
+            version: existingRow?.version ?? '1.0.0',
+            permissions: existingRow?.permissions ?? {},
+            enabled: false,
+            fingerprint: existingRow?.fingerprint ?? null,
+            enabledAt: null,
+          });
+        } catch (err) {
+          registryWriteFailed = true;
+          req.log.error(
+            { error: (err as Error).message, pluginId },
+            '[plugins] disable registry write failed — 代码会在下次启动时仍被加载',
+          );
+        }
+      }
+
       return {
         pluginId,
         enabled: false,
+        authorized: false,
         accountDisabled: Boolean(acc),
         ...(isRuntime ? { requiresRestart: true } : {}),
+        ...(registryWriteFailed ? { registryWriteFailed: true } : {}),
         /**
          * 明确说明绑定还在。使用者可能疑惑"停了为什么别名还列着它"——
          * 因为绑定是配置，不是运行时状态。请求时它会因为账户停用被跳过。
          */
-        note: isRuntime
-          ? 'account disabled immediately; plugin code stays loaded until restart — remove it from RUNTIME_PLUGINS to fully revoke'
-          : 'existing alias bindings are kept but will be skipped at routing time',
+        note: registryWriteFailed
+          ? '账户已停用，但写入数据库失败 —— 重启后代码仍会被加载，请重试停用'
+          : isRuntime
+            ? '账户已立即停用并从候选移除；插件代码仍在内存中，真正撤销执行权限需要重启'
+            : '对应账户已停用；已有别名绑定保留，路由时会被跳过',
       };
     })
   );
@@ -521,6 +597,26 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
     ...(opts.loginSessions ? { loginSessions: opts.loginSessions } : {}),
     guard,
   });
+
+  /**
+   * 安装 / 卸载（REQ-01 ~ REQ-22）。挂在同一个文件里是因为它与启用/停用
+   * 共享同一份 `database` / `runtimeRegistry` / `guard` —— 拆到 app.ts 里
+   * 单独装配会让那三样东西被构造两次，而"两个实例"在内存态（注册表、
+   * 登录会话）上的差异会表现成"卸载了但列表还在"这类无解现象。
+   *
+   * 没传 `runtimeRegistry` 时不挂载：安装要写 `markUninstalled`、
+   * 列表要读 `present`，缺了它只能假装成功。允许它缺席就等着半年后
+   * 有人问"为什么卸载按钮没反应"。
+   */
+  if (opts.runtimeRegistry && opts.loginSessions) {
+    registerPluginInstallRoutes(app, {
+      database: db,
+      pluginDir: opts.pluginDir ?? 'plugins',
+      runtimeRegistry: opts.runtimeRegistry,
+      loginSessions: opts.loginSessions,
+      guard,
+    });
+  }
 }
 
 /**

@@ -1,0 +1,142 @@
+/**
+ * 插件状态 → 展示口径（PRD §3.1 的**唯一**前端来源）。
+ *
+ * ── 为什么必须是纯映射表，而不是在各组件里 `v-if` 拼状态 ──
+ * D-32 的教训：列表说"未启用"、启用接口说"成功"、登录说"未加载"，
+ * 三处各算一次，使用者只能在页面之间反复刷新。所以**判定在后端**
+ * （`GET /plugins` 的 `state` 字段），前端这里只做 `state → 文案/色调/主操作`。
+ *
+ * 这条约束的实际含义是：本文件**不得**读 `present` / `authorized` /
+ * `codeLoaded` 去自行组合状态。想加一个新状态就得改后端，
+ * 而那次改动是显式的、能被评审看见的。
+ */
+
+/** 与后端 `PluginState` 逐项对应 */
+export type PluginState =
+  | 'installed_disabled'
+  | 'awaiting_restart'
+  | 'loaded_no_credential'
+  | 'ready'
+  | 'load_failed'
+  | 'stopped_code_resident';
+
+export type Tone = 'off' | 'warn' | 'ok' | 'bad';
+
+/** 卡片主操作。`null` 表示没有单一主操作（给次要按钮组合） */
+export type PrimaryAction =
+  | 'enable'
+  | 'view_restart_guide'
+  | 'login'
+  | 'credentials'
+  | 'view_error'
+  | 'restart_then_uninstall'
+  | null;
+
+export interface StatusView {
+  state: PluginState;
+  label: string;
+  tone: Tone;
+  primaryAction: PrimaryAction;
+  /** 悬停/展开时的解释。**只解释事实，不给"能用了"的暗示** */
+  hint: string;
+}
+
+/**
+ * 状态 → 展示。
+ *
+ * ── 文案铁律（PRD §3.2）──
+ * 禁止「安装成功」「已生效」「点击即可使用」。只允许「已安装，重启后生效」。
+ * 这里最容易犯的错是把 `loaded_no_credential` 写成「已启用」——
+ * 代码在跑但没凭据，任何请求都会 `not_logged_in`，说"已启用"就是谎报。
+ */
+const TABLE: Record<PluginState, Omit<StatusView, 'state'>> = {
+  installed_disabled: {
+    label: '已安装 · 未启用',
+    tone: 'off',
+    primaryAction: 'enable',
+    hint: '文件已落盘，但尚未授权执行。代码不会进内存，也不会被选路。',
+  },
+  awaiting_restart: {
+    label: '已启用 · 待重启',
+    tone: 'warn',
+    primaryAction: 'view_restart_guide',
+    hint: '授权已记入数据库，但代码还没加载 —— 现在登录会失败。重启后自动加载。',
+  },
+  loaded_no_credential: {
+    label: '运行中 · 未登录',
+    tone: 'ok',
+    primaryAction: 'login',
+    hint: '代码已加载、账户已启用，但还没有凭据。不登录的话每次请求都会返回未登录。',
+  },
+  ready: {
+    label: '可用',
+    tone: 'ok',
+    primaryAction: 'credentials',
+    hint: '代码已加载且已有凭据。能否真正用起来还取决于别名绑定。',
+  },
+  load_failed: {
+    label: '加载失败',
+    tone: 'bad',
+    primaryAction: 'view_error',
+    hint: '代码没能加载。看下面的原因原文 —— 多半是哈希不符或导入报错，与"没启用"是两回事。',
+  },
+  stopped_code_resident: {
+    label: '已停止 · 代码驻留',
+    tone: 'warn',
+    primaryAction: 'restart_then_uninstall',
+    hint: '已撤销授权或已卸载，但代码仍在进程内存里运行。执行权限要重启后才真正撤销。',
+  },
+};
+
+/** 全部状态（顺序即 UI 筛选顺序，与 PRD §3.1 表格一致） */
+export const ALL_STATES: PluginState[] = [
+  'ready',
+  'loaded_no_credential',
+  'awaiting_restart',
+  'stopped_code_resident',
+  'installed_disabled',
+  'load_failed',
+];
+
+export function labelOf(state: PluginState): string {
+  return TABLE[state].label;
+}
+
+export function toneOf(state: PluginState): Tone {
+  return TABLE[state].tone;
+}
+
+export function primaryActionOf(state: PluginState): PrimaryAction {
+  return TABLE[state].primaryAction;
+}
+
+/** 完整视图。未知 state（后端加了新值、前端没跟上）时退化成"未知状态"而不是抛错 */
+export function statusOf(state: string): StatusView {
+  const known = TABLE[state as PluginState];
+  if (known) return { state: state as PluginState, ...known };
+  return {
+    state: 'installed_disabled',
+    label: '未知状态',
+    tone: 'off',
+    primaryAction: null,
+    hint: `后端返回了前端还不认识的状态 "${state}"，请刷新页面或升级前端。`,
+  };
+}
+
+/**
+ * 顶部横幅的文案（REQ-12）。
+ *
+ * 数量为 0 时不返回任何东西 —— 调用方据此决定是否渲染横幅。
+ * 刻意不返回空白横幅：一个"0 个插件待重启"的警告条会让真正的警告失效。
+ */
+export function restartBanner(count: number): { title: string; detail: string } | null {
+  if (count <= 0) return null;
+  return {
+    title: `${count} 个插件变更待重启生效`,
+    detail:
+      '已授权但代码未加载，现在登录会失败。重启后自动加载，无需修改配置文件（授权已写进数据库）。',
+  };
+}
+
+/** 重启命令：只给动作说明，**不承诺界面能帮你重启**（PRD §3.2） */
+export const RESTART_COMMAND = 'pnpm dev:local';

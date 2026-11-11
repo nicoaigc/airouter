@@ -1,5 +1,5 @@
 /**
- * 运行时插件安装器（D-33）。
+ * 运行时插件安装器（D-33）—— 界面安装之后的命令行兼容入口。
  *
  * ── 为什么需要它 ──
  * 手工装一个 magpie 插件要做五步，其中两步**错了也不报错**：
@@ -12,13 +12,10 @@
  * ── 硬约束：不下载、不执行 ──
  * D-11 明确「不从网络下载安装任意包」，本脚本**只处理本地已存在的文件**：
  * 从哪下载由人决定，供应链边界保持清晰。
- *
- * 另外**绝不 import 插件代码**来判断它声明了什么 —— 那等于"为了安装先执行"，
- * 把四道闸门里的①③直接绕过去了。所有信息靠**静态扫描源码**得到：
- *   - `export const XxxAuthPlugin` → provider id（命名规则反推）
- *   - `providerId: "xxx"`          → 优先采用这个显式值
- *   - `https://host`               → 出站域名候选
- * 宁可少猜（留给人工确认），也不执行。
+ * 另外**绝不 import 插件代码**来判断它声明了什么（理由见
+ * `@airouter/plugins` 的 `plugin-source-scan.ts` 头注释）：静态推断实现已经
+ * 下沉到包里，由界面安装与 CLI 共用同一份 —— 各写一份必然漂移，
+ * 而漂移的表现是"同一份文件经两条入口装出两份不同的清单"。
  *
  * ── 用法 ──
  *   # 从本地文件/目录安装
@@ -31,37 +28,29 @@
  *   # 确认清单与实际一致（哈希变了会报出来）
  *   pnpm plugin:install --verify workbuddy
  */
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  assertPluginId,
+  buildRuntimeManifest,
+  scanPluginFile,
+  type PluginSourceFacts,
+} from '@airouter/plugins';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const PLUGIN_ROOT = join(REPO_ROOT, 'plugins');
 const RUNTIME_ROOT = join(PLUGIN_ROOT, 'runtime');
 
-/** 本机地址不算"出站" —— 插件起本地 OAuth 回环服务是正常行为 */
-const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
-
 /**
- * 已知的第三方 CDN。**不是白名单**，只是提示：
- * 这些域名出现在清单里会让使用者以为"插件要连它们"，
- * 而实际上多半只是加载一个前端 SDK（AutoClaw 的滑块就来自 alicdn）。
+ * 落盘文件名**恒定** `index.mjs`（Q-1）。
+ *
+ * 不沿用上传/源文件名：下载来的名字常含空格、中文、括号，而 `entry` 要参与
+ * 运行时闸门①的路径校验（`resolve` 后必须落在插件目录内）。让这种名字进
+ * 清单，等于把一条安全校验变成"看运气"。原始文件名只在输出里提一句，供追溯。
  */
-const CDN_HINTS = new Set(['o.alicdn.com', 'cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com']);
-
-interface AnalyzeResult {
-  entryFile: string;
-  sha256: string;
-  providers: string[];
-  hosts: string[];
-  cdnHosts: string[];
-  exportedNames: string[];
-  /** 静态扫描到的 providerId 字面量，供交叉核对 */
-  declaredProviderIds: string[];
-  warnings: string[];
-}
+const ENTRY_NAME = 'index.mjs';
 
 interface Args {
   source: string | null;
@@ -91,115 +80,6 @@ function parseArgs(argv: string[]): Args {
     else if (!a.startsWith('-')) out.source = a;
   }
   return out;
-}
-
-/**
- * 命名导出 → provider id。
- *
- * 与运行时加载器的 `pickPluginExports` **互为逆运算**：加载器把
- * `autoclaw-cn` 拼成 `AutoclawCnAuthPlugin`，这里再拆回去。
- * 两边必须一致，否则"装的时候叫 A、加载时叫 B"，表现为加载成功但登录不了。
- *
- * 已验证：`AutoclawCnAuthPlugin` → `autoclaw-cn`、
- * `GithubCopilotAuthPlugin` → `github-copilot`、`WorkbuddyAiAuthPlugin` → `workbuddy-ai`。
- */
-export function providerIdFromExportName(name: string): string | null {
-  if (!/AuthPlugin$/.test(name)) return null;
-  const core = name.slice(0, -'AuthPlugin'.length);
-  if (core === '') return null;
-  /**
-   * 连续大写要整体保留再切分：`GithubCopilot` → `github-copilot`，
-   * 而 `ZaiGLM` 这类（少见）会被切成 `zai-glm`，不会变成 `zai-g-l-m`。
-   * 规则：只在「小写/数字 后面跟大写」处断开，且不在连续大写中间断。
-   */
-  const kebab = core
-    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
-    .toLowerCase();
-  return kebab || null;
-}
-
-/** 静态分析插件源码：只读文本，不 import、不 eval */
-async function analyze(entryPath: string): Promise<AnalyzeResult> {
-  const src = await readFile(entryPath, 'utf8');
-  const sha256 = createHash('sha256').update(src).digest('hex');
-  const warnings: string[] = [];
-
-  /* ── 导出名 ── */
-  const exportedNames: string[] = [];
-  const exportRe = /^\s*export\s+(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/gm;
-  for (const m of src.matchAll(exportRe)) {
-    if (m[1] && !m[1].startsWith('_')) exportedNames.push(m[1]);
-  }
-  /* `export { A, B as C }` 也要认，少了这条会把聚合导出当成没有导出 */
-  const reExportRe = /^\s*export\s*\{([^}]+)\}/gm;
-  for (const m of src.matchAll(reExportRe)) {
-    for (const part of (m[1] ?? '').split(',')) {
-      const name = part.trim().split(/\s+as\s+/).pop()?.trim();
-      if (name && /^[A-Za-z_$][\w$]*$/.test(name) && !name.startsWith('_')) {
-        exportedNames.push(name);
-      }
-    }
-  }
-
-  /* ── 显式 providerId（比命名反推更可信） ── */
-  const declaredProviderIds: string[] = [];
-  for (const m of src.matchAll(/providerId\s*:\s*['"`]([^'"`]+)['"`]/g)) {
-    if (m[1] && !declaredProviderIds.includes(m[1])) declaredProviderIds.push(m[1]);
-  }
-
-  /* ── provider 列表 ── */
-  const providers: string[] = [];
-  for (const name of exportedNames) {
-    const pid = providerIdFromExportName(name);
-    if (pid && !providers.includes(pid)) providers.push(pid);
-  }
-  /**
-   * 导出名推不出来时，退到显式 providerId。
-   * **只用前两个**：一个包里 providerId 出现多次通常是同一批 provider 的
-   * 重复书写，全部收下会把 `_test` 之类误当成正式 provider。
-   * （AutoClaw 恰好是 2 个，与导出一致。）
-   */
-  if (providers.length === 0 && declaredProviderIds.length > 0) {
-    providers.push(...declaredProviderIds.slice(0, 4));
-    warnings.push(
-      '未能从导出名推断 provider，改用源码里的 `providerId` 字面量；请确认它和清单一致',
-    );
-  }
-
-  /* ── 出站域名 ── */
-  const hostCount = new Map<string, number>();
-  for (const m of src.matchAll(/https?:\/\/([a-zA-Z0-9.-]+(?::\d+)?)/g)) {
-    const host = (m[1] ?? '').toLowerCase();
-    if (!host || LOOPBACK.has(host.split(':')[0]!)) continue;
-    hostCount.set(host, (hostCount.get(host) ?? 0) + 1);
-  }
-  const allHosts = [...hostCount.keys()].sort();
-  const cdnHosts = allHosts.filter((h) => CDN_HINTS.has(h));
-  const hosts = allHosts.filter((h) => !CDN_HINTS.has(h));
-
-  if (hosts.length === 0) {
-    warnings.push('源码里没有扫描到任何出站域名 —— 该插件可能什么都连不了，或域名是运行时拼接的');
-  }
-  if (cdnHosts.length > 0) {
-    warnings.push(
-      `检测到 CDN 域名（${cdnHosts.join(', ')}）：多半只是加载前端 SDK，已从出站白名单里排除`,
-    );
-  }
-  if (providers.length === 0) {
-    warnings.push('没能推断出 provider id —— 必须手工在清单里填 `runtime.providers`，否则登录方式恒为空');
-  }
-
-  return {
-    entryFile: entryPath,
-    sha256,
-    providers,
-    hosts,
-    cdnHosts,
-    exportedNames,
-    declaredProviderIds,
-    warnings,
-  };
 }
 
 /** 从目录里找入口文件：package.json 的 module/main 优先，否则 index.mjs/index.js */
@@ -240,45 +120,13 @@ async function resolveEntry(sourcePath: string, explicit: string | null): Promis
   );
 }
 
-function buildManifest(id: string, a: AnalyzeResult, description: string | null): Record<string, unknown> {
-  return {
-    id,
-    version: '1.0.0',
-    description: description ?? `本地安装的运行时插件（${id}）`,
-    /**
-     * 协议默认写两种：运行时插件由 `loader` 交出 fetch，
-     * 实际支持哪种由插件决定，而**声明得更宽不会让请求走错路** ——
-     * 数据面是按账户的 base_url/协议投递的，这里只影响"它能被绑定到哪些别名"。
-     * 写窄了反而会让使用者以为不支持某协议。
-     */
-    protocols: ['openai_chat', 'anthropic_messages'],
-    permissions: {
-      /**
-       * 运行时插件**不声明可读路径**：它自己管凭据（登录流程写进
-       * plugin_credentials），网关不替它读本机文件。
-       * 这也是它与声明式插件最重要的安全差异，不该被随手填上路径。
-       */
-      readablePaths: [],
-      allowedOutboundHosts: a.hosts,
-      mayDecryptSecrets: false,
-      mayReadSystemCredentials: false,
-    },
-    runtime: {
-      kind: 'esm',
-      entry: basename(a.entryFile),
-      sha256: a.sha256,
-      providers: a.providers,
-      loginHints: [],
-    },
-  };
-}
-
-function printAnalysis(id: string, a: AnalyzeResult, manifestOnly = false): void {
+function printAnalysis(id: string, entryPath: string, a: PluginSourceFacts, manifestOnly = false): void {
   const line = (k: string, v: string) => console.log(`  ${k.padEnd(12)} ${v}`);
   console.log(`\n插件 id：${id}`);
-  console.log(`入口文件：${a.entryFile}`);
+  console.log(`源文件：${entryPath}`);
   if (!manifestOnly) {
     line('sha256', a.sha256);
+    line('大小', `${(a.bytes / 1024).toFixed(1)} KB`);
     line('导出名', a.exportedNames.length > 0 ? a.exportedNames.join(', ') : '（未扫描到）');
     if (a.declaredProviderIds.length > 0) line('providerId', a.declaredProviderIds.join(', '));
     line('provider', a.providers.length > 0 ? a.providers.join(', ') : '（需手工填）');
@@ -302,6 +150,12 @@ async function verify(id: string): Promise<number> {
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
     id?: string; runtime?: { entry?: string; sha256?: string; providers?: string[] };
   };
+  /**
+   * 这里**读清单里的 entry**，而不是硬套 `index.mjs`。
+   * 早期（界面安装之前）装出来的清单可能指向别的文件名，校验工具若只认
+   * `index.mjs`，那些插件会全部报"清单指向的入口不存在"—— 一个纯粹由
+   * 校验器自身口径造成的假故障。
+   */
   const entryName = manifest.runtime?.entry;
   if (!entryName) {
     console.error('清单缺少 `runtime.entry`');
@@ -313,7 +167,7 @@ async function verify(id: string): Promise<number> {
     return 1;
   }
 
-  const a = await analyze(entryPath);
+  const a = await scanPluginFile(entryPath);
   let bad = 0;
   const check = (ok: boolean, label: string, detail: string) => {
     console.log(`  ${ok ? '✓' : '✗'} ${label}${detail ? ` — ${detail}` : ''}`);
@@ -355,7 +209,7 @@ async function install(args: Args): Promise<number> {
   }
 
   const entryPath = await resolveEntry(sourcePath, args.entry);
-  const a = await analyze(entryPath);
+  const a = await scanPluginFile(entryPath);
 
   /**
    * id 推断顺序：显式 --id > 目录/文件名 > 唯一 provider。
@@ -372,16 +226,21 @@ async function install(args: Args): Promise<number> {
     console.error('无法推断插件 id，请用 --id 指定');
     return 1;
   }
-  if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) {
-    console.error(`插件 id "${id}" 不合法：只允许小写字母/数字/点/下划线/连字符，且不能以符号开头`);
+  const idCheck = assertPluginId(id);
+  if (!idCheck.ok) {
+    console.error(
+      idCheck.reason === 'reserved_id'
+        ? `插件 id "${id}" 是保留名（runtime / readme），换一个`
+        : `插件 id "${id}" 不合法：只允许小写字母/数字/点/下划线/连字符，且不能以符号开头`,
+    );
     return 1;
   }
 
-  printAnalysis(id, a);
+  printAnalysis(id, entryPath, a);
 
   if (args.dryRun) {
     console.log('\n--dry-run：未写入任何文件。将生成的清单：');
-    console.log(JSON.stringify(buildManifest(id, a, args.description), null, 2));
+    console.log(JSON.stringify(buildRuntimeManifest({ id, version: '1.0.0', facts: a, ...(args.description ? { description: args.description } : {}) }), null, 2));
     return 0;
   }
 
@@ -391,7 +250,7 @@ async function install(args: Args): Promise<number> {
      * 与其写一个必然失败的清单，不如停下来让人填 ——
      * 因为"加载失败"的报错不会指向"你漏了 providers"。
      */
-    console.error('\n没能推断出 provider id，拒绝写入。请用 --id 之外的方式补充：先在清单里手工填写 `runtime.providers`。');
+    console.error('\n没能推断出 provider id，拒绝写入。请先在清单里手工填写 `runtime.providers`。');
     return 1;
   }
 
@@ -413,8 +272,11 @@ async function install(args: Args): Promise<number> {
    * 单文件 ESM 是 magpie 生态的实际形态；真需要多文件时，
    * 使用者可以自己把依赖放进目录并在清单里改 entry。
    */
-  const targetEntry = join(dir, basename(entryPath));
-  await copyFile(entryPath, targetEntry);
+  const targetEntry = join(dir, ENTRY_NAME);
+  /* 源文件恰好就叫 index.mjs 时 copyFile 会因"同一文件"报错，所以先判等 */
+  if (resolve(entryPath) !== resolve(targetEntry)) {
+    await copyFile(entryPath, targetEntry);
+  }
 
   /**
    * 复制后必须**重新分析目标文件**并重算哈希。
@@ -422,17 +284,22 @@ async function install(args: Args): Promise<number> {
    * 若有人（编辑器、换行符转换）动过文件，清单就与实际不符了。
    * 用目标文件的真实字节算，才是"钉死这份代码"。
    */
-  const a2 = await analyze(targetEntry);
-  const manifest = buildManifest(id, a2, args.description);
+  const a2 = await scanPluginFile(targetEntry);
+  const manifest = buildRuntimeManifest({
+    id,
+    version: '1.0.0',
+    facts: a2,
+    ...(args.description ? { description: args.description } : {}),
+  });
   await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
 
   console.log(`\n已写入：${dir}`);
   console.log(`  manifest.json`);
-  console.log(`  ${basename(targetEntry)}`);
+  console.log(`  ${ENTRY_NAME}${basename(entryPath) !== ENTRY_NAME ? `（源文件名 ${basename(entryPath)} 不复用）` : ''}`);
 
   /**
-   * 必须提示改环境变量 —— 不写 `RUNTIME_PLUGINS` 的话，
-   * 面板上点启用会返回成功但代码不加载（D-32 已记录这个坑）。
+   * 授权源已迁到数据库（REQ-10），`RUNTIME_PLUGINS` 只是兼容层。
+   * 所以这里的指引换了顺序：先去界面启用，env 只是"不想用界面时的老路"。
    *
    * ── 候选来源必须是"目录里已有的插件"，不能只看当前进程 env ──
    * 安装器通常在一个**独立的** pnpm 进程里跑，它根本看不到服务的
@@ -458,17 +325,31 @@ async function install(args: Args): Promise<number> {
   const merged = [...new Set([...onDisk, ...fromEnv])].filter((x) => x !== '');
   const next = merged.includes(id) ? merged : [...merged, id];
 
-  console.log('\n下一步（必须做，否则插件代码不会加载）：');
-  console.log(`  1. 在启动环境里设置：RUNTIME_PLUGINS=${next.join(',')}`);
+  console.log('\n下一步（重启前代码不会加载，界面也不会谎称已生效）：');
+  console.log('  1. 重启服务');
+  console.log('  2. 面板「插件管理」→ 启用（确认执行代码）');
+  console.log('  3. 登录');
+  console.log('\n  RUNTIME_PLUGINS 现在**可选**（授权以数据库为准，界面启用即写库）。');
+  console.log(`  仅当你不想用界面时，才需要手动设置：RUNTIME_PLUGINS=${next.join(',')}`);
   if (onDisk.length > 1) {
-    console.log(`     （已包含目录里现有的 ${onDisk.length} 个插件，别只留新装的那个）`);
+    console.log(`  （此值已包含目录里现有的 ${onDisk.length} 个插件，别只留新装的那个）`);
   }
-  console.log('  2. 重启服务');
-  console.log('  3. 面板「插件管理」→ 启用（确认执行代码）→ 登录');
   console.log('\n启用前请核对上面列出的出站域名 —— 插件代码可以直接 fetch，白名单只管得住"它声明了什么"。');
   return 0;
 }
 
+/** 卸载的 CLI 侧没有入口（界面上的 DELETE 才是主路径），这里只留一句说明 */
+function uninstallHint(id: string): number {
+  console.error(`\n不要在命令行手工删插件目录（${join(RUNTIME_ROOT, id)}）：`);
+  console.error('  目录删了但库里还有行，启动时会出现"库里有、磁盘没有"的鬼状态；');
+  console.error('  账户与已登录凭据也不会被清掉 —— 表现为"卸载了却还在花额度"。');
+  console.error('请在「插件管理」页点「卸载」，它会同时删目录、停账户、清凭据、删库行。');
+  return 1;
+}
+
 const args = parseArgs(process.argv.slice(2));
-const code = args.verifyId ? await verify(args.verifyId) : await install(args);
+let code: number;
+if (args.verifyId) code = await verify(args.verifyId);
+else if (args.source === '@uninstall-hint') code = uninstallHint(args.id ?? '');
+else code = await install(args);
 process.exit(code);

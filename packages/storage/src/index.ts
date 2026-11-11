@@ -12,3 +12,4 @@ export * from './ratelimit-repo';
 export * from './reconcile-repo';
 export * from './catalog-repo';
 export * from './plugin-credential-repo';
+export * from './plugin-registry-repo';

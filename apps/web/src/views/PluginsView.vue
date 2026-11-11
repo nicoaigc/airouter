@@ -12,16 +12,24 @@
  * 两者是两种风险，授权字段也不同（`acknowledgedPaths` vs `acknowledgedCode`），
  * 所以启用抽屉按 `executionModel` 走不同分支，而不是共用一个复选框列表。
  *
- * 运行时插件启用后还差一步才可用：**登录**。少了这一步，
- * 账户存在、绑定在，但每次请求都会因无 token 报 `not_logged_in`。
+ * ── 状态标签一律取自 `plugin-status.ts`（PRD §3.1 的唯一显示口径）──
+ * 本页**不**拿 `present` / `authorized` / `codeLoaded` 自己拼状态。
+ * D-32 的教训：三处各算一次，最后列表说"未启用"、接口说"成功"、
+ * 登录说"未加载"，使用者只能在页面之间反复刷新。
  */
 import { onMounted, ref, computed } from 'vue';
 import {
   api, ApiError,
   type PluginSummary, type PluginEnableResult,
 } from '../api/client';
+import {
+  ALL_STATES, RESTART_COMMAND, labelOf, restartBanner, statusOf, toneOf,
+  type PluginState,
+} from '../plugin-status';
 import AppButton from '../components/AppButton.vue';
 import PluginLoginDrawer from '../components/PluginLoginDrawer.vue';
+import PluginInstallDrawer from '../components/PluginInstallDrawer.vue';
+import PluginUninstallDialog from '../components/PluginUninstallDialog.vue';
 import { toast, confirm } from '../state/ui';
 
 const plugins = ref<PluginSummary[]>([]);
@@ -30,6 +38,12 @@ const error = ref<string | null>(null);
 const busy = ref(false);
 const actionError = ref<string | null>(null);
 const enableResult = ref<PluginEnableResult | null>(null);
+
+/** REQ-12：授权了但代码未加载的插件数（口径来自后端 meta） */
+const restartPending = ref(0);
+
+/** 状态筛选（REQ-20）。null = 不筛选 */
+const filterState = ref<PluginState | null>(null);
 
 interface EnableDraft {
   plugin: PluginSummary;
@@ -40,6 +54,10 @@ const draft = ref<EnableDraft | null>(null);
 
 /** 正在登录的插件（null = 登录抽屉关闭） */
 const loginFor = ref<PluginSummary | null>(null);
+/** 安装抽屉开关 */
+const installing = ref(false);
+/** 待卸载确认的插件 */
+const uninstalling = ref<PluginSummary | null>(null);
 
 function errText(e: unknown): string {
   return e instanceof ApiError ? e.display : String(e);
@@ -49,11 +67,39 @@ function isRuntime(p: PluginSummary): boolean {
   return p.executionModel === 'runtime';
 }
 
+/**
+ * 取状态。后端一定给 `state`，但界面要能扛住老后端（或不一致的缓存）——
+ * `statusOf` 对未知值返回"未知状态"而不是抛错，这样整页不会因为
+ * 一张卡片的状态字段缺失而白屏。
+ */
+function statusOfPlugin(p: PluginSummary) {
+  return statusOf(p.state);
+}
+
+const visible = computed(() => {
+  const f = filterState.value;
+  return f === null ? plugins.value : plugins.value.filter((p) => p.state === f);
+});
+
+/** 各状态计数（REQ-20：页头显示「运行中 N / 待重启 M」） */
+const counts = computed<Record<PluginState, number>>(() => {
+  const out = {} as Record<PluginState, number>;
+  for (const s of ALL_STATES) out[s] = 0;
+  for (const p of plugins.value) {
+    if (out[p.state] !== undefined) out[p.state] += 1;
+  }
+  return out;
+});
+
+const banner = computed(() => restartBanner(restartPending.value));
+
 async function load(): Promise<void> {
   loading.value = true;
   error.value = null;
   try {
-    plugins.value = (await api.plugins()).data;
+    const r = await api.plugins();
+    plugins.value = r.data;
+    restartPending.value = r.meta?.restartPending ?? 0;
   } catch (e) {
     error.value = errText(e);
   } finally {
@@ -118,15 +164,13 @@ async function submitEnable(): Promise<void> {
      * ── 区分"启用成功"与"代码已加载"（D-33）──
      *
      * 运行时插件的启用分两层：① 授权（本次请求能做到）② 代码加载
-     * （只能靠 RUNTIME_PLUGINS + 重启）。没配环境变量时接口仍会成功，
+     * （只能靠重启）。授权已写库但代码没加载时接口仍会成功，
      * 但 `r.enabled` 是 false —— 此时**绝不能**引导去登录：
      * `/auth/start` 必然 404 `runtime plugin not loaded`，
      * 使用者会以为"登录坏了"，而真实原因是代码没加载。
-     *
-     * 所以这里分成两条路：能登录 → 直接开面板；不能 → 停在下方的重启指引上。
      */
     if (r.requiresRestart) {
-      toast(`已记录授权，但插件代码未加载 —— 需重启`, 'info', 8000);
+      toast('已记录授权，但插件代码未加载 —— 需重启后才生效', 'info', 8000);
       return;
     }
     toast(`已启用 ${r.pluginId}`, 'ok');
@@ -147,9 +191,10 @@ async function disable(p: PluginSummary): Promise<void> {
   const ok = await confirm({
     title: `停用 ${p.id}？`,
     detail: runtime
-      ? '账户会立即停用并从候选移除。注意：插件代码已加载进进程，真正撤销执行权限需要重启（并从 RUNTIME_PLUGINS 移除）。'
+      ? '账户会立即停用并从候选移除。注意：插件代码已加载进进程，真正撤销执行权限需要重启 —— 停用后本页会显示「已停止 · 代码驻留」。'
       : '对应账户会立即标为停用并从候选中移除；已有别名绑定保留，不会被删除。',
     confirmText: '停用',
+    danger: runtime,
   });
   if (!ok) return;
   busy.value = true;
@@ -179,7 +224,7 @@ function openLogin(p: PluginSummary): void {
  * 一般没问题），失败时退化为"选中提示"—— 而不是静默什么都不发生，
  * 那会让人反复点按钮。
  */
-async function copyEnv(text: string): Promise<void> {
+async function copyText(text: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text);
     toast('已复制', 'ok');
@@ -192,6 +237,51 @@ async function copyEnv(text: string): Promise<void> {
 async function onLoginChanged(): Promise<void> {
   await load();
 }
+
+async function onInstalled(): Promise<void> {
+  await load();
+}
+
+async function onUninstalled(): Promise<void> {
+  await load();
+}
+
+/**
+ * 卡片主操作（`plugin-status.ts` 决定）。
+ *
+ * 不在这里 `v-if` 组合状态：那样改一处状态语义就要改两个文件，
+ * 而漏改的那个文件会安静地给出错误的按钮。
+ */
+function runPrimary(p: PluginSummary): void {
+  const s = statusOfPlugin(p);
+  switch (s.primaryAction) {
+    case 'enable': openEnable(p); break;
+    case 'login': openLogin(p); break;
+    case 'credentials': openLogin(p); break;
+    case 'view_restart_guide': copyText(RESTART_COMMAND); break;
+    case 'view_error': copyText(p.loadError ?? ''); break;
+    case 'restart_then_uninstall': copyText(RESTART_COMMAND); break;
+    default: break;
+  }
+}
+
+function primaryLabel(p: PluginSummary): string {
+  const s = statusOfPlugin(p);
+  switch (s.primaryAction) {
+    case 'enable': return '启用';
+    case 'login': return '登录';
+    case 'credentials': return '凭据';
+    case 'view_restart_guide': return '重启指引';
+    case 'view_error': return '复制错误';
+    case 'restart_then_uninstall': return '重启指引';
+    default: return '操作';
+  }
+}
+
+/** 该卡片是否要显示"卸载"按钮：只有运行时插件能卸载（声明式是仓库文件） */
+function canUninstall(p: PluginSummary): boolean {
+  return isRuntime(p);
+}
 </script>
 
 <template>
@@ -201,10 +291,27 @@ async function onLoginChanged(): Promise<void> {
         <h1 class="page-title">插件管理</h1>
         <p class="page-sub">
           把本机已登录工具的订阅包装成上游。默认<strong>全部停用</strong>，逐个显式启用。
+          <span class="counts">
+            可用 {{ counts.ready }} · 待登录 {{ counts.loaded_no_credential }}
+            · 待重启 {{ counts.awaiting_restart }}
+          </span>
         </p>
       </div>
-      <AppButton variant="ghost" :loading="loading" @click="load">刷新</AppButton>
+      <div class="head-actions">
+        <AppButton variant="ghost" :loading="loading" @click="load">刷新</AppButton>
+        <AppButton variant="primary" :disabled="busy" @click="installing = true">+ 安装插件</AppButton>
+      </div>
     </header>
+
+    <!-- REQ-12：有变更待重启时的全局横幅。空集合时整块消失，不留空白警告 -->
+    <div v-if="banner" class="banner" role="status">
+      <p class="banner__title">! {{ banner.title }}</p>
+      <p class="banner__detail">{{ banner.detail }}</p>
+      <p class="env-row">
+        <code class="env">{{ RESTART_COMMAND }}</code>
+        <AppButton variant="subtle" @click="copyText(RESTART_COMMAND)">复制命令</AppButton>
+      </p>
+    </div>
 
     <div class="notice">
       <p>
@@ -222,6 +329,21 @@ async function onLoginChanged(): Promise<void> {
     </div>
     <div v-if="actionError" class="err" role="alert">操作失败：{{ actionError }}</div>
 
+    <!-- REQ-20：按状态筛选 -->
+    <div class="filters">
+      <button
+        :class="['chip-btn', { 'is-on': filterState === null }]"
+        @click="filterState = null"
+      >全部 {{ plugins.length }}</button>
+      <button
+        v-for="s in ALL_STATES"
+        :key="s"
+        :class="['chip-btn', `tone-${toneOf(s)}`, { 'is-on': filterState === s }]"
+        :disabled="counts[s] === 0 && filterState !== s"
+        @click="filterState = filterState === s ? null : s"
+      >{{ labelOf(s) }} {{ counts[s] }}</button>
+    </div>
+
     <div v-if="enableResult" class="card result">
       <h2 class="card__title">最近一次启用</h2>
       <p class="result__line">
@@ -236,11 +358,15 @@ async function onLoginChanged(): Promise<void> {
       <div v-if="enableResult.requiresRestart" class="warn-box">
         <p><strong>授权已记录，但插件代码还没加载</strong> —— 现在登录会失败。</p>
         <p class="card__hint">{{ enableResult.note }}</p>
-        <p v-if="enableResult.requiredEnv" class="env-row">
-          <code class="env">{{ enableResult.requiredEnv }}</code>
-          <AppButton variant="subtle" @click="copyEnv(enableResult.requiredEnv)">复制</AppButton>
+        <p class="env-row">
+          <code class="env">{{ RESTART_COMMAND }}</code>
+          <AppButton variant="subtle" @click="copyText(RESTART_COMMAND)">复制命令</AppButton>
         </p>
-        <p class="card__hint">改完环境变量后<strong>重启服务</strong>，再回到本页登录。</p>
+        <p v-if="enableResult.requiredEnv" class="card__hint">
+          环境变量 <span class="mono">{{ enableResult.requiredEnv }}</span>
+          <strong>是可选的</strong>（授权已进数据库，界面就是主路径）。
+        </p>
+        <p class="card__hint">重启服务后，再回到本页登录。</p>
       </div>
 
       <p class="card__hint">{{ enableResult.nextStep }} —— 需要到「智能路由」手工建立别名绑定。</p>
@@ -252,14 +378,21 @@ async function onLoginChanged(): Promise<void> {
     <div v-if="loading && plugins.length === 0" class="hint">正在加载…</div>
     <div v-else-if="plugins.length === 0" class="card empty">
       <p class="empty__title">没有已注册的插件</p>
-      <p class="card__hint">插件清单需要显式放到本机插件目录，或编译期注册；不会自动扫描发现。</p>
+      <p class="card__hint">
+        点右上角「+ 安装插件」上传一个 .mjs；也可以把清单显式放进本机插件目录。
+        不会自动扫描发现。
+      </p>
+    </div>
+    <div v-else-if="visible.length === 0" class="card empty">
+      <p class="empty__title">该状态下没有插件</p>
+      <AppButton variant="ghost" @click="filterState = null">显示全部</AppButton>
     </div>
 
     <div v-else class="cards">
       <article
-        v-for="p in plugins"
+        v-for="p in visible"
         :key="p.id"
-        :class="['card plugin', { 'plugin--on': p.enabled, 'plugin--rt': isRuntime(p) }]"
+        :class="['card', 'plugin', `plugin--${toneOf(statusOfPlugin(p).state)}`, { 'plugin--rt': isRuntime(p) }]"
       >
         <div class="plugin__head">
           <div>
@@ -270,17 +403,23 @@ async function onLoginChanged(): Promise<void> {
             <span :class="['tag', isRuntime(p) ? 'tag--rt' : 'tag--decl']">
               {{ isRuntime(p) ? '运行时' : '声明式' }}
             </span>
-            <span :class="['tag', p.enabled ? 'tag--ok' : 'tag--off']">
-              {{ p.enabled ? '已启用' : '已停用' }}
-            </span>
+            <span
+              :class="['tag', `tag--${toneOf(statusOfPlugin(p).state)}`]"
+              :title="statusOfPlugin(p).hint"
+            >{{ statusOfPlugin(p).label }}</span>
           </div>
         </div>
 
         <dl class="kv">
           <!-- 运行时插件加载失败：必须显示原因，否则"启用不了"无从判断 -->
-          <template v-if="isRuntime(p) && p.loadError">
-            <dt>加载状态</dt>
+          <template v-if="isRuntime(p) && p.loadError && p.state === 'load_failed'">
+            <dt>加载失败</dt>
             <dd class="err-inline mono">{{ p.loadError }}</dd>
+          </template>
+          <!-- REQ-21：清单被外部改过 —— 与"代码坏了"是两件事，必须分开说 -->
+          <template v-if="p.manifestModified">
+            <dt>清单</dt>
+            <dd class="warn-inline">被外部修改过（数据库记录的指纹与磁盘不一致）</dd>
           </template>
           <template v-if="isRuntime(p) && p.providers && p.providers.length > 0">
             <dt>Provider</dt>
@@ -311,14 +450,30 @@ async function onLoginChanged(): Promise<void> {
         </dl>
 
         <div class="plugin__actions">
-          <AppButton v-if="!p.enabled" variant="primary" :disabled="busy" @click="openEnable(p)">启用</AppButton>
-          <template v-else>
-            <!-- 运行时：启用 ≠ 可用，还要登录 -->
-            <AppButton v-if="isRuntime(p)" variant="primary" :disabled="busy" @click="openLogin(p)">
-              登录 / 凭据
-            </AppButton>
-            <AppButton variant="danger" :disabled="busy" @click="disable(p)">停用</AppButton>
-          </template>
+          <AppButton
+            v-if="statusOfPlugin(p).primaryAction && statusOfPlugin(p).primaryAction !== 'enable'"
+            variant="subtle"
+            :disabled="busy"
+            @click="runPrimary(p)"
+          >{{ primaryLabel(p) }}</AppButton>
+          <AppButton
+            v-if="statusOfPlugin(p).primaryAction === 'enable'"
+            variant="primary"
+            :disabled="busy"
+            @click="openEnable(p)"
+          >启用</AppButton>
+          <AppButton
+            v-if="p.codeLoaded"
+            variant="danger"
+            :disabled="busy"
+            @click="disable(p)"
+          >停用</AppButton>
+          <AppButton
+            v-if="canUninstall(p) && p.present"
+            variant="danger"
+            :disabled="busy"
+            @click="uninstalling = p"
+          >卸载</AppButton>
         </div>
       </article>
     </div>
@@ -388,8 +543,13 @@ async function onLoginChanged(): Promise<void> {
             <span v-if="draft.plugin.permissions.allowedOutboundHosts.length === 0">未声明</span>
           </p>
 
+          <!--
+            这一段是本次必须说清的：授权已进数据库，重启后自动加载。
+            原先写的是"去改 RUNTIME_PLUGINS"，那条指引在 REQ-10 之后是错的。
+          -->
           <p v-if="isRuntime(draft.plugin)" class="card__hint">
-            启用后还需<strong>登录</strong>一次才能取到凭据 —— 下一步会直接打开登录面板。
+            授权会写进数据库。若代码尚未加载，启用后本页会显示「已启用 · 待重启」——
+            <strong>重启后自动加载</strong>，无需修改环境变量。代码已加载时，启用后还需登录一次。
           </p>
         </div>
 
@@ -410,6 +570,21 @@ async function onLoginChanged(): Promise<void> {
       @close="loginFor = null"
       @changed="onLoginChanged"
     />
+
+    <!-- 安装抽屉 -->
+    <PluginInstallDrawer
+      v-if="installing"
+      @close="installing = false"
+      @installed="onInstalled"
+    />
+
+    <!-- 卸载确认 -->
+    <PluginUninstallDialog
+      v-if="uninstalling"
+      :plugin="uninstalling"
+      @close="uninstalling = null"
+      @uninstalled="onUninstalled"
+    />
   </section>
 </template>
 
@@ -418,6 +593,18 @@ async function onLoginChanged(): Promise<void> {
 .page-title { font-size: var(--t-2xl); font-weight: 600; color: var(--fg); }
 .page-sub { font-size: var(--t-sm); color: var(--fg-3); margin-top: var(--s-2); max-width: 680px; line-height: 1.7; }
 .page-sub strong { color: var(--fg-2); }
+.counts { display: block; margin-top: var(--s-3); color: var(--fg-4); }
+.head-actions { display: flex; gap: var(--s-4); align-items: center; }
+
+/* REQ-12：待重启横幅。用警告色而不是错误色 —— 这不是故障，是"还没生效" */
+.banner {
+  padding: var(--s-5); margin-bottom: var(--s-5);
+  background: color-mix(in srgb, var(--warn) 8%, var(--card));
+  border: 1px solid var(--warn); border-left: 3px solid var(--warn); border-radius: var(--r-md);
+  font-size: var(--t-sm); color: var(--fg-2); line-height: 1.7;
+}
+.banner__title { font-weight: 600; color: var(--warn); margin-bottom: var(--s-3); }
+.banner__detail { color: var(--fg-3); }
 
 .notice {
   padding: var(--s-5); margin-bottom: var(--s-6);
@@ -425,6 +612,18 @@ async function onLoginChanged(): Promise<void> {
   border-radius: var(--r-md); font-size: var(--t-sm); color: var(--fg-3); line-height: 1.7;
 }
 .notice strong { color: var(--fg-2); }
+
+.filters { display: flex; flex-wrap: wrap; gap: var(--s-3); margin-bottom: var(--s-5); }
+.chip-btn {
+  padding: 3px var(--s-4); border-radius: var(--r-sm);
+  border: 1px solid var(--border-light); background: transparent;
+  color: var(--fg-3); font-family: inherit; font-size: var(--t-2xs); cursor: pointer;
+}
+.chip-btn:disabled { opacity: 0.45; cursor: default; }
+.chip-btn.is-on { border-color: var(--neon); color: var(--neon); }
+.chip-btn.tone-warn { color: var(--warn); }
+.chip-btn.tone-ok { color: var(--ok); }
+.chip-btn.tone-bad { color: var(--bad); }
 
 .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--r-lg); padding: var(--s-6); }
 .card__title { font-size: var(--t-md); font-weight: 600; color: var(--fg); }
@@ -436,24 +635,30 @@ async function onLoginChanged(): Promise<void> {
 
 .cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: var(--s-5); }
 .plugin { display: flex; flex-direction: column; }
-.plugin--on { border-left: 3px solid var(--ok); }
+/* 卡片左边框按状态着色：一眼能扫出"有几张是待重启/驻留" */
+.plugin--ok { border-left: 3px solid var(--ok); }
+.plugin--warn { border-left: 3px solid var(--warn); }
+.plugin--bad { border-left: 3px solid var(--bad); }
+.plugin--off { border-left: 3px solid var(--border-light); }
 .plugin__head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-4); }
 .plugin__name { font-size: var(--t-md); color: var(--fg); }
 .plugin__ver { font-size: var(--t-sm); margin-top: var(--s-2); }
 .tag { font-size: var(--t-2xs); padding: 2px var(--s-3); border-radius: var(--r-sm); border: 1px solid var(--border-light); white-space: nowrap; }
 .tag--ok { color: var(--ok); border-color: var(--ok); }
+.tag--warn { color: var(--warn); border-color: var(--warn); }
+.tag--bad { color: var(--bad); border-color: var(--bad); }
 .tag--off { color: var(--fg-4); }
 /* 运行时插件用告警色：它执行代码，视觉上不能与声明式同档 */
 .tag--rt { color: var(--warn); border-color: var(--warn); }
 .tag--decl { color: var(--fg-4); }
 .tags { display: flex; gap: var(--s-3); align-items: center; }
-.plugin--rt { border-left-color: var(--warn); }
 .pill {
   font-size: var(--t-2xs); padding: 1px var(--s-3); border-radius: var(--r-sm);
   border: 1px solid var(--border-light); color: var(--fg-2); white-space: nowrap;
 }
 .pill--rt { color: var(--warn); border-color: var(--warn); }
 .err-inline { color: var(--bad); word-break: break-all; }
+.warn-inline { color: var(--warn); }
 .env-row { display: flex; align-items: center; gap: var(--s-4); margin: var(--s-4) 0; flex-wrap: wrap; }
 .env {
   padding: var(--s-3) var(--s-4); background: var(--elevated);
@@ -473,7 +678,7 @@ async function onLoginChanged(): Promise<void> {
 .kv dt { color: var(--fg-4); }
 .kv dd { margin: 0; color: var(--fg-2); display: flex; flex-wrap: wrap; gap: var(--s-2); }
 .path { padding: 1px var(--s-3); background: var(--elevated); border-radius: var(--r-sm); word-break: break-all; }
-.plugin__actions { margin-top: auto; display: flex; justify-content: flex-end; }
+.plugin__actions { margin-top: auto; display: flex; justify-content: flex-end; gap: var(--s-3); flex-wrap: wrap; }
 
 .empty { text-align: center; padding: var(--s-9); }
 .empty__title { font-size: var(--t-md); color: var(--fg-2); margin-bottom: var(--s-3); }

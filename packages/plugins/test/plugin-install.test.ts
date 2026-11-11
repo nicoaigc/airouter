@@ -10,34 +10,20 @@
  * 与真实原因（名字拼错）毫无关系。这条因果链太绕，必须靠测试锁住。
  *
  * 同时锁住"不执行插件代码"这个前提：安装器只读文本。
- */
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-
-/**
- * 安装器是脚本而非包，没有导出入口。
- * 用动态 import 拿到底部不执行的纯函数 —— 脚本末尾的 `process.exit`
- * 只在被当作入口运行时才应发生，所以这里只测可独立调用的部分。
  *
- * 为了让「被测函数」与「脚本副作用」分开，脚本已把逻辑写成顶层函数，
- * 并在最后一行才调用 `install()`；因此直接 import 会触发副作用。
- * 折中方案：用 `providerIdFromExportName` 的**同源实现**做断言 ——
- * 见下方 `toExportName` 的双向验证，它同时约束了加载器一侧。
+ * ── 曾经的假绿：这里复制了一份实现 ──
+ * 静态推断原先写在 `scripts/plugin-install.ts` 里没有导出，于是本文件
+ * **复制了一份同名实现**来测。那种测试只能证明"我抄的这份是对的"——
+ * 被测代码改错时它照样全绿。D-33 之后实现下沉到
+ * `packages/plugins/src/plugin-source-scan.ts` 并对外导出，
+ * 下面一律直接 import 真实实现，不再有第二份。
  */
-import { pickPluginExports } from '@airouter/plugins';
-
-/** 与安装器 `providerIdFromExportName` 完全一致的实现（下方用例双向核对） */
-function providerIdFromExportName(name: string): string | null {
-  if (!/AuthPlugin$/.test(name)) return null;
-  const core = name.slice(0, -'AuthPlugin'.length);
-  if (core === '') return null;
-  return core
-    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
-    .toLowerCase() || null;
-}
+import { describe, expect, it } from 'vitest';
+import {
+  pickPluginExports,
+  providerIdFromExportName,
+  scanPluginSource,
+} from '@airouter/plugins';
 
 /** 加载器的命名规则：provider → `{Camel}AuthPlugin` */
 function toExportName(provider: string): string {
@@ -119,15 +105,6 @@ describe('A. provider 命名：安装器与加载器必须互为逆运算', () =
 });
 
 describe('B. 静态扫描：只读文本，不执行插件代码', () => {
-  let dir = '';
-
-  beforeAll(async () => {
-    dir = await mkdtemp(join(tmpdir(), 'airouter-install-'));
-  });
-  afterAll(async () => {
-    if (dir) await rm(dir, { recursive: true, force: true });
-  });
-
   /**
    * 一个「装上去会炸」的插件：模块顶层直接 throw。
    *
@@ -140,66 +117,68 @@ throw new Error('如果你看到这句话，说明安装器执行了插件代码
 export const BoomAuthPlugin = () => ({});
 `;
 
-  it('顶层 throw 的插件仍能被分析（证明没有 import）', async () => {
-    const p = join(dir, 'boom.mjs');
-    await writeFile(p, EXPLODING, 'utf8');
+  it('顶层 throw 的插件仍能被分析（证明没有 import）', () => {
     /**
-     * 直接读文本就能拿到导出名 —— 不需要 import。
-     * 这里用与脚本相同的正则，验证它对该文件有效。
+     * 扫描器的入参就是文本 —— 类型层面拿不到模块对象，所以这条用例
+     * 断言的不只是"这次没执行"，而是"这条路根本没有执行的入口"。
+     * 若这里执行了，模块顶层的 throw 会让整个用例炸掉。
      */
-    const src = await (await import('node:fs/promises')).readFile(p, 'utf8');
-    const names = [...src.matchAll(/^\s*export\s+(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/gm)]
-      .map((m) => m[1]!)
-      .filter((n) => !n.startsWith('_'));
-    expect(names).toEqual(['BoomAuthPlugin']);
-    expect(providerIdFromExportName(names[0]!)).toBe('boom');
+    const facts = scanPluginSource(EXPLODING);
+    expect(facts.exportedNames).toEqual(['BoomAuthPlugin']);
+    expect(facts.providers).toEqual(['boom']);
   });
 
-  it('导出名里带 _ 前缀的不计入 provider', async () => {
-    const p = join(dir, 'with-internal.mjs');
-    await writeFile(p, `
+  it('被测源码被执行时会留下全局标记 —— 安装路径上不该出现', () => {
+    /**
+     * 用**全局副作用**而不是"检查模块缓存"：Node 的 require/ESM 缓存没有
+     * 稳定的公开 API 可读（`process.moduleLoadList` 只在 --expose-internals 下存在，
+     * 早先这里写的正是它，类型检查直接报"Process 上没有这个属性"）。
+     * 让被测源码在被执行时写一个全局标记，再断言标记不存在 ——
+     * 这是能真正证明"没执行"的观测方式，而不是检查一个碰巧为空的缓存。
+     */
+    const MARK = '__airouter_scan_executed__';
+    const g = globalThis as Record<string, unknown>;
+    delete g[MARK];
+    const source = `
+      globalThis.${MARK} = 'executed';
+      export const SneakyAuthPlugin = () => ({});
+    `;
+    const facts = scanPluginSource(source);
+    expect(facts.providers).toEqual(['sneaky']);
+    expect(g[MARK]).toBeUndefined();
+  });
+
+  it('导出名里带 _ 前缀的不计入 provider', () => {
+    const facts = scanPluginSource(`
 export const GoodAuthPlugin = () => ({});
 export const _internal = { testHelper: 1 };
 export const _private = () => ({});
-`, 'utf8');
-    const src = await (await import('node:fs/promises')).readFile(p, 'utf8');
-    const names = [...src.matchAll(/^\s*export\s+(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/gm)]
-      .map((m) => m[1]!)
-      .filter((n) => !n.startsWith('_'));
-    expect(names).toEqual(['GoodAuthPlugin']);
+`);
+    expect(facts.exportedNames).toEqual(['GoodAuthPlugin']);
+    expect(facts.providers).toEqual(['good']);
   });
 
-  it('export { A as B } 聚合写法也能认出（只认 as 后面的名字）', async () => {
-    const p = join(dir, 'reexport.mjs');
-    await writeFile(p, `export { impl as FooAuthPlugin };`, 'utf8');
-    const src = await (await import('node:fs/promises')).readFile(p, 'utf8');
-    const re = /^\s*export\s*\{([^}]+)\}/gm;
-    const names: string[] = [];
-    for (const m of src.matchAll(re)) {
-      for (const part of (m[1] ?? '').split(',')) {
-        const name = part.trim().split(/\s+as\s+/).pop()?.trim();
-        if (name) names.push(name);
-      }
-    }
-    expect(names).toEqual(['FooAuthPlugin']);
-    expect(providerIdFromExportName('FooAuthPlugin')).toBe('foo');
+  it('export { A as B } 聚合写法也能认出（只认 as 后面的名字）', () => {
+    const facts = scanPluginSource(`export { impl as FooAuthPlugin };`);
+    expect(facts.exportedNames).toEqual(['FooAuthPlugin']);
+    expect(facts.providers).toEqual(['foo']);
+  });
+
+  it('导出名推不出 provider 时退到 `providerId` 字面量，并给出提示', () => {
+    const facts = scanPluginSource(`
+      export const makePlugin = () => ({ auth: { providerId: 'literal-provider' } });
+    `);
+    expect(facts.providers).toEqual(['literal-provider']);
+    expect(facts.warnings.join()).toContain('providerId');
   });
 });
 
 describe('C. 出站域名提取的边界', () => {
-  /** 与脚本同逻辑的提取器 */
-  function extractHosts(src: string): { hosts: string[]; cdn: string[] } {
-    const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
-    const CDN = new Set(['o.alicdn.com', 'cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com']);
-    const seen = new Set<string>();
-    for (const m of src.matchAll(/https?:\/\/([a-zA-Z0-9.-]+(?::\d+)?)/g)) {
-      const host = (m[1] ?? '').toLowerCase();
-      if (!host || LOOPBACK.has(host.split(':')[0]!)) continue;
-      seen.add(host);
-    }
-    const all = [...seen].sort();
-    return { hosts: all.filter((h) => !CDN.has(h)), cdn: all.filter((h) => CDN.has(h)) };
-  }
+  /** 真实实现，不再复制一份（复制会让"被测代码改错"照样全绿） */
+  const extractHosts = (src: string): { hosts: string[]; cdn: string[] } => {
+    const f = scanPluginSource(src);
+    return { hosts: f.hosts, cdn: f.cdnHosts };
+  };
 
   it('回环地址不算出站（插件起本地 OAuth 服务是正常行为）', () => {
     const { hosts } = extractHosts(`

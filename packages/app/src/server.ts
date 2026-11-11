@@ -44,8 +44,14 @@ const app = await buildApp({
    * "以为自己配了 least_conn，其实一直在走 priority"。
    */
   strategy: config.routeStrategy,
-  /* 运行时插件：只有列在这里的才会被 import（默认空 = 不执行任何第三方代码） */
-  enabledRuntimePlugins: new Set(config.enabledRuntimePlugins),
+  /**
+   * 运行时插件（REQ-10）：**授权源已迁到数据库**。
+   *
+   * 这里传 `RUNTIME_PLUGINS` 的值（而不是直接传 Set）是为了让 buildApp 走
+   * "DB 覆盖 env" 的求解：直接传 Set 等于显式覆写，会让界面上刚点过的"停用"
+   * 在下次重启时被环境变量里的旧配置顶回来 —— 撤销变成假的。
+   */
+  runtimePluginEnvIds: config.enabledRuntimePlugins,
   /**
    * 请求体上限。**必须显式传**：不传就用 buildApp 的兜底 16 MiB，
    * 而 `.env` 里的 `BODY_LIMIT_BYTES` 会变成纯装饰 ——

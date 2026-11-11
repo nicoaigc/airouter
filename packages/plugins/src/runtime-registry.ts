@@ -40,6 +40,29 @@ export interface RuntimePluginEntry {
   error: string | null;
   /** 清单里声明的 provider（加载失败也能知道它会提供什么） */
   providers: string[];
+  /**
+   * 加载结果的**结构化**表达。
+   *
+   * ── 为什么不能靠 `error` 字符串判断"是没启用还是加载炸了" ──
+   * 两种都带 `error`（未启用也要给原因，见下方注释），于是管理面只能靠
+   * 匹配 'not enabled' 前缀去区分 —— 那是把一个语义判断绑在文案上，
+   * 改一个字就会静默把「已启用 · 待重启」显示成「加载失败」。
+   * 而这两个状态给使用者的下一步动作完全相反：一个去重启，一个去修代码。
+   */
+  loadOutcome: 'loaded' | 'skipped_not_enabled' | 'failed';
+  /**
+   * 卸载时刻（内存态，不落库）。
+   *
+   * ── 为什么卸载后仍然留着 entry，只是打个标记 ──
+   * REQ-14 要求卸载后列表里**不能消失** —— 消失了使用者会以为已经彻底清掉，
+   * 而实际上代码还在进程里跑着（Node 无法 unloading 已 `import()` 的 ESM，
+   * 闭包里握着的 token 也一起驻留）。所以这里如实保留 entry：
+   * `present` 判 false（磁盘没了）、`codeResident` 判 true（代码还在），
+   * 列表于是能显示「已停止 · 代码驻留」这个一等状态，而不是靠注释说明。
+   *
+   * 反过来说：想"卸载即腾内存"就只能放弃"列表可见"，二者不可兼得。
+   */
+  uninstalledAt?: Date | null;
 }
 
 export interface RuntimeLoadReport {
@@ -82,6 +105,47 @@ export class RuntimePluginRegistry {
 
   all(): RuntimePluginEntry[] {
     return [...this.entries.values()];
+  }
+
+  /**
+   * 卸载后打标记，**不删 entry、不摘 `plugin` 实例**。
+   *
+   * 摘掉的后果：`findByProvider` 立刻返回 null，正在进行中的投递虽然不受影响
+   * （已拿到 fetch），但"列表里看不见它"会让使用者以为彻底清掉了 ——
+   * 而进程里那段代码仍然持有 token、仍然能被闭包调用。保留 entry 才能如实
+   * 说出"文件没了、代码还在"。
+   *
+   * 不存在的 id 不抛错：卸载是幂等的，重复 DELETE 应得到同样的结果，
+   * 而不是 404（使用者可能只是刷新后重点了一次）。
+   */
+  markUninstalled(id: string): void {
+    const e = this.entries.get(id);
+    if (!e) return;
+    this.entries.set(id, { ...e, uninstalledAt: new Date() });
+  }
+
+  /**
+   * 磁盘上仍然存在的插件 id 集合。
+   *
+   * 为什么不直接用 `all().map(e => e.id)`：卸载后 entry 还在（见上），
+   * 而"列表里显示"与"磁盘上有"是两个维度 —— 混成一个会让
+   * `GET /plugins` 把已卸载的插件报成 `present: true`。
+   */
+  presentIds(): Set<string> {
+    const out = new Set<string>();
+    for (const e of this.entries.values()) {
+      if (!e.uninstalledAt) out.add(e.id);
+    }
+    return out;
+  }
+
+  /** 代码驻留（卸载后 entry 仍持有 plugin 实例）的插件 id 集合 */
+  residentIds(): Set<string> {
+    const out = new Set<string>();
+    for (const e of this.entries.values()) {
+      if (e.uninstalledAt && e.plugin !== null) out.add(e.id);
+    }
+    return out;
   }
 
   countLoaded(): number {
@@ -178,6 +242,7 @@ export async function loadRuntimePluginsFromDir(
          */
         error: 'not enabled (enable it in the plugin list first)',
         providers: [...manifest.runtime.providers],
+        loadOutcome: 'skipped_not_enabled',
       });
       notLoaded.push({ id: manifest.id, reason: 'not enabled' });
       continue;
@@ -197,6 +262,7 @@ export async function loadRuntimePluginsFromDir(
         plugin: null,
         error: `${result.reason}${result.detail ? `: ${result.detail}` : ''}`,
         providers: [...manifest.runtime.providers],
+        loadOutcome: 'failed',
       });
       notLoaded.push({ id: manifest.id, reason: result.reason });
       continue;
@@ -208,6 +274,7 @@ export async function loadRuntimePluginsFromDir(
       plugin: result.plugin,
       error: null,
       providers: [...manifest.runtime.providers],
+      loadOutcome: 'loaded',
     });
     loaded.push(manifest.id);
   }

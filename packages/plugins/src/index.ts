@@ -19,6 +19,7 @@
  */
 export * from './registry';
 export * from './loader';
+export * from './plugin-source-scan';
 export * from './subscription';
 export * from './materialize';
 export * from './runtime';

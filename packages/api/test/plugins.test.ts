@@ -440,8 +440,8 @@ describe('E. HTTP：启用 / 停用（FR-24 / FR-25）', () => {
 
     const acc = (await listSuppliers(db)).find((s) => s.providerType === 'plugin:cursor-sub');
     expect(acc?.status).toBe('disabled');
-    // 绑定保留（不删配置）
-    expect(res.json().note).toContain('bindings');
+    // 绑定保留（不删配置）—— 文案已中文化，语义不变
+    expect(res.json().note).toContain('绑定');
     await app.close();
   });
 

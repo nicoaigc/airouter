@@ -11,9 +11,13 @@ import {
   type RuntimePluginRegistry,
 } from '@airouter/plugins';
 import {
+  backfillPluginRegistry,
+  listPluginRegistry,
   loadRateLimitStrategies,
+  resolveEnabledPluginIds,
   setPluginCredential,
   type Database,
+  type EnabledResolution,
   type RetentionPolicy,
 } from '@airouter/storage';
 import { IdempotencyCache, RateLimiter, createCircuitBreaker, createInflightTracker, createRoundRobinCursor } from '@airouter/core';
@@ -110,14 +114,26 @@ export interface BuildAppOptions {
   /**
    * 已启用的运行时插件 id 集合（D-31）。
    *
-   * **未列出的运行时插件不会被 `import()`** —— 装了不等于启用，
-   * 一份可执行代码安静躺在内存里本身就是风险面。
+   * **这是显式覆写，会跳过数据库求解。** 只给测试用：测试需要精确控制
+   * "这一个插件加载 / 不加载"，而走求解就要先往 `plugin_registry` 写行，
+   * 那会让每个测试都被迫关心授权求解的实现。
    *
-   * 由服务入口从配置/持久层给出，而不是让 buildApp 自己去查库：
-   * 加载必须发生在注册路由之前，而那时 DB 可能还没就绪（测试里很常见）。
+   * 生产入口请用 `runtimePluginEnvIds`（`RUNTIME_PLUGINS` 兼容层的值），
+   * 由本文件按 DB 覆盖 env 的语义求解 —— 直接传这个字段等于绕过授权表，
+   * 于是界面上点了"停用"、重启后又活了过来（撤销是假的）。
    */
   enabledRuntimePlugins?: Set<string>;
-  /** 运行时插件注册表；不传则每进程一个 */
+  /**
+   * `RUNTIME_PLUGINS` 兼容层的值（REQ-10）。
+   *
+   * 只作为**一次性导入源**：DB 无行时采纳并回填，DB 有行时以行为准。
+   * 与 `enabledRuntimePlugins` 的分工是"语义 vs 覆写"，不是"新 vs 旧"。
+   */
+  runtimePluginEnvIds?: string[];
+  /**
+   * 刻意保留为可选：`pluginDir` 的默认值在 `@airouter/plugins` 里，
+   * 但运行时插件的安装/卸载必须知道落盘根目录，两个默认值写两遍迟早分叉。
+   */
   runtimePlugins?: RuntimePluginRegistry;
   /** 登录会话管理器；不传则每进程一个（进程重启后需重新登录） */
   loginSessions?: LoginSessionManager;
@@ -261,10 +277,47 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const runtimeRegistry = options.runtimePlugins ?? createRuntimePluginRegistry();
   const loginSessions = options.loginSessions ?? new LoginSessionManager();
   if (options.database) {
+    /**
+     * ── 授权源求解：DB 覆盖 env，绝不并集（REQ-10 / §3.3）──
+     *
+     * 必须发生在这里 —— `loadRuntimePluginsFromDir` 之前、`options.database`
+     * 已确定之后。放到加载之后就没有意义了（集合已经用掉），放到更前面则
+     * 数据库可能还不存在。
+     *
+     * 为什么 `enabledRuntimePlugins` 一旦传了就**跳过求解**：它是测试用的
+     * 显式覆写。若还去查库，一个只想过"加载/不加载"两态的测试就得先
+     * 理解整套授权语义，测试与被测逻辑耦合到没有价值。
+     */
+    let resolution: EnabledResolution | null = null;
+    let enabledIds: Set<string>;
+    if (options.enabledRuntimePlugins) {
+      enabledIds = options.enabledRuntimePlugins;
+    } else {
+      resolution = await resolveEnabledPluginIds(
+        options.database,
+        options.runtimePluginEnvIds ?? [],
+      );
+      enabledIds = resolution.enabled;
+    }
+
+    /**
+     * `shadowed` 必须 warn，不能静默忽略。
+     *
+     * 这组 id 的特征是"env 里还写着、但界面已经停用了"。静默忽略的后果是
+     * 使用者看着 `RUNTIME_PLUGINS=autoclaw` 却怎么也不加载，只能去怀疑
+     * 路径、权限、哈希 —— 而真实原因是库里那行 `enabled=false`，一句话就能说清。
+     */
+    if (resolution && resolution.shadowed.length > 0) {
+      app.log.warn(
+        { shadowed: resolution.shadowed },
+        '[plugins] RUNTIME_PLUGINS 里仍列着这些插件，但数据库已把它们停用 —— 以数据库为准（建议从环境变量里删掉）',
+      );
+    }
+
     const rtLoad = await loadRuntimePluginsFromDir(
       runtimeRegistry,
       pluginDir,
-      options.enabledRuntimePlugins ?? new Set<string>(),
+      enabledIds,
       {
         auth: {
           set: async (provider, auth) => {
@@ -304,6 +357,87 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     if (rtLoad.rejected.length > 0) {
       app.log.warn({ rejected: rtLoad.rejected }, '[plugins] 运行时插件清单被拒绝');
+    }
+
+    /**
+     * ── 回填必须在加载**之后**（REQ-10）──
+     *
+     * 只有加载完才知道磁盘上那份清单真实的 `version` 与 `permissions`。
+     * 在加载前回填只能猜，而猜出来的 permissions 会进
+     * `plugin_registry.permissions`，成为界面展示与指纹校验的一部分 ——
+     * 那是一条"库里写的和磁盘不一样"且永不报错的缺陷。
+     *
+     * 只回填**确实加载出 entry** 的 id：env 列了但磁盘没目录的，写库等于
+     * 给一行指向不存在目录的记录，下次启动会加载失败且原因指向"文件不见了"。
+     */
+    if (resolution && resolution.backfill.length > 0) {
+      const loadedIds = new Set(rtLoad.loaded);
+      const rows = resolution.backfill
+        .filter((id) => loadedIds.has(id))
+        .map((id) => {
+          const entry = runtimeRegistry.get(id);
+          const manifest = entry?.manifest;
+          if (!manifest) return null;
+          return {
+            id,
+            version: manifest.version,
+            permissions: {
+              readablePaths: [...manifest.permissions.readablePaths],
+              allowedOutboundHosts: [...manifest.permissions.allowedOutboundHosts],
+              mayDecryptSecrets: manifest.permissions.mayDecryptSecrets,
+              mayReadSystemCredentials: manifest.permissions.mayReadSystemCredentials,
+            },
+            fingerprint: (manifest.runtime?.sha256 ?? '').slice(0, 16),
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+
+      const missing = resolution.backfill.filter((id) => !loadedIds.has(id));
+      if (missing.length > 0) {
+        /**
+         * 不写库、只 warn：这些 id 在 env 里但磁盘上没有（或加载失败）。
+         * 写库会让下次启动"库里说有、磁盘上没有"，而那条错误只会说
+         * "manifest 读不到"，不指向"你环境变量写错了名字"。
+         */
+        app.log.warn(
+          { ids: missing },
+          '[plugins] RUNTIME_PLUGINS 里这些 id 没有对应磁盘目录或加载失败，不回填数据库',
+        );
+      }
+      if (rows.length > 0) {
+        await backfillPluginRegistry(options.database, rows);
+        app.log.info(
+          { backfilled: rows.map((r) => r.id) },
+          '[plugins] 已把 RUNTIME_PLUGINS 的插件回填进 plugin_registry（此后以数据库为准）',
+        );
+      }
+    }
+
+    /**
+     * ── 指纹校验（REQ-21）──
+     *
+     * `plugin_registry.fingerprint` 存的是**入口文件 sha256 前 16 位**
+     * （§8-1 拍板），与运行时 `manifest.runtime.sha256` 同源，因此可以直接
+     * 前缀比对。这里只 warn：清单被外部改过不代表一定要拒绝启动 ——
+     * 拒绝会让"改错一个字"变成"网关起不来"，而加载器自己的闸门②
+     * （哈希比对）已经拒绝加载了那份代码。管理面把它显示成
+     * `manifestModified` 让人去看，是更合适的处理。
+     */
+    const registryRows = await listPluginRegistry(options.database);
+    const fpById = new Map(registryRows.map((r) => [r.pluginId, r.fingerprint]));
+    const modified: Array<{ id: string; pinned: string; onDisk: string }> = [];
+    for (const entry of runtimeRegistry.all()) {
+      const pinned = fpById.get(entry.id);
+      const onDisk = (entry.manifest.runtime?.sha256 ?? '').slice(0, 16);
+      if (!pinned || !onDisk) continue;
+      if (onDisk.startsWith(pinned)) continue;
+      modified.push({ id: entry.id, pinned, onDisk });
+    }
+    if (modified.length > 0) {
+      app.log.warn(
+        { modified },
+        '[plugins] 清单指纹与数据库记录不一致 —— 磁盘上的插件被外部修改过',
+      );
     }
   }
 
@@ -629,6 +763,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       registry,
       runtimeRegistry,
       loginSessions,
+      pluginDir,
       ...(options.pluginHomeDir ? { homeDir: options.pluginHomeDir } : {}),
     });
   } else {

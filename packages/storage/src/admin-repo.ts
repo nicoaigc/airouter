@@ -288,6 +288,22 @@ export async function deleteAccount(
   };
 }
 
+/**
+ * 某账户挂着的别名绑定数。
+ *
+ * 卸载插件时必须**前后各数一次**才能证明"绑定没被动过"（REQ-13）。
+ * 只在卸载后数一次是不够的：那个值只能说明"现在有 N 条"，
+ * 而使用者真正担心的是"我原有的绑定是不是被连带删了"——
+ * 这是一个**差分**断言，只有一个数无法回答。
+ */
+export async function countAccountBindings(db: Database, accountPk: string): Promise<number> {
+  const rows = await db
+    .select({ n: count() })
+    .from(aliasBindings)
+    .where(eq(aliasBindings.accountPk, accountPk));
+  return Number(rows[0]?.n ?? 0);
+}
+
 /* ── 账户下的上游 Key ─────────────────────────────────────── */
 
 /** 把库行转成对外视图：明文在此处被替换为掩码，永不外流。 */

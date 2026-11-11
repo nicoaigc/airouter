@@ -380,10 +380,37 @@ export interface SyncRunView {
 
 /* ── 插件（FR-23/24/25）── */
 
+/**
+ * 插件四维状态（PRD §3.1）。**判定在后端**，前端只做文案映射 ——
+ * 前端自行推导必然与后端漂移（D-32 的教训）。
+ */
+export type PluginState =
+  | 'installed_disabled'
+  | 'awaiting_restart'
+  | 'loaded_no_credential'
+  | 'ready'
+  | 'load_failed'
+  | 'stopped_code_resident';
+
 export interface PluginSummary {
   id: string;
   version: string;
+  /** **代码是否在进程里**（语义未变，别拿它当"授权"用） */
   enabled: boolean;
+  /**
+   * DB 授权（`plugin_registry.enabled`）。
+   * 与 `enabled` 正交：授权了但没加载 = 待重启；加载了但没授权 = 代码驻留。
+   */
+  authorized: boolean;
+  /** 磁盘目录是否存在（卸载后为 false，但 entry 仍在列表里） */
+  present: boolean;
+  codeLoaded: boolean;
+  /** 卸载/停用后代码仍在内存中：执行权限要重启才真正撤销 */
+  codeResident: boolean;
+  credentialsPresent: boolean;
+  /** REQ-21：DB 指纹与磁盘清单不一致（插件被外部修改过） */
+  manifestModified: boolean;
+  state: PluginState;
   protocols: string[];
   permissions: {
     readablePaths: string[];
@@ -405,6 +432,80 @@ export interface PluginSummary {
   pinnedSha256?: string | null;
   /** 运行时插件的加载错误；null 表示加载成功或未启用 */
   loadError?: string | null;
+  /** 安装时的原始文件名（只作追溯，绝不参与路径） */
+  originalFilename?: string | null;
+}
+
+export interface PluginListResponse {
+  data: PluginSummary[];
+  meta?: {
+    /** 授权了但代码未加载的插件数 —— 顶部横幅的口径（REQ-12） */
+    restartPending: number;
+  };
+}
+
+/** 预检结果（REQ-07：这些事实必须让人看过才能提交） */
+export interface PluginInstallPreview {
+  id: string;
+  idValid: boolean;
+  filename: string;
+  bytes: number;
+  /** 完整 sha256，不是截断值 —— 人要能整串核对 */
+  sha256: string;
+  providers: string[];
+  hosts: string[];
+  cdnHosts: string[];
+  exportedNames: string[];
+  warnings: string[];
+  exists: boolean;
+  /** 目录在但清单坏了：仍可覆盖修复（REQ-22） */
+  existingCorrupted: boolean;
+  existingSha256: string | null;
+  existingHosts: string[];
+  existingProviders: string[];
+  existingVersion: string | null;
+  /** 覆盖时域名差异（REQ-18）：域名变化比哈希变化更该被人看一眼 */
+  hostsAdded: string[];
+  hostsRemoved: string[];
+  canCommit: boolean;
+  blockReason?: string;
+  blockReasons: string[];
+}
+
+export interface PluginInstallResult {
+  id: string;
+  sha256: string;
+  bytes: number;
+  originalFilename: string;
+  version: string;
+  /** 恒 true：代码进进程只有"启动时 import()"一条路 */
+  requiresRestart: true;
+  nextAction: 'enable';
+  overwritten: boolean;
+  /** 覆盖等于撤销此前的执行授权（REQ-08） */
+  revoked: boolean;
+  /** 旧版代码仍在内存里，重启后才是新代码 */
+  codeStillLoaded: boolean;
+  accountDisabled: boolean;
+  providers: string[];
+  /** `inferred` = 本次从源码推断；`manual` = 人工填的 */
+  providersSource: 'inferred' | 'manual';
+  hosts: string[];
+  message: string;
+}
+
+export interface PluginUninstallResult {
+  id: string;
+  removed: boolean;
+  accountDisabled: boolean;
+  credentialsCleared: number;
+  /** REQ-13：绑定行数（前后必须不变） */
+  bindingsKept: number;
+  bindingsUnchanged: boolean;
+  codeStillLoaded: boolean;
+  requiresRestart: true;
+  sessionsDiscarded: number;
+  message: string;
 }
 
 /** 单个 provider 的登录方式（`GET /plugins/:id/auth`） */
@@ -595,7 +696,7 @@ export const api = {
     request<{ data: SyncRunView[] }>('/model-catalog/sync-runs', { query: { limit } }),
 
   /* 插件：启用必须逐项确认清单声明的可读路径，缺一条服务端就拒绝 */
-  plugins: () => request<{ data: PluginSummary[] }>('/plugins'),
+  plugins: () => request<PluginListResponse>('/plugins'),
   enablePlugin: (
     id: string,
     acknowledgedPaths: string[],
@@ -634,4 +735,33 @@ export const api = {
   /* 限流策略 */
   rateLimit: () => request<RateLimitState>('/rate-limit'),
   reloadRateLimit: () => request<{ reloaded: number }>('/rate-limit/reload', { method: 'POST' }),
+
+  /**
+   * 插件安装 / 卸载（REQ-01 ~ REQ-22）。
+   *
+   * ── 为什么上传走 base64 而不是 multipart ──
+   * 本机边界（ADR-014）要求**所有管理面写操作**携带 `application/json`，
+   * `multipart/form-data` 会被 403 `non_json_content_type` 挡下。
+   * 代价是前端要持有这份 base64 再传一次（服务端因此不需要临时目录）：
+   * 少一个可写路径，就少一个攻击面。
+   */
+  pluginInstallPreview: (body: { filename: string; contentBase64: string }) =>
+    request<PluginInstallPreview>('/plugins/install/preview', { method: 'POST', body }),
+
+  pluginInstall: (body: {
+    filename: string;
+    contentBase64: string;
+    id: string;
+    /** 预检时算出的完整哈希；服务端会重算并比对，不一致即 400 且不写盘 */
+    sha256: string;
+    /** 人工纠正的 provider（逗号分隔也行，服务端会归一化） */
+    providers?: string[];
+    version?: string;
+    /** 覆盖已存在插件必须显式带上（等于确认撤销此前的执行授权） */
+    overwrite?: boolean;
+  }) => request<PluginInstallResult>('/plugins/install', { method: 'POST', body }),
+
+  /** DELETE 走既有 request，它已带 `application/json`，满足本机边界 */
+  pluginUninstall: (id: string) =>
+    request<PluginUninstallResult>(`/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };

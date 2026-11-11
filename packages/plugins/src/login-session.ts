@@ -328,6 +328,28 @@ export class LoginSessionManager {
     return this.sessions.delete(sessionId);
   }
 
+  /**
+   * 清掉某插件的全部挂起会话，返回清掉的条数。
+   *
+   * ── 为什么卸载时必须调 ──
+   * 卸载后插件的 `plugin_credentials` 已被删（Q-3），但一个还在
+   * `pending` 的会话仍握着插件的 `callback` 闭包。前端还在轮询它，
+   * 用户可能刚好在那一刻完成浏览器授权 —— 于是凭据被**重新写回**
+   * 一个已经卸载的插件名下，表现为"卸载了却出现了登录成功的账号"。
+   *
+   * 清掉会话后前端会拿到 404，得到的是"会话已过期，请重新发起登录"，
+   * 与真实情况（插件已被卸载）在方向上一致。
+   */
+  discardByPlugin(pluginId: string): number {
+    let n = 0;
+    for (const [id, rec] of this.sessions) {
+      if (rec.pluginId !== pluginId) continue;
+      this.sessions.delete(id);
+      n += 1;
+    }
+    return n;
+  }
+
   /** 供测试与排障：当前会话数 */
   size(): number {
     return this.sessions.size;

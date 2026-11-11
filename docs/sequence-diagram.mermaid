@@ -1,0 +1,76 @@
+sequenceDiagram
+  autonumber
+  participant W as Web(PluginInstallDrawer)
+  participant A as api/plugin-install-routes
+  participant S as plugins/plugin-source-scan
+  participant D as api/plugin-disk
+  participant DB as storage/plugin-registry-repo
+  participant R as plugins/RuntimePluginRegistry
+  participant B as app.ts/buildApp
+
+  rect rgb(240, 244, 252)
+  Note over W,DB: 阶段一 · preview（不落盘）
+  W->>A: POST /plugins/install/preview { filename, contentBase64 }
+  A->>A: base64 解码 → 字节数/扩展名/0 字节校验（1 MiB = 1,048,576 B）
+  A->>S: scanPluginSource(text)
+  S-->>A: { bytes, sha256, providers, hosts, cdnHosts, exportedNames, warnings }
+  A->>D: readExistingManifest(root, id)  // 只读，无写入
+  D-->>A: exists / existingSha256 / existingHosts / existingProviders
+  A-->>W: 预检结果 + hostsAdded[] / hostsRemoved[] + canCommit / blockReason
+  Note over W: 人看域名与 provider，勾选「我同意执行这段代码」（REQ-07）
+  end
+
+  rect rgb(244, 250, 240)
+  Note over W,DB: 阶段二 · commit（落盘 + 写库）
+  W->>A: POST /plugins/install { filename, contentBase64, id, sha256, providers?, version?, overwrite? }
+  A->>A: assertPluginId(id) → 正则 + 保留名；断言 id 未在 preview 后被偷换
+  A->>S: scanPluginSource(text)   // 重算，绝不信任预览结果（E3）
+  A->>A: sha256 比对 → 不一致即 400 install_content_changed，不写盘
+  A->>A: providers 以本次推断为准；providersSource = 'inferred' | 'manual'
+  A->>D: assertSafePluginDir(root, id)  // resolve 后必须 startsWith(root + sep)，E4
+  A->>D: writeStaged(root/.staging-{id}-{rand}) → rename 到 runtime/{id}
+  A->>DB: upsertPluginRegistry({ enabled: false, enabledAt: null, fingerprint })
+  alt 写库失败（REQ-22）
+    A->>D: removePluginDir(root, id)   // 回滚，不留「文件在、库没有」
+    A-->>W: 500 install_registry_write_failed（message 说明已回滚）
+  else 写库成功
+    A->>DB: changeSupplierStatus(account, 'disabled')  // E2：旧代码不得继续被选路
+    A->>R: 若已存在 entry 且 plugin !== null → codeStillLoaded = true
+    A-->>W: { id, sha256, requiresRestart: true, nextAction: 'enable', revoked, codeStillLoaded }
+  end
+  end
+
+  rect rgb(252, 244, 244)
+  Note over W,R: 卸载（Q-2 删 registry 行、Q-3 删凭据）
+  W->>A: DELETE /plugins/:id（无体）
+  A->>R: get(id) → codeStillLoaded = plugin !== null
+  A->>D: assertSafePluginDir + removePluginDir（递归）
+  D-->>A: removed | 失败 → 500 uninstall_dir_failed（DB 不动，避免半拆）
+  A->>DB: changeSupplierStatus(account, 'disabled')   // 账户保留、alias_bindings 行数不变
+  A->>DB: clearPluginCredential(pluginId, provider) × N
+  A->>DB: deletePluginRegistry(pluginId)
+  A->>DB: recordOperation('plugin.uninstall', pluginId, 'ok')
+  A->>R: markUninstalled(id)   // entry 保留、plugin 实例保留、present=false
+  A->>A: loginSessions.discardByPlugin(id)
+  A-->>W: { removed, accountDisabled, credentialsCleared, bindingsKept, codeStillLoaded, requiresRestart }
+  end
+
+  rect rgb(250, 248, 240)
+  Note over DB,R: 启动加载求解（DB 覆盖 env，绝不并集）
+  B->>DB: resolveEnabledPluginIds(db, envIds)
+  DB-->>B: { enabled: Set, backfill: string[], shadowed: string[] }
+  B->>B: shadowed 逐条 log.warn（「RUNTIME_PLUGINS 仍列 {id} 但已被界面停用」）
+  B->>R: loadRuntimePluginsFromDir(registry, dir, enabled, host)
+  R->>R: 未在 enabled 中的插件：只 set entry，plugin=null，error='not enabled'
+  B->>DB: backfillPluginRegistry(backfill ∩ 磁盘上确实加载成功的 id)
+  B->>R: 对每个 loaded 校验 fingerprint（REQ-21，不一致 warn + manifestModified）
+  end
+
+  rect rgb(246, 246, 246)
+  Note over A,R: 状态呈现（后端单点计算，前端只做映射）
+  W->>A: GET /plugins
+  A->>DB: listPluginRegistry()
+  A->>R: all() → 每 entry 的 plugin / error / uninstalledAt
+  A-->>W: PluginSummary[]（含 state / present / authorized / codeLoaded / codeResident / credentialsPresent）
+  Note over W: state → { label, tone, primaryAction } 纯映射（plugin-status.ts）
+  end
