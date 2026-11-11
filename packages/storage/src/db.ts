@@ -184,6 +184,7 @@ const TRUNCATE_ORDER = [
   'accounts',
   'provider_types',
   'plugin_registry',
+  'plugin_credentials',
 ] as const;
 
 export async function truncateAllTables(db: Database): Promise<void> {

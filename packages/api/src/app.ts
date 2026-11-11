@@ -2,11 +2,20 @@ import Fastify, { LogController, type FastifyInstance, type FastifyReply, type F
 import { ERROR_CODES, errorBody, type ReadyPayload } from '@airouter/contracts';
 import {
   createPluginRegistry,
+  createRuntimePluginRegistry,
   DEFAULT_PLUGIN_DIR,
   loadPluginsFromDir,
+  loadRuntimePluginsFromDir,
+  LoginSessionManager,
   type PluginRegistry,
+  type RuntimePluginRegistry,
 } from '@airouter/plugins';
-import { loadRateLimitStrategies, type Database, type RetentionPolicy } from '@airouter/storage';
+import {
+  loadRateLimitStrategies,
+  setPluginCredential,
+  type Database,
+  type RetentionPolicy,
+} from '@airouter/storage';
 import { IdempotencyCache, RateLimiter, createCircuitBreaker, createInflightTracker, createRoundRobinCursor } from '@airouter/core';
 import type { CircuitBreaker, InflightTracker, RouteOrdering, RoundRobinCursor } from '@airouter/core';
 import type { deliver, StreamOpenOptions, StreamOpenResult } from '@airouter/upstream';
@@ -98,6 +107,20 @@ export interface BuildAppOptions {
   pluginHomeDir?: string;
   /** 插件清单目录，默认仓库根的 plugins/ */
   pluginDir?: string;
+  /**
+   * 已启用的运行时插件 id 集合（D-31）。
+   *
+   * **未列出的运行时插件不会被 `import()`** —— 装了不等于启用，
+   * 一份可执行代码安静躺在内存里本身就是风险面。
+   *
+   * 由服务入口从配置/持久层给出，而不是让 buildApp 自己去查库：
+   * 加载必须发生在注册路由之前，而那时 DB 可能还没就绪（测试里很常见）。
+   */
+  enabledRuntimePlugins?: Set<string>;
+  /** 运行时插件注册表；不传则每进程一个 */
+  runtimePlugins?: RuntimePluginRegistry;
+  /** 登录会话管理器；不传则每进程一个（进程重启后需重新登录） */
+  loginSessions?: LoginSessionManager;
   /**
    * 日志保留与容量策略。由服务入口从 AppConfig 注入，让「自动清理」与
    * 管理面「立即清理」用同一套阈值；不传则用 storage 层默认值（8 天 / 5 万行）。
@@ -220,6 +243,68 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
      * "其它供应商能力不受影响"）。但必须是 warn —— 用 info 会被日志级别过滤掉。
      */
     app.log.warn({ rejected: pluginLoad.rejected }, '[plugins] 部分插件清单被拒绝');
+  }
+
+  /**
+   * 运行时（可执行）插件（D-31）。
+   *
+   * ── 为什么要传 enabledIds ──
+   * **未启用的插件连 import 都不做**：装了不等于启用，
+   * "一份可执行代码安静地躺在内存里"本身就是一个风险面。
+   *
+   * ── host.auth.set 做什么 ──
+   * 插件续期后会调 `client.auth.set(provider, auth)` 把新凭据交回来。
+   * 这里把它写进 plugin_credentials —— 若只存在内存里，
+   * 进程重启后就有了一份已作废的 refresh（OAuth 的 refresh 是一次性的），
+   * 表现为"重启后必须重新登录"。
+   */
+  const runtimeRegistry = options.runtimePlugins ?? createRuntimePluginRegistry();
+  const loginSessions = options.loginSessions ?? new LoginSessionManager();
+  if (options.database) {
+    const rtLoad = await loadRuntimePluginsFromDir(
+      runtimeRegistry,
+      pluginDir,
+      options.enabledRuntimePlugins ?? new Set<string>(),
+      {
+        auth: {
+          set: async (provider, auth) => {
+            /**
+             * 通过 provider 反查插件 id：插件的 `auth.set` 只知道自己叫什么 provider。
+             * 查不到时**静默丢弃**是错的 —— 那会让"续期成功了但没存下来"
+             * 变成一件无声无息的事，下次过期才发现。记 warn。
+             */
+            const found = runtimeRegistry.findByProvider(provider);
+            if (!found) {
+              app.log.warn({ provider }, '[plugins] runtime plugin called auth.set for unknown provider');
+              return;
+            }
+            const a = auth as Record<string, unknown>;
+            await setPluginCredential(options.database!, {
+              pluginId: found.entry.id,
+              provider,
+              accessToken: String(a.access ?? ''),
+              refreshToken: (a.refresh as string | undefined) ?? null,
+              expiresAt: typeof a.expires === 'number' ? a.expires : null,
+              accountId: (a.accountId as string | undefined) ?? null,
+              meta: null,
+            });
+          },
+        },
+      },
+    );
+    if (rtLoad.loaded.length > 0) {
+      app.log.info({ loaded: rtLoad.loaded }, '[plugins] 运行时插件已加载');
+    }
+    /**
+     * 未加载的用 warn 而不是 info：使用者需要知道"我启用了但没生效"，
+     * 而 info 会被日志级别过滤掉。
+     */
+    if (rtLoad.notLoaded.length > 0) {
+      app.log.warn({ notLoaded: rtLoad.notLoaded }, '[plugins] 运行时插件未加载');
+    }
+    if (rtLoad.rejected.length > 0) {
+      app.log.warn({ rejected: rtLoad.rejected }, '[plugins] 运行时插件清单被拒绝');
+    }
   }
 
   /**
@@ -469,6 +554,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       breaker: sharedBreaker,
       rrCursor: sharedRrCursor,
       inflight: sharedInflight,
+      runtimePlugins: runtimeRegistry,
       ...(options.quota ? { quota: options.quota } : {}),
       limiter,
       idempotency: idemCache,
@@ -490,6 +576,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       breaker: sharedBreaker,
       rrCursor: sharedRrCursor,
       inflight: sharedInflight,
+      runtimePlugins: runtimeRegistry,
       ...(options.quota ? { quota: options.quota } : {}),
       limiter,
       idempotency: idemCache,
@@ -540,6 +627,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     registerPluginRoutes(app, {
       database: options.database,
       registry,
+      runtimeRegistry,
+      loginSessions,
       ...(options.pluginHomeDir ? { homeDir: options.pluginHomeDir } : {}),
     });
   } else {

@@ -20,32 +20,28 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ERROR_CODES, errorBody } from '@airouter/contracts';
 import { redactText, summarizeFailures, tryCandidates, classifyStopSignal, type ExpandedCandidate } from '@airouter/core';
 
-import { deliver, openStream, type StreamOpenOptions, type StreamOpenResult, type UpstreamFailure } from '@airouter/upstream';
+import { deliver, openStream, type UpstreamFailure } from '@airouter/upstream';
 import {
   extractShape,
   reserveQuotaSlot,
   listAliases,
   pickSecretForDelivery,
-  type Database,
 } from '@airouter/storage';
 import {
   arrangeCandidates,
   createInflightTracker,
   createRoundRobinCursor,
-  type RoundRobinCursor,
-  type InflightTracker,
   type AttemptFailure,
   classifyError,
   createCircuitBreaker,
   parseRemainingQuota,
-  type CircuitBreaker,
-  type IdempotencyCache,
-  type RateLimiter,
-  type RouteOrdering,
 } from '@airouter/core';
+import { createRuntimePluginRegistry } from '@airouter/plugins';
 import { createSseWriter } from './sse-writer';
 import { isTerminalFailure } from './stop-signal';
+import { type ChatBody, type DataPlaneOptions, validateChatBody } from './chat-body';
 import { expandCandidates } from './candidate-expand';
+import { isPluginLocalFailure, pluginFetchFor, type PluginBridgeDeps } from './plugin-bridge';
 import { normalizeUsage } from './usage';
 import { prefetchUntilCommittable } from './stream-commit';
 import { safeLog } from './safe-log';
@@ -53,70 +49,6 @@ import { createGuardedWriter } from './tool-integrity';
 import { filterByCircuit } from './candidate-filter';
 import { idempotencyKeyOf, runPreflight } from './preflight';
 import { traceIdFor } from './trace';
-
-export interface DataPlaneOptions {
-  database: Database;
-  /** 注入点：测试里替换成桩，生产用真实 deliver */
-  deliverImpl?: typeof deliver;
-  /** 注入点：流式打开（含首 chunk 探测）。测试用桩替换。 */
-  openStreamImpl?: (o: StreamOpenOptions) => Promise<StreamOpenResult>;
-  /** 允许注入时钟，便于断言日志时间 */
-  now?: () => Date;
-  /** 选路策略，默认按 priority（主备语义） */
-  strategy?: RouteOrdering;
-  /** 熔断器，默认按 (key_pk, real_model) 维度新建一个 */
-  breaker?: CircuitBreaker;
-  /** round_robin 游标；不传则每个 handler 各自新建（测试隔离用） */
-  rrCursor?: RoundRobinCursor;
-  /**
-   * 在途计数（least_conn 的度量基础）；不传则每个 handler 各自新建。
-   *
-   * 生产入口必须与 Anthropic 侧共用同一个实例 —— 两条协议打的是同一批 Key。
-   */
-  inflight?: InflightTracker;
-  /** 每个 Key 的配额配置；不传表示不限制 */
-  quota?: { windowSeconds: number; maxRequests: number };
-  /**
-   * 限流器（FR-13）。不传则不限流 —— 但**生产入口必须传**，
-   * 否则"配了策略却不生效"会让人以为限流坏了。
-   */
-  limiter?: RateLimiter;
-  /**
-   * 幂等缓存（FR-22）。不传则不启用幂等。
-   */
-  idempotency?: IdempotencyCache;
-}
-
-/**
- * 请求体形状。
- *
- * 刻意不用严格 zod schema（见 validateChatBody 注释）：
- * OpenAI 请求体的扩展字段极多，严格校验会把合法请求判成非法。
- * 这里只声明路由必需的字段，其余通过索引签名透传。
- */
-export interface ChatBody {
-  model?: string;
-  messages?: unknown[];
-  stream?: boolean;
-  max_tokens?: number;
-  temperature?: number;
-  [k: string]: unknown;
-}
-
-/**
- * 请求体校验。返回错误消息字符串，null 表示通过。
- *
- * 不复用 zod 的原因：OpenAI 请求体的扩展字段非常多（tools、response_format、
- * logprobs…），用严格 schema 会把合法请求判成非法。这里只校验路由必需的字段，
- * 其余原样透传给上游 —— 「网关不该比上游更挑剔」。
- */
-function validateChatBody(body: ChatBody): string | null {
-  if (typeof body.model !== 'string' || !body.model.trim()) return 'model is required';
-  if (!Array.isArray(body.messages) || body.messages.length === 0) {
-    return 'messages must be a non-empty array';
-  }
-  return null;
-}
 
 export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions): void {
   const db = opts.database;
@@ -129,6 +61,10 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
   const rrCursor = opts.rrCursor ?? createRoundRobinCursor();
   /** 在途计数：默认共享一个，least_conn 才有意义（见 inflight.ts） */
   const inflight = opts.inflight ?? createInflightTracker();
+  const pluginDeps: PluginBridgeDeps = {
+    db,
+    registry: opts.runtimePlugins ?? createRuntimePluginRegistry(),
+  };
   const quota = opts.quota ?? { windowSeconds: 0, maxRequests: 0 };
   const limiter = opts.limiter;
   const idempotency = opts.idempotency;
@@ -298,8 +234,16 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
           return { ok: false, kind: 'quota_exhausted', reason: 'key quota exhausted in current window' };
         }
 
+        /* 运行时插件账户（D-31）：在取 secret 之前判断，理由见 plugin-bridge.ts */
+        const target = await pluginFetchFor(pluginDeps, c);
+        if (!target.ok) {
+          await slot.release?.();
+          return { ok: false, kind: target.kind, reason: target.reason };
+        }
+        const pluginFetch = target.fetch;
+
         const secretRow = await pickSecretForDelivery(db, c.keyPk);
-        if (!secretRow) {
+        if (!secretRow && !pluginFetch) {
           // 预占了但没投递 → 必须释放，否则这个名额永久丢失
           await slot.release?.();
           return { ok: false, kind: 'skipped', reason: 'key disabled before delivery' };
@@ -323,8 +267,16 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
           baseUrl: c.baseUrl,
           path: '/v1/chat/completions',
           authStyle: c.authStyle,
-          secret: secretRow.secret,
+          /**
+           * 插件账户没有可用的固定 secret（凭据在插件 fetch 的闭包里），
+           * 传空串：`deliver` 会照常拼 `Bearer `，而插件 fetch 在
+           * 发请求前会用自己的 token **覆盖** authorization 头
+           * （见各插件的 `setOfficialChatHeaders`）。
+           * 不传 `secretRow!` 是因为它可能是 null。
+           */
+          secret: secretRow?.secret ?? '',
           body: upstreamBody as Record<string, unknown>,
+          ...(pluginFetch ? { fetchImpl: pluginFetch as never } : {}),
         }).finally(releaseInflight);
 
         if (res.ok) {
@@ -354,8 +306,17 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
          */
         await slot.release?.();
 
-        // 只有瞬时错误才计入熔断；401/400 是配置问题，不该被"保护"起来
-        breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode));
+        /**
+         * 只有瞬时错误才计入熔断；401/400 是配置问题，不该被"保护"起来。
+         *
+         * 插件侧的本地失败（没登录 / 续期失败 / 插件没加载）**也不记**：
+         * 它们表达的是"插件还没准备好"，不是"这条上游 Key 坏了"。
+         * 记进去会按 auth 类冻结 1 小时 —— 使用者登录完还得干等一小时，
+         * 而重启进程立刻就好，排查时完全对不上因果。
+         */
+        if (!isPluginLocalFailure(res.kind)) {
+          breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode));
+        }
 
         /**
          * 是否「换候选也没用」：429 是账号级（同账号 Key 共享配额），
@@ -523,8 +484,21 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         continue;
       }
 
+      /* 运行时插件账户（D-31）：与非流式同源，理由见 plugin-bridge.ts */
+      const target = await pluginFetchFor(pluginDeps, c);
+      if (!target.ok) {
+        await slot.release?.();
+        failures.push({
+          keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
+          kind: target.kind, reason: target.reason,
+        });
+        /* 插件侧"没登录"不是这个 Key 坏了，不记熔断（见 plugin-bridge.ts） */
+        continue;
+      }
+      const pluginFetch = target.fetch;
+
       const secretRow = await pickSecretForDelivery(db, c.keyPk);
-      if (!secretRow) {
+      if (!secretRow && !pluginFetch) {
         await slot.release?.();
         failures.push({
           keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
@@ -559,14 +533,19 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         baseUrl: c.baseUrl,
         path: '/v1/chat/completions',
         authStyle: c.authStyle,
-        secret: secretRow.secret,
+        /* 插件账户的 secret 在 fetch 闭包里；插件会覆盖 authorization 头 */
+        secret: secretRow?.secret ?? '',
         body: { ...body, model: c.realModel } as Record<string, unknown>,
+        ...(pluginFetch ? { fetchImpl: pluginFetch as never } : {}),
       });
 
       if (!streamed.ok) {
         releaseInflight();
         await slot.release?.();
-        breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode));
+        /* 插件本地失败不记熔断，理由同非流式路径 */
+        if (!isPluginLocalFailure(streamed.kind)) {
+          breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode));
+        }
         failures.push({
           keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
           kind: streamed.kind,

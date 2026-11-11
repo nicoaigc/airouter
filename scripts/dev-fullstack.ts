@@ -101,6 +101,8 @@ const app = await buildApp({
   retention: retentionPolicy,
   /* 与 server.ts 同源：本地跑也要能验证 ROUTE_STRATEGY 是否真的生效 */
   strategy: config.routeStrategy,
+  /* 运行时插件：只有列在这里的才会被 import（默认空 = 不执行任何第三方代码） */
+  enabledRuntimePlugins: new Set(config.enabledRuntimePlugins),
   /* 体上限同源：否则本地 413 而生产正常（或反之），排查方向会被带偏 */
   bodyLimit: config.bodyLimitBytes,
 });
@@ -139,6 +141,17 @@ console.log(
   `每 ${config.retentionCleanupIntervalMin} 分钟（截断后有界追赶）`
 );
 console.log(`[route] 选路策略：${config.routeStrategy}`);
+/**
+ * 运行时插件状态必须打出来。
+ *
+ * 不打的话，"我配了 RUNTIME_PLUGINS 但插件没生效"只能靠翻管理面
+ * `/plugins/:id/auth` 才发现，而那时人已经在怀疑别的东西了。
+ */
+console.log(
+  config.enabledRuntimePlugins.length > 0
+    ? `[plugins] 运行时插件：${config.enabledRuntimePlugins.join(', ')}（已授权执行代码）`
+    : '[plugins] 运行时插件：未启用（不执行任何第三方代码）'
+);
 console.log(`[body] 请求体上限：${Math.floor(config.bodyLimitBytes / 1024 / 1024)} MiB`);
 
 // 启动前端 dev server

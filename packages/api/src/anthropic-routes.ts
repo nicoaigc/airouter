@@ -40,6 +40,7 @@ import {
   type RateLimiter,
   type RouteOrdering,
 } from '@airouter/core';
+import { createRuntimePluginRegistry, type RuntimePluginRegistry } from '@airouter/plugins';
 import {
   AnthropicStreamEncoder,
   anthropicRequestToOpenAi,
@@ -65,6 +66,7 @@ import {
 import { createSseWriter } from './sse-writer';
 import { expandCandidates } from './candidate-expand';
 import { isTerminalFailure } from './stop-signal';
+import { isPluginLocalFailure, pluginFetchFor, type PluginBridgeDeps } from './plugin-bridge';
 import { runPreflight } from './preflight';
 import { traceIdFor } from './trace';
 
@@ -77,6 +79,11 @@ export interface AnthropicPlaneOptions {
   breaker?: ReturnType<typeof createCircuitBreaker>;
   /** round_robin 游标；不传则各自新建（测试隔离用） */
   rrCursor?: RoundRobinCursor;
+  /**
+   * 运行时插件注册表（D-31）。不传表示"这个构建没装配运行时插件"，
+   * 于是 `plugin:<id>` 账户的候选会明确报 `plugin_not_loaded`。
+   */
+  runtimePlugins?: RuntimePluginRegistry;
   /**
    * 在途计数（least_conn 的度量基础）；不传则各自新建。
    *
@@ -126,6 +133,10 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
   const rrCursor = opts.rrCursor ?? createRoundRobinCursor();
   /** 在途计数：默认共享一个，least_conn 才有意义（见 inflight.ts） */
   const inflight = opts.inflight ?? createInflightTracker();
+  const pluginDeps: PluginBridgeDeps = {
+    db,
+    registry: opts.runtimePlugins ?? createRuntimePluginRegistry(),
+  };
   const quota = opts.quota ?? { windowSeconds: 0, maxRequests: 0 };
   const limiter = opts.limiter;
   const idempotency = opts.idempotency;
@@ -334,8 +345,19 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           }
         }
 
+        /* 运行时插件账户（D-31）：在取 secret 之前判断，理由见 plugin-bridge.ts */
+        const target = await pluginFetchFor(pluginDeps, c);
+        if (!target.ok) {
+          failures.push({
+            keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
+            kind: target.kind, reason: target.reason,
+          });
+          continue;
+        }
+        const pluginFetch = target.fetch;
+
         const secretRow = await pickSecretForDelivery(db, c.keyPk);
-        if (!secretRow) {
+        if (!secretRow && !pluginFetch) {
           failures.push({
             keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
             kind: 'skipped', reason: 'key disabled before delivery',
@@ -367,12 +389,17 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           baseUrl: c.baseUrl!,
           path: upstreamPath,
           authStyle: c.authStyle,
-          secret: secretRow.secret,
+          /* 插件账户的 secret 在 fetch 闭包里；插件会覆盖 authorization 头 */
+          secret: secretRow?.secret ?? '',
           body: upstreamBody as Record<string, unknown>,
+          ...(pluginFetch ? { fetchImpl: pluginFetch as never } : {}),
         }).finally(releaseInflight);
 
         if (!res.ok) {
-          breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode));
+          /* 插件本地失败不记熔断（见 plugin-bridge.ts），理由同 OpenAI 侧 */
+          if (!isPluginLocalFailure(res.kind)) {
+            breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode));
+          }
           failures.push({
             keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
             kind: res.kind,
@@ -488,8 +515,19 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           continue;
         }
 
+        /* 运行时插件账户（D-31）：在取 secret 之前判断，理由见 plugin-bridge.ts */
+        const target = await pluginFetchFor(pluginDeps, c);
+        if (!target.ok) {
+          failures.push({
+            keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
+            kind: target.kind, reason: target.reason,
+          });
+          continue;
+        }
+        const pluginFetch = target.fetch;
+
         const secretRow = await pickSecretForDelivery(db, c.keyPk);
-        if (!secretRow) {
+        if (!secretRow && !pluginFetch) {
           failures.push({
             keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
             kind: 'skipped', reason: 'key disabled before delivery',
@@ -516,13 +554,18 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           baseUrl: c.baseUrl!,
           path: upstreamPath,
           authStyle: c.authStyle,
-          secret: secretRow.secret,
+          /* 插件账户的 secret 在 fetch 闭包里；插件会覆盖 authorization 头 */
+          secret: secretRow?.secret ?? '',
           body: upstreamBody as Record<string, unknown>,
+          ...(pluginFetch ? { fetchImpl: pluginFetch as never } : {}),
         });
 
         if (!streamed.ok) {
           releaseInflight();
-          breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode));
+          /* 插件本地失败不记熔断（见 plugin-bridge.ts） */
+          if (!isPluginLocalFailure(streamed.kind)) {
+            breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode));
+          }
           failures.push({
             keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
             kind: streamed.kind,

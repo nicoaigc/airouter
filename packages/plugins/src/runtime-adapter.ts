@@ -46,6 +46,13 @@ export type AuthGetter = () => Promise<RuntimeAuth | undefined>;
 
 export interface RuntimeDispatchDeps {
   plugin: LoadedRuntimePlugin;
+  /**
+   * 目标 provider（D-31）。决定用哪个工厂实例的 loader。
+   *
+   * 不传时退回 `plugin.instance`（第一个工厂）—— 只为兼容单 provider 的
+   * 老调用点；多 provider 插件必须传，否则国内版的请求会被发到国际版 host。
+   */
+  provider?: string;
   getAuth: AuthGetter;
   /** 测试注入：替代真实 deliver（真实场景不传） */
   deliverImpl?: typeof deliver;
@@ -54,7 +61,16 @@ export interface RuntimeDispatchDeps {
 export interface RuntimeDispatcher {
   /** 该插件声明的 baseURL（loader 返回的，可能为 undefined） */
   baseUrl: string | undefined;
-  /** 走插件 fetch 的一次投递 */
+  /**
+   * 插件交出的 fetch（已绑好 access token）。
+   *
+   * 暴露它而不是只给一个 `send`：数据面的流式与非流式走的是**不同**的
+   * 上游函数（`deliver` / `openStream`），共用一个 send 会强制其中之一
+   * 走错路径。交出 fetch，让调用方自己选上游函数 ——
+   * 超时/重试/状态码处理仍各自保留，不会因为插件而分裂。
+   */
+  fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  /** 走插件 fetch 的一次投递（非流式便捷入口） */
   send: (opts: Omit<DeliveryOptions, 'fetchImpl'>) => Promise<UpstreamResult>;
 }
 
@@ -75,7 +91,16 @@ export type PrepareResult =
 export async function prepareRuntimeDispatcher(
   deps: RuntimeDispatchDeps,
 ): Promise<PrepareResult> {
-  const authApi = deps.plugin.instance.auth;
+  const inst = deps.provider
+    ? deps.plugin.perProvider.get(deps.provider) ?? null
+    : deps.plugin.instance;
+  if (!inst) {
+    return {
+      ok: false,
+      reason: `plugin has no instance for provider "${deps.provider}"`,
+    };
+  }
+  const authApi = inst.auth;
   if (!authApi) return { ok: false, reason: 'plugin_exposes_no_auth' };
   if (typeof authApi.loader !== 'function') {
     return { ok: false, reason: 'plugin_auth_has_no_loader' };
@@ -102,6 +127,7 @@ export async function prepareRuntimeDispatcher(
     ok: true,
     dispatcher: {
       baseUrl: loaded.baseURL,
+      fetch: pluginFetch as never,
       send: (opts) =>
         doDeliver({
           ...opts,
@@ -127,8 +153,16 @@ export async function prepareRuntimeDispatcher(
 export async function refreshRuntimeAuth(
   plugin: LoadedRuntimePlugin,
   current: RuntimeAuth,
+  provider?: string,
 ): Promise<RuntimeAuth | undefined> {
-  const fn = plugin.instance.auth?.refresh;
+  /**
+   * 按 provider 取 refresh。不同 provider 的 refresh 端点与 ClientId
+   * 通常不同（国际版/国内版是两个 OAuth client），拿错的那个去续期
+   * 会得到 invalid_grant —— 而错误信息看起来像"refresh 已失效"，
+   * 完全指不到"用错了 client"。
+   */
+  const inst = provider ? plugin.perProvider.get(provider) ?? null : plugin.instance;
+  const fn = inst?.auth?.refresh;
   if (typeof fn !== 'function') return undefined;
   const next = await fn(current);
   if (!next || typeof next !== 'object') return undefined;

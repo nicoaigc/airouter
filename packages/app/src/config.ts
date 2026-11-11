@@ -73,6 +73,23 @@ export interface AppConfig extends RetentionLimits {
    * 想摊配额的人会明确去选另外两个，而不是被默认值悄悄改变行为。
    */
   routeStrategy: RouteStrategy;
+  /**
+   * 已启用的运行时插件 id 列表（D-31）。
+   *
+   * ── 为什么现在必须有这个配置 ──
+   * 运行时插件的代码**只在启动时 import**（原因见 runtime-registry.ts：
+   * 热替换会影响所有已持有引用的调用点）。而 import 的前提是"已启用"，
+   * 这个事实必须有地方表达 —— 否则 `plugins/runtime/autoclaw/` 放着
+   * 一份完好的插件，网关永远回 `not enabled`，而使用者找不到任何开关。
+   *
+   * ── 为什么用环境变量而不是写库 ──
+   * 启用状态决定"进程启动时加载什么代码"，属于**启动期**配置；
+   * 写库会让它变成运行期可变，进而需要一套热加载机制 ——
+   * 那个机制的复杂度与风险都远超收益（一次重启的代价）。
+   *
+   * 空数组是默认：**默认不执行任何第三方代码**，与 D-30 的口径一致。
+   */
+  enabledRuntimePlugins: string[];
 }
 
 /** 选路策略枚举（与 core 的 RouteOrdering 同集合，在此重复声明是为了让配置层不依赖 core） */
@@ -203,5 +220,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxLogRows,
     bodyLimitBytes,
     routeStrategy,
+    enabledRuntimePlugins: parsePluginIds(env.RUNTIME_PLUGINS),
   };
+}
+
+/**
+ * 解析 `RUNTIME_PLUGINS`（逗号分隔的插件 id）。
+ *
+ * ── 为什么这里**不做格式硬校验** ──
+ * 与 `ROUTE_STRATEGY` 不同：那个是枚举，拼错一定是错的；而这里写的是
+ * 插件 id，是否有效取决于 `plugins/runtime/` 下实际有什么。
+ * 在这里拒绝一个"暂时还不存在的 id"会让"先配环境、再放插件"
+ * 这个完全正常的顺序变成启动失败。
+ *
+ * 拼错 id 的后果是"那个插件没被加载"，而 `GET /plugins/:id/auth`
+ * 会明确回 `not enabled`，并且启动日志会列出 unloaded 的清单 ——
+ * 可观测性足够，不需要用启动失败来表达。
+ */
+function parsePluginIds(raw: string | undefined): string[] {
+  if (raw === undefined) return [];
+  return raw
+    .split(',')
+    .map((x) => x.trim())
+    /* 空段（`,,` 或尾逗号）直接丢弃，不产生空 id */
+    .filter((x) => x.length > 0);
 }

@@ -45,8 +45,12 @@ export interface ExpandOptions {
    * 存在的理由：Anthropic 入口要给每个候选标注 `protocol`，
    * 而那是协议层的概念，不该让 openai-only 的调用方也看到这个字段。
    */
-  extra?: (account: { openaiBaseUrl: string | null; anthropicBaseUrl: string | null }) =>
-    Record<string, unknown>;
+  extra?: (account: {
+    openaiBaseUrl: string | null;
+    anthropicBaseUrl: string | null;
+    /** 运行时插件 provider id（D-31）；非插件账户为 null */
+    pluginProvider: string | null;
+  }) => Record<string, unknown>;
 }
 
 /**
@@ -88,6 +92,7 @@ export async function expandCandidates(
       ? opts.extra({
           openaiBaseUrl: account.openaiBaseUrl,
           anthropicBaseUrl: account.anthropicBaseUrl,
+          pluginProvider: account.pluginProvider,
         })
       : {};
 
@@ -109,6 +114,18 @@ export async function expandCandidates(
          * 否则 least_conn / round_robin 的"同组内"比较就失去意义。
          */
         priority: b.priority,
+        /**
+         * 运行时插件账户标记（D-31）。数据面靠它决定"走插件 fetch 还是普通投递"。
+         *
+         * 用账户上的 `pluginProvider` 而不是从 name/providerType 推：
+         * 一个插件包可能声明多个 provider（国内版/国际版是两个账号），
+         * 从 id 猜会退化成"取第一个"，把国内账号的请求发到国际 host。
+         *
+         * 非插件账户为 null —— 这是**显式**的 null 而不是缺字段，
+         * 让下游 `if (c.pluginProvider)` 这类判断不会把 undefined 与
+         * "字段没传"混为一谈。
+         */
+        pluginProvider: account.pluginProvider ?? null,
         ...extra,
       });
     }

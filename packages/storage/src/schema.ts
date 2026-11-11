@@ -20,6 +20,19 @@ export const accounts = pgTable('accounts', {
   anthropicBaseUrl: text('anthropic_base_url'),
   anthropicAuthStyle: text('anthropic_auth_style'),
   anthropicStreamProtocol: text('anthropic_stream_protocol'),
+  /**
+   * 该账户对应的运行时插件 provider id（D-31）。
+   *
+   * ── 为什么需要单独一列，而不是从 provider_type 推 ──
+   * `provider_type` 只编码了插件 id（`plugin:autoclaw`），而一个插件包
+   * 可能声明**多个** provider（AutoClaw 的国内版 `autoclaw-cn` 与国际版
+   * `autoclaw`，两者是不同账号、不同 host、token 不能互替）。
+   * 从 id 猜 provider 会退化成"取第一个" —— 那会把国内账号的请求
+   * 发到国际 host 上，表现为"token 无效"，而真实原因是选错了通道。
+   *
+   * 非插件账户为 null，语义明确：只有运行时插件账户才有这个字段。
+   */
+  pluginProvider: text('plugin_provider'),
   status: text('status').notNull().default('active'),
 });
 
@@ -205,6 +218,53 @@ export const modelCatalogSyncRuns = pgTable('model_catalog_sync_runs', {
   errorCode: text('error_code'),
 }, (t) => [index('model_catalog_sync_runs_started_idx').on(t.startedAt)]);
 
+/**
+ * 运行时插件的 OAuth 凭据（D-31）。
+ *
+ * ── 为什么不能塞进 account_api_keys ──
+ * `account_api_keys.secret_plain` 的语义是「一个可直接用于投递的固定密钥」，
+ * 而 OAuth 凭据是**三件套 + 元数据**：access（会过期）、refresh（一次性轮换）、
+ * expires（绝对时刻），外加 `device_id` 这类续期时必须原样带回的字段。
+ * 塞进单列只能靠拼 JSON 字符串，那就等于在"结构化"的表里放了一个非结构化字段，
+ * 而 `pickSecretForDelivery` 会把它当成普通密钥直接发出去 —— 401 之后
+ * 使用者根本看不出是"token 过期"还是"key 错了"。
+ *
+ * ── 为什么 refresh 也必须落库 ──
+ * OAuth 的 refresh token 是**一次性**的：用掉之后旧的立即失效。
+ * 如果只把新 access 写回、丢了新 refresh，那么下一次过期时手里握着一个
+ * 已作废的 refresh，只能让使用者重新登录。这不是"优化"，是正确性要求。
+ *
+ * ── 明文存储 ──
+ * 与 D-17 同口径（单人自用、密钥明文）。但本表**绝不允许**出现在任何
+ * API 响应中：管理面只回 `hasAccess` / `expiresAt` / `accountId` 这类元数据，
+ * 读取只走 `getPluginCredential()`，调用点必须紧邻投递或续期。
+ */
+export const pluginCredentials = pgTable('plugin_credentials', {
+  credentialPk: uuid('credential_pk').primaryKey().defaultRandom(),
+  pluginId: text('plugin_id').notNull(),
+  /**
+   * 插件的 provider id（如 `autoclaw` / `autoclaw-cn`）。
+   *
+   * 与 pluginId 一起做唯一键：同一个插件包可能声明多个 provider
+   * （国内版 / 国际版），它们是**两个独立账号**，token 不能互相顶替。
+   */
+  provider: text('provider').notNull(),
+  accessToken: text('access_token').notNull(),
+  refreshToken: text('refresh_token'),
+  /** 绝对过期时刻（毫秒时间戳）；插件已按 skew 提前过，这里原样存 */
+  expiresAt: bigint('expires_at', { mode: 'number' }),
+  /** 登录态显示名（手机号打码 / 邮箱），仅供管理面展示 */
+  accountId: text('account_id'),
+  /**
+   * 插件额外返回的字段（如 `device_id` / `uid`）。
+   *
+   * 必须原样保存并在续期时合并回去：AutoClaw 的 refresh **强依赖**
+   * refresh token 里的 device_id claim，丢掉它下一次续期就 401。
+   */
+  meta: jsonb('meta').$type<Record<string, unknown>>(),
+  updatedAt: utc('updated_at').notNull(),
+}, (t) => [uniqueIndex('plugin_credentials_unique').on(t.pluginId, t.provider)]);
+
 export const schema = {
   accounts,
   accountApiKeys,
@@ -216,6 +276,7 @@ export const schema = {
   requestStatsMinute,
   operationTraces,
   pluginRegistry,
+  pluginCredentials,
   modelCatalog,
   modelCatalogSyncRuns,
 };

@@ -22,6 +22,20 @@
       "when": 1793960255081,
       "tag": "0002_real_molten_man",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1794364268680,
+      "tag": "0003_modern_cloak",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1794365149996,
+      "tag": "0004_nifty_epoch",
+      "breakpoints": true
     }
   ]
 }

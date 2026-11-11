@@ -177,3 +177,41 @@ describe('FR-02 / NFR-19 请求体上限', () => {
       .toThrow(/BODY_LIMIT_BYTES/);
   });
 });
+
+describe('D-31 运行时插件启用清单（RUNTIME_PLUGINS）', () => {
+  it('默认空数组：不执行任何第三方代码', () => {
+    /**
+     * 这条是 D-30/D-31 的默认口径：**装了不等于启用**。
+     * 默认值一旦不是空，等于"放了插件目录就自动跑代码"。
+     */
+    expect(loadConfig({}).enabledRuntimePlugins).toEqual([]);
+  });
+
+  it('逗号分隔，去空白', () => {
+    expect(loadConfig({ RUNTIME_PLUGINS: 'autoclaw,zcode' }).enabledRuntimePlugins)
+      .toEqual(['autoclaw', 'zcode']);
+    expect(loadConfig({ RUNTIME_PLUGINS: ' autoclaw , zcode ' }).enabledRuntimePlugins)
+      .toEqual(['autoclaw', 'zcode']);
+  });
+
+  it('空段与尾逗号被丢弃，不产生空 id', () => {
+    /**
+     * 空 id 会让加载器去读 `plugins/runtime//manifest.json`，
+     * 报一个与真实原因无关的 ENOENT，把日志噪音当成故障。
+     */
+    expect(loadConfig({ RUNTIME_PLUGINS: 'autoclaw,,zcode,' }).enabledRuntimePlugins)
+      .toEqual(['autoclaw', 'zcode']);
+    expect(loadConfig({ RUNTIME_PLUGINS: '   ' }).enabledRuntimePlugins).toEqual([]);
+  });
+
+  it('不校验 id 是否存在：先配后放插件是正常顺序', () => {
+    /**
+     * 与 ROUTE_STRATEGY 的区别：那个是枚举，拼错一定是错的；
+     * 这里写的是插件 id，有效性取决于目录里实际有什么。
+     * 在这里拒绝会让"先配环境变量、再拷插件"变成启动失败。
+     */
+    expect(() => loadConfig({ RUNTIME_PLUGINS: 'not-installed-yet' })).not.toThrow();
+    expect(loadConfig({ RUNTIME_PLUGINS: 'not-installed-yet' }).enabledRuntimePlugins)
+      .toEqual(['not-installed-yet']);
+  });
+});

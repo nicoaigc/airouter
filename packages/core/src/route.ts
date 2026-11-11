@@ -28,6 +28,15 @@ export interface ExpandedCandidate {
   status: CandidateStatus;
   /** 绑定的优先级。同优先级内才允许 round_robin / random 打散。 */
   priority: number;
+  /**
+   * 运行时插件 provider id（D-31）；普通账户为 `null` 或省略。
+   *
+   * 数据面靠它判断"这个候选要走插件 fetch 还是普通投递"。
+   * 放在核心类型上而不是让 api 层另开一套候选类型：
+   * 后者会让 `tryCandidates` 的入参变成一个api 专属的形状，
+   * 而选路逻辑（熔断/配额/fallback）本该与"候选从哪来"无关。
+   */
+  pluginProvider?: string | null;
 }
 
 /** 候选失败的摘要，进最终错误体与日志。**不含 secret / 完整 base_url**。 */

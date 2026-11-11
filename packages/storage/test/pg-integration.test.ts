@@ -32,6 +32,8 @@ const EXPECTED_TABLES = [
   'model_aliases', 'alias_bindings', 'request_logs', 'request_stats_minute',
   'operation_traces', 'plugin_registry', 'model_catalog', 'model_catalog_sync_runs',
   'quota_reservations',
+  /* D-31：运行时插件 OAuth 凭据（access/refresh/expires + meta） */
+  'plugin_credentials',
 ].sort();
 
 /**
@@ -105,12 +107,12 @@ describe('迁移在真实 PostgreSQL 上可执行（RV-24 解除）', () => {
     expect(Number(r.rows[0].count)).toBe(5);
   });
 
-  it('5 个唯一索引真实存在', async () => {
+  it('6 个唯一索引真实存在', async () => {
     const r = await db.query<{ indexname: string }>(
       `select indexname from pg_indexes where schemaname = 'public' and indexname like '%unique%' order by indexname`
     );
     const names = r.rows.map((x) => x.indexname);
-    expect(names).toHaveLength(5);
+    expect(names).toHaveLength(6);
     expect(names).toEqual(
       expect.arrayContaining([
         'client_api_keys_secret_hash_unique',
@@ -118,6 +120,8 @@ describe('迁移在真实 PostgreSQL 上可执行（RV-24 解除）', () => {
         'model_catalog_unique',
         'request_stats_minute_unique',
         'quota_reservations_unique',
+        /* D-31：同一插件下同一 provider 只能有一份凭据，否则续期会写进两条 */
+        'plugin_credentials_unique',
       ])
     );
   });

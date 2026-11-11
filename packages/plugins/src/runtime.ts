@@ -53,6 +53,20 @@ export interface LoadedRuntimePlugin {
   sha256: string;
   /** 插件导出的原始对象，后续由 adapter 按需调用 */
   instance: RuntimePluginInstance;
+  /**
+   * 按 provider 分开的实例（D-31）。
+   *
+   * ── 为什么单个 instance 不够 ──
+   * magpie 的插件包常常为**每个 provider 导出一个独立工厂**，行为完全不同：
+   * AutoClaw 的 `AutoclawAuthPlugin`（国际版 → 网页 OAuth）
+   * 与 `AutoclawCnAuthPlugin`（国内版 → 手机验证码）是两个工厂，
+   * 各自的 `homeHost`、登录方式、请求改写都不一样。
+   *
+   * 只保留一个 instance 时，另一个 provider 的 `methods` 永远是空数组 ——
+   * 表现为"这个 provider 不支持登录"，而真实原因是**它压根没被初始化**。
+   * 这类失效最难查：插件加载成功、日志说 OK，只有那一个 provider 用不了。
+   */
+  perProvider: Map<string, RuntimePluginInstance>;
 }
 
 /** magpie/OpenCode V1 插件的返回形状（只声明我们实际要用到的部分） */
@@ -227,8 +241,15 @@ export async function loadRuntimePlugin(
    *  2. 清单声明的 providers 对应的命名导出（少见但存在）
    *  3. 第一个函数导出（兜底，但要打印出来让人知道选了哪个）
    */
-  const fn = pickPluginExport(mod, rt.providers);
-  if (!fn) {
+  /**
+   * 为**每个**声明的 provider 各挑一次工厂并实例化。
+   *
+   * `pickPluginExport` 现在返回"provider → 工厂"的映射，而不是单个函数。
+   * 一个 provider 找不到对应工厂时**不整体失败** —— 其它 provider 仍然可用，
+   * 而少一个 provider 的原因会记在 `missingProviders` 里。
+   */
+  const picked = pickPluginExports(mod, rt.providers);
+  if (picked.size === 0) {
     return {
       ok: false,
       reason: 'no_plugin_export',
@@ -236,33 +257,114 @@ export async function loadRuntimePlugin(
     };
   }
 
-  let instance: RuntimePluginInstance;
-  try {
-    /**
-     * 插件签名是 `async ({ client }, options) => {...}`。
-     *
-     * `client.auth.set` 用来把刷新后的凭据写回去 —— 不提供它，
-     * 插件会在 token 轮换后无法持久化，下次请求就得重新登录。
-     */
-    const produced = await fn({ client: host }, opts.options ?? {});
-    instance = produced as RuntimePluginInstance;
-  } catch (err) {
-    return { ok: false, reason: 'init_failed', detail: (err as Error).message };
+  const perProvider = new Map<string, RuntimePluginInstance>();
+  const initErrors: string[] = [];
+
+  for (const [provider, fn] of picked) {
+    try {
+      /**
+       * 插件签名是 `async ({ client }, options) => {...}`。
+       *
+       * `client.auth.set` 用来把刷新后的凭据写回去 —— 不提供它，
+       * 插件会在 token 轮换后无法持久化，下次请求就得重新登录。
+       */
+      const produced = await fn({ client: host }, opts.options ?? {});
+      if (!produced || typeof produced !== 'object') {
+        initErrors.push(`${provider}: init_returned_non_object`);
+        continue;
+      }
+      perProvider.set(provider, produced as RuntimePluginInstance);
+    } catch (err) {
+      initErrors.push(`${provider}: ${(err as Error).message}`);
+    }
   }
 
-  if (!instance || typeof instance !== 'object') {
-    return { ok: false, reason: 'init_returned_non_object' };
+  if (perProvider.size === 0) {
+    return { ok: false, reason: 'init_failed', detail: initErrors.join('; ') };
   }
+
+  /**
+   * `instance` 取第一个成功的，用于 `config()` 这类"整包一次"的调用。
+   * 逐 provider 的逻辑（login / loader / refresh）一律走 `perProvider`。
+   */
+  const instance = perProvider.values().next().value as RuntimePluginInstance;
 
   return {
     ok: true,
     plugin: {
       id: manifest.id,
-      providers: rt.providers,
+      providers: [...perProvider.keys()],
       sha256: actual,
       instance,
+      perProvider,
+      ...(initErrors.length > 0 ? { partialErrors: initErrors } : {}),
     },
   };
+}
+
+/**
+ * 为每个 provider 挑出对应的工厂函数。
+ *
+ * 匹配顺序（对**每个 provider 独立**判断）：
+ *  1. 命名导出 `{Camel}AuthPlugin`（magpie 的惯例）
+ *  2. 命名导出里**唯一**一个 `auth.provider` 恰好等于该 provider 的工厂
+ *  3. 只剩一个 provider 且只有一个 `default` → 用它（单 provider 包）
+ *  4. 兜底：全模块只有一个函数导出时用它（并接受它自称的 provider）
+ */
+export function pickPluginExports(
+  mod: Record<string, unknown>,
+  providers: string[],
+): Map<string, (host: { client: RuntimeHost }, options: Record<string, unknown>) => unknown> {
+  const out = new Map<string, (host: { client: RuntimeHost }, options: Record<string, unknown>) => unknown>();
+
+  const named = Object.entries(mod).filter(
+    ([k, v]) => typeof v === 'function' && !k.startsWith('_'),
+  );
+
+  for (const provider of providers) {
+    const camel = provider
+      .split(/[-_.]/)
+      .map((x) => (x ? x[0]!.toUpperCase() + x.slice(1) : ''))
+      .join('');
+    const guess = `${camel}AuthPlugin`;
+    const hit = named.find(([k]) => k === guess);
+    if (hit) {
+      out.set(provider, hit[1] as never);
+      continue;
+    }
+    /** 名字对不上时，看是否有同名去掉 Auth 后缀的变体（`AutoclawCn` / `autoclawCnPlugin`） */
+    const loose = named.find(([k]) => {
+      const lower = k.toLowerCase();
+      return lower.startsWith(camel.toLowerCase()) && /plugin$/i.test(k);
+    });
+    if (loose) {
+      out.set(provider, loose[1] as never);
+    }
+  }
+
+  /**
+   * 一个都没猜到时，退回旧行为：挑一个工厂，并把它算给第一个 provider。
+   *
+   * 这一步是为了兼容"包只有一个 provider、导出名不规则"的插件 ——
+   * 宁可让它以旧行为工作，也不要因为新逻辑把原本能用的插件搞挂。
+   */
+  if (out.size === 0 && providers.length > 0) {
+    /**
+     * 兜底前先排除"下划线开头的 provider"。
+     *
+     * 清单是人为填的，把 `_internal`（AutoClaw 的测试辅助容器）写进去
+     * 是完全可能的笔误。若不排除，兜底会把它当成插件挑一个函数出来，
+     * 得到一个形状不对的对象 —— 而报错只会说 "auth 不存在"，
+     * 与真实原因（provider 名字填错）毫无关系。
+     */
+    const firstReal = providers.find((x) => !x.startsWith('_'));
+    if (firstReal) {
+      const single = pickPluginExport(mod, [firstReal]);
+      if (single) out.set(firstReal, single as never);
+    }
+  }
+
+  return out;
 }
 
 /**

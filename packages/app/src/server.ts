@@ -44,6 +44,8 @@ const app = await buildApp({
    * "以为自己配了 least_conn，其实一直在走 priority"。
    */
   strategy: config.routeStrategy,
+  /* 运行时插件：只有列在这里的才会被 import（默认空 = 不执行任何第三方代码） */
+  enabledRuntimePlugins: new Set(config.enabledRuntimePlugins),
   /**
    * 请求体上限。**必须显式传**：不传就用 buildApp 的兜底 16 MiB，
    * 而 `.env` 里的 `BODY_LIMIT_BYTES` 会变成纯装饰 ——

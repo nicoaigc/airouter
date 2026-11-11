@@ -116,6 +116,8 @@ export interface AccountRow {
   anthropicBaseUrl: string | null;
   anthropicAuthStyle: string | null;
   anthropicStreamProtocol: string | null;
+  /** 运行时插件 provider id（D-31）；非插件账户为 null */
+  pluginProvider: string | null;
   status: string;
   keyCount: number;
 }
@@ -152,6 +154,7 @@ export async function listAccounts(db: Database): Promise<AccountRow[]> {
       anthropicBaseUrl: accounts.anthropicBaseUrl,
       anthropicAuthStyle: accounts.anthropicAuthStyle,
       anthropicStreamProtocol: accounts.anthropicStreamProtocol,
+      pluginProvider: accounts.pluginProvider,
       status: accounts.status,
     })
     .from(accounts)
@@ -201,6 +204,29 @@ export async function createAccount(
     })
     .returning();
   return row ?? null;
+}
+
+/**
+ * 设置账户所属的运行时插件 provider（D-31）。
+ *
+ * ── 为什么不塞进通用 `updateAccount` / `accountPatch` ──
+ * 它是**机器字段**，不该出现在管理面可编辑的字段集里：使用者手填错了
+ * 会让这个账户的请求被发到错误的 provider 通道（国内版/国际版是两个 host），
+ * 而症状是"token 无效"，完全指不到真正的原因。
+ *
+ * 只有插件启用流程（plugin-routes）应该调它。
+ */
+export async function setAccountPluginProvider(
+  db: Database,
+  accountPk: string,
+  pluginProvider: string | null,
+): Promise<boolean> {
+  const [row] = await db
+    .update(accounts)
+    .set({ pluginProvider })
+    .where(eq(accounts.accountPk, accountPk))
+    .returning({ accountPk: accounts.accountPk });
+  return Boolean(row);
 }
 
 export async function updateAccount(
