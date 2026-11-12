@@ -377,6 +377,100 @@ describe('C. HTTP 端点：成功路径', () => {
     expect(bindable.map((b) => b.realModel)).toEqual(['m1']);
     await app2.close();
   });
+
+  /**
+   * ── HTTP 层的 `bindable=1`（D-49 智能路由「选模型」的数据源）──
+   *
+   * 上面几条测的是仓储函数，而界面拿数据走的是这个端点。两者之间有一层
+   * 容易被忽略的分支：`accountPk && bindable === '1'` 才走 `listBindableModels`，
+   * 少写一个参数就会静默落到"全量目录"那一支 —— 前端于是把**别的账户**
+   * 的模型也列出来，人挑一个绑到这个账户上，选路必然 404。
+   * 所以这里三条一起钉：花式参数必须命中同一支、下线模型不出现、
+   * 且不带 `accountPk` 时**不能**假装是 bindable 结果。
+   */
+  it('HTTP `bindable=1` 只给 active，单账户视图则给全部（含下线）', async () => {
+    /**
+     * ── 两个分支必须给出**不同**结果，这条测试才有意义 ──
+     *
+     * 初版这条用例只断言 bindable 返回 ['m1']。但那个账户恰好只有 m1 是
+     * active，于是"把 `bindable === '1'` 这个判断整个删掉"照样全绿 ——
+     * 变异存活，说明用例没测到分支差异。
+     *
+     * 现在同时断言两条路径：
+     *   · `?accountPk=X&bindable=1` → ['m1']（下线的不出现，FR-28）
+     *   · `?accountPk=X`            → ['m1', 'm2']（单账户全量视图，m2 标 unavailable）
+     * 一旦 `bindable` 判断被删，第一行就会变成两条，"挑一个别的账户才有的
+     * 模型"这个真实故障才被拦住。
+     */
+    const accountPk = await seedAccount();
+    const app1 = await buildApp({
+      logger: false, database: db,
+      catalogFetchImpl: mockFetch({ body: modelsBody(['m1', 'm2']) }),
+    });
+    await app1.inject({
+      method: 'POST', url: `/api/v1/admin/model-catalog/refresh?accountPk=${accountPk}`,
+      headers: ADMIN(), payload: {},
+    });
+    await app1.close();
+
+    /** 第二次只报 m1 → m2 变 unavailable */
+    const app2 = await buildApp({
+      logger: false, database: db,
+      catalogFetchImpl: mockFetch({ body: modelsBody(['m1']) }),
+    });
+    await app2.inject({
+      method: 'POST', url: `/api/v1/admin/model-catalog/refresh?accountPk=${accountPk}`,
+      headers: ADMIN(), payload: {},
+    });
+
+    const bindableRes = await app2.inject({
+      method: 'GET',
+      url: `/api/v1/admin/model-catalog?accountPk=${accountPk}&bindable=1`,
+      headers: ADMIN(),
+    });
+    expect(bindableRes.statusCode).toBe(200);
+    const bindableBody = bindableRes.json() as { data: Array<{ realModel: string }>; mode: string };
+    expect(bindableBody.mode).toBe('bindable');
+    expect(bindableBody.data.map((d) => d.realModel)).toEqual(['m1']);
+
+    const accountRes = await app2.inject({
+      method: 'GET',
+      url: `/api/v1/admin/model-catalog?accountPk=${accountPk}`,
+      headers: ADMIN(),
+    });
+    expect(accountRes.statusCode).toBe(200);
+    const accountBody = accountRes.json() as {
+      data: Array<{ realModel: string; status: string }>; mode: string;
+    };
+    expect(accountBody.mode).toBe('account');
+    expect(accountBody.data.map((d) => d.realModel)).toEqual(['m1', 'm2']);
+    expect(accountBody.data.find((d) => d.realModel === 'm2')?.status).toBe('unavailable');
+
+    await app2.close();
+  });
+
+  it('`bindable=1` 缺 accountPk 时退到全量视图，不冒充 bindable', async () => {
+    /**
+     * 这是个**契约**而不是实现细节：前端靠 `mode` 判断拿到的是不是
+     * "该账户可绑定的"。若服务端在缺参数时也回 `mode: 'bindable'`，
+     * 前端会以为这份（全量的）清单属于当前账户。
+     */
+    const accountPk = await seedAccount();
+    const app = await buildApp({
+      logger: false, database: db,
+      catalogFetchImpl: mockFetch({ body: modelsBody(['m1']) }),
+    });
+    await app.inject({
+      method: 'POST', url: `/api/v1/admin/model-catalog/refresh?accountPk=${accountPk}`,
+      headers: ADMIN(), payload: {},
+    });
+    const res = await app.inject({
+      method: 'GET', url: '/api/v1/admin/model-catalog?bindable=1', headers: ADMIN(),
+    });
+    expect(res.statusCode).toBe(200);
+    expect((res.json() as { mode: string }).mode).toBe('all');
+    await app.close();
+  });
 });
 
 describe('D. HTTP 端点：失败必须保留上一版（最关键）', () => {

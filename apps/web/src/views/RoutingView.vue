@@ -10,8 +10,11 @@
  * 上移/下移按钮配合"整租重排"接口，一次点击一个原子请求，
  * 键盘可用，且顺序变化立刻可见。
  */
-import { onMounted, ref, computed } from 'vue';
-import { api, ApiError, type AliasRow, type BindingView, type AccountRow } from '../api/client';
+import { onMounted, ref, computed, watch } from 'vue';
+import {
+  api, ApiError,
+  type AliasRow, type BindingView, type AccountRow, type BindableModelView,
+} from '../api/client';
 import { confirm, toast } from '../state/ui';
 import AppButton from '../components/AppButton.vue';
 
@@ -38,6 +41,57 @@ const bindAccountPk = ref('');
 const bindModel = ref('');
 const bindSaving = ref(false);
 const bindError = ref<string | null>(null);
+
+/**
+ * 所选账户的**可选模型**（FR-28：下线模型不在其中）。
+ *
+ * ── 为什么不能共用一个"全局模型清单"──
+ * 同一个 `gpt-5` 可能在三个账户里都存在，但只有 A 账户真的开通了它。
+ * 拿全量目录当候选，等于让人挑一个"别的账户才有"的模型名，
+ * 绑上去之后选路走到这个账户必然 404 —— 而这要等真实请求才会暴露。
+ * 所以清单必须**跟着账户变**，且只能来自该账户自己的目录。
+ */
+const modelOptions = ref<BindableModelView[]>([]);
+const modelsLoading = ref(false);
+const modelsError = ref<string | null>(null);
+/** 目录为空时允许手填（有 Key 但还没同步过目录的账户是常态） */
+const manualModel = ref(false);
+
+async function loadModels(accountPk: string): Promise<void> {
+  modelOptions.value = [];
+  modelsError.value = null;
+  manualModel.value = false;
+  if (accountPk === '') return;
+  modelsLoading.value = true;
+  try {
+    const r = await api.bindableModels(accountPk);
+    modelOptions.value = r.data;
+    /**
+     * 目录为空 → 直接切到手填，而不是给一个空下拉。
+     * 空下拉在界面上与"加载失败"长得一样，人会以为卡住了；
+     * 而真实原因多半是"这个账户还没同步过模型目录"，
+     * 手填是唯一能继续往下走的路。
+     */
+    if (r.data.length === 0) manualModel.value = true;
+  } catch (e) {
+    modelsError.value = e instanceof ApiError ? e.display : String(e);
+    manualModel.value = true;
+  } finally {
+    modelsLoading.value = false;
+  }
+}
+
+/**
+ * 切账户就重拉模型清单，并把已选的模型清掉。
+ *
+ * 清掉是必要的：A 账户的 `gpt-5` 在 B 账户里可能不存在，
+ * 留着旧值会让人以为"我选了 B 账户的 gpt-5"，实际绑的是一个 B 没有的模型。
+ */
+watch(bindAccountPk, (next) => {
+  bindModel.value = '';
+  void loadModels(next);
+});
+
 
 async function loadAliases(): Promise<void> {
   loading.value = true;
@@ -123,10 +177,20 @@ async function removeAlias(a: AliasRow): Promise<void> {
 }
 
 function openBindForm(): void {
-  bindAccountPk.value = accounts.value.find((a) => a.status === 'active')?.accountPk ?? '';
+  const first = accounts.value.find((a) => a.status === 'active');
+  bindAccountPk.value = first?.accountPk ?? '';
   bindModel.value = '';
   bindError.value = null;
+  modelOptions.value = [];
+  modelsError.value = null;
+  manualModel.value = false;
   bindFormOpen.value = true;
+  /**
+   * 默认选中第一个 active 账户时要**主动拉一次**模型清单 ——
+   * `watch` 只在值变化时触发，而这里很可能"本来就是那个账户"，
+   * 不补这一次就会出现"下拉是空的、必须手动切一下账户才出内容"。
+   */
+  if (bindAccountPk.value !== '') void loadModels(bindAccountPk.value);
 }
 
 async function addBinding(): Promise<void> {
@@ -137,15 +201,16 @@ async function addBinding(): Promise<void> {
     bindError.value = '请选择一个账户';
     return;
   }
-  if (!bindModel.value.trim()) {
-    bindError.value = '请填真实模型名';
+  const model = bindModel.value.trim();
+  if (!model) {
+    bindError.value = manualModel.value ? '请填真实模型名' : '请选择一个模型';
     return;
   }
   bindSaving.value = true;
   try {
     await api.addBinding(alias, {
       accountPk: bindAccountPk.value,
-      realModel: bindModel.value.trim(),
+      realModel: model,
     });
     toast('已添加候选', 'ok');
     bindFormOpen.value = false;
@@ -359,11 +424,51 @@ const activeAccountCount = computed(() => accounts.value.filter((a) => a.status 
           </span>
         </label>
 
-        <label class="field">
-          <span class="field__label">真实模型名</span>
-          <input v-model="bindModel" class="input" placeholder="如 claude-sonnet-4-20250514" />
-          <span class="field__hint">这是发给上游的 model 值，不是别名</span>
-        </label>
+        <!--
+          这里用 div 而不是 label：里面含 <button>（手动填写 / 返回列表），
+          而 <button> 嵌在 <label> 里时点它会连带触发 label 的"激活内部控件"，
+          表现为点"手动填写"后焦点又被拽回 select、模式看起来没切换。
+        -->
+        <div class="field">
+          <label class="field__label" for="bind-model">真实模型名</label>
+
+          <p v-if="modelsLoading" class="hint">正在读取该账户的模型目录…</p>
+
+          <template v-else-if="!manualModel">
+            <select id="bind-model" v-model="bindModel" class="input">
+              <option value="" disabled>选择模型</option>
+              <option v-for="m in modelOptions" :key="m.realModel" :value="m.realModel">
+                {{ m.displayName && m.displayName !== m.realModel ? `${m.displayName}（${m.realModel}）` : m.realModel }}
+              </option>
+            </select>
+            <span class="field__hint">
+              {{ modelOptions.length }} 个模型可选，来自该账户已同步的目录。这是发给上游的 model 值，不是别名。
+            </span>
+            <button type="button" class="link-btn" @click="manualModel = true">
+              列表里没有？手动填写
+            </button>
+          </template>
+
+          <template v-else>
+            <input id="bind-model" v-model="bindModel" class="input" placeholder="如 claude-sonnet-4-20250514" />
+            <span class="field__hint">这是发给上游的 model 值，不是别名</span>
+            <span v-if="modelsError" class="field__hint field__hint--warn">
+              读取模型目录失败：{{ modelsError }}。可以手动填写，或先去「模型目录」页刷新。
+            </span>
+            <span v-else-if="modelOptions.length === 0 && bindAccountPk" class="field__hint field__hint--warn">
+              这个账户还没有可绑定的模型 —— 多半是没同步过目录。
+              先去「模型目录」页刷新一次，会按账户实际可用的模型自动建好清单。
+            </span>
+            <button
+              v-if="modelOptions.length > 0"
+              type="button"
+              class="link-btn"
+              @click="manualModel = false; bindModel = ''"
+            >
+              返回从列表选择
+            </button>
+          </template>
+        </div>
 
         <p v-if="bindError" class="form-error" role="alert">{{ bindError }}</p>
 
@@ -534,6 +639,38 @@ const activeAccountCount = computed(() => accounts.value.filter((a) => a.status 
   font-size: var(--t-sm);
 }
 .input:focus-visible { outline: 2px solid var(--neon); outline-offset: -1px; }
+
+/*
+ * select 复用 .input 的盒模型，但要单独补两处：
+ * ① `appearance: none` + 自绘箭头 —— 原生下拉箭头在各平台颜色不一致，
+ *    暗色主题下常常是深灰压深灰，看着像"这个框不能点"。
+ * ② 右侧留 28px 给箭头，否则长模型名会顶到箭头下面。
+ */
+select.input {
+  appearance: none;
+  cursor: pointer;
+  padding-right: 28px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--fg-3) 50%),
+    linear-gradient(135deg, var(--fg-3) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 15px, calc(100% - 10px) 15px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+/* 行内次级动作（手动填写 / 返回列表）：是按钮但视觉上像链接 */
+.link-btn {
+  margin-top: var(--s-2);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--neon);
+  font: inherit;
+  font-size: var(--t-xs);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link-btn:focus-visible { outline: 2px solid var(--neon); outline-offset: 2px; border-radius: 2px; }
 
 .form-error {
   font-size: var(--t-sm);

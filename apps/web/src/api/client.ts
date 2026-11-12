@@ -338,49 +338,6 @@ export interface RetentionCleanup {
   durationMs: number;
 }
 
-/* ── 模型目录（FR-27/28）── */
-
-export interface CatalogRowView {
-  catalogPk: string;
-  realModel: string;
-  displayName: string;
-  source: string;
-  status: string;
-  lastSeenAt: string;
-  accountName?: string;
-}
-
-/** refresh 的 results 元素形状不统一：前置失败分支缺 added/conflicts/latencyMs，故全部可选。 */
-export interface CatalogRefreshItem {
-  accountPk: string;
-  accountName?: string;
-  ok: boolean;
-  added?: number;
-  unavailable?: number;
-  unchanged?: number;
-  conflicts?: string[];
-  errorCode?: string | null;
-  message?: string | null;
-  latencyMs?: number;
-  runPk?: string | null;
-}
-
-export interface CatalogRefreshResponse {
-  results: CatalogRefreshItem[];
-  summary: { total: number; ok: number; failed: number };
-}
-
-export interface SyncRunView {
-  runPk: string;
-  accountPk: string;
-  startedAt: string;
-  endedAt: string | null;
-  result: string;
-  added: number;
-  unavailable: number;
-  unchanged: number;
-  errorCode: string | null;
-}
 
 /* ── 插件（FR-23/24/25）── */
 
@@ -481,6 +438,15 @@ export type {
   PluginAuthState, LoginState, LoginSessionView, PluginAccountView, PluginEnableResult,
   PluginAccountActionResult,
 } from './plugin-auth-types';
+
+/** 模型目录类型外置：本文件贴着 800 行门禁（D-49，为路由页的模型下拉腾位置） */
+import type {
+  CatalogRowView, BindableModelView, CatalogRefreshResponse, SyncRunView,
+} from './catalog-types';
+export type {
+  CatalogRowView, BindableModelView, CatalogRefreshItem,
+  CatalogRefreshResponse, SyncRunView,
+} from './catalog-types';
 
 /** 预检结果（REQ-07：这些事实必须让人看过才能提交） */
 export interface PluginInstallPreview {
@@ -658,6 +624,17 @@ export const api = {
   /* 模型目录 */
   catalog: (q?: Record<string, string | number | undefined>) =>
     request<{ data: CatalogRowView[]; mode: string }>('/model-catalog', { query: q }),
+  /**
+   * 某个账户**可绑定**的模型（FR-28：下线模型不出现）。
+   *
+   * 与 `catalog({ accountPk })` 的区别不只是过滤：`bindable=1` 走服务端的
+   * `listBindableModels`，条件（账户 + status=active）写在 SQL 里，
+   * 前端不需要自己再筛一遍。新建候选的下拉就吃这个。
+   */
+  bindableModels: (accountPk: string) =>
+    request<{ data: BindableModelView[]; mode: string }>('/model-catalog', {
+      query: { accountPk, bindable: '1' },
+    }),
   refreshCatalog: (accountPk?: string) =>
     request<CatalogRefreshResponse>('/model-catalog/refresh', {
       method: 'POST', query: { accountPk },
