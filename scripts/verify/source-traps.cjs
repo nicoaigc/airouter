@@ -219,6 +219,43 @@ if (missing.length === 0 && extra.length === 0) {
   if (extra.length) no('迁移有 schema 里没有的表', extra.join(', '));
 }
 
+/**
+ * 抽屉嵌套检查（D-47）。
+ *
+ * ── 这条守的是一个"代码看起来完全正常"的 bug ──
+ * `position: fixed` 的元素若祖先建立了层叠上下文（带 `z-index` 的定位元素），
+ * 子元素的 `z-index` **只在父上下文内部比较**，永远压不过父级。
+ * 于是"账号抽屉里嵌一个登录抽屉"时，登录抽屉的 z-index:150 被
+ * 账号遮罩的 z-index:40 整片盖住 —— 点了按钮，状态改了、组件挂载了，
+ * 但视觉上什么都没出现，表现为"点登录没反应"。
+ *
+ * 静态可判定：模板里出现 `</div>` 之后紧跟 `<PluginLoginDrawer` 才算兄弟；
+ * 若它出现在根 overlay 的闭合标签**之前**，就是嵌套。
+ */
+const acctList = fs.readFileSync(
+  path.join(ROOT, 'apps/web/src/components/PluginAccountList.vue'), 'utf8');
+const tplStart = acctList.indexOf('<template>');
+const tplEnd = acctList.lastIndexOf('</template>');
+const tpl = acctList.slice(tplStart, tplEnd);
+
+if (tpl.includes('<PluginLoginDrawer')) {
+  /**
+   * 根 overlay 的闭合：`acct-overlay` 那个 div 在自己的 `</div>` 结束。
+   * 判据用"登录抽屉在最后一个 </div> 之前还是之后"——
+   * 模板里最后一个 </div> 是根容器，它之后才是同级摆放区。
+   */
+  const lastClose = tpl.lastIndexOf('</div>');
+  const drawerAt = tpl.indexOf('<PluginLoginDrawer');
+  if (drawerAt < lastClose) {
+    no('登录抽屉嵌在账号抽屉内部（会被父级层叠上下文盖住）',
+      'PluginLoginDrawer 必须与 .acct-overlay 同级，否则点登录看起来没反应');
+  } else {
+    ok('抽屉层级为同级（登录抽屉不会被账号遮罩盖住）');
+  }
+} else {
+  ok('抽屉层级为同级（无嵌套登录抽屉）');
+}
+
 console.log('\n' + (fail === 0 ? '✓ 全部通过' : '✗ ' + fail + ' 项未通过') + '（' + pass + ' 项检查）');
 if (issues.length) {
   console.log('\n明细：');

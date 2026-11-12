@@ -420,7 +420,19 @@ function closeLogin(): void {
 </script>
 
 <template>
-  <div class="overlay" @click.self="emit('close')">
+  <!--
+    ⚠️ 两个抽屉必须是**同级**，不能嵌套。
+
+    ── 为什么（这是"点登录没反应"的真因）──
+    原先登录抽屉写在下面这个 `.overlay` 内部。`position: fixed` 的元素
+    若祖先建立了层叠上下文（这里 `.overlay` 自带 `z-index: 40`），
+    子元素的 `z-index: 150` **只在父上下文内部比较**，永远压不过父级 ——
+    于是登录抽屉被账号遮罩整片盖住。点了按钮，`loginTarget` 确实被赋值、
+    组件也确实挂载了，但视觉上什么都没出现，看起来就是"没反应"。
+
+    同级之后各自的 z-index 在同一个上下文里比较，150 才能盖住 40。
+  -->
+  <div class="acct-overlay" @click.self="emit('close')">
     <aside class="drawer" role="dialog" aria-modal="true" aria-label="插件账号">
       <header class="drawer__head">
         <div>
@@ -612,22 +624,29 @@ function closeLogin(): void {
         <span class="muted">{{ accounts.length }} 个账号</span>
       </footer>
     </aside>
-
-    <PluginLoginDrawer
-      v-if="loginTarget"
-      :plugin-id="plugin.id"
-      :plugin-name="plugin.id"
-      :slot="loginTarget.slot"
-      :account-name="loginTarget.name"
-      :initial-provider="loginTarget.provider ?? undefined"
-      @close="closeLogin"
-      @changed="void load()"
-    />
   </div>
+
+  <!-- 同级兄弟：见模板顶部关于层叠上下文的说明 -->
+  <PluginLoginDrawer
+    v-if="loginTarget"
+    :plugin-id="plugin.id"
+    :plugin-name="plugin.id"
+    :slot="loginTarget.slot"
+    :account-name="loginTarget.name"
+    :initial-provider="loginTarget.provider ?? undefined"
+    @close="closeLogin"
+    @changed="void load()"
+  />
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 45%); z-index: 40; }
+/*
+ * 用独立类名而不是裸 `.overlay`：
+ * 裸类名会连子组件（PluginLoginDrawer）的根元素一起命中，
+ * 两边 `.overlay` 特异性相同，谁最后注入谁赢 —— 这类冲突极难排查，
+ * 因为代码看起来完全正常，只有层叠顺序在悄悄改变行为。
+ */
+.acct-overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 45%); z-index: 40; }
 .drawer {
   position: fixed; top: 0; right: 0; bottom: 0; width: min(620px, 100%);
   background: var(--card); border-left: 1px solid var(--border-light);

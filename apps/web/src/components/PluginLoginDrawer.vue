@@ -290,12 +290,12 @@ const stateText = computed(() => {
 </script>
 
 <template>
-  <div class="overlay" @click.self="close">
-    <aside class="drawer" role="dialog" aria-modal="true" aria-label="插件登录">
-      <header class="drawer__head">
+  <div class="login-overlay" @click.self="close">
+    <aside class="login-drawer" role="dialog" aria-modal="true" aria-label="插件登录">
+      <header class="login-drawer__head">
         <div>
-          <h2 class="drawer__title">登录 {{ pluginName }}</h2>
-          <p class="drawer__sub">
+          <h2 class="login-drawer__title">登录 {{ pluginName }}</h2>
+          <p class="login-drawer__sub">
             运行时插件 · 凭据只存在服务端，页面只显示摘要
             <template v-if="accountName"> · 账号：{{ accountName }}</template>
           </p>
@@ -303,7 +303,7 @@ const stateText = computed(() => {
         <AppButton variant="ghost" @click="close">关闭</AppButton>
       </header>
 
-      <div class="drawer__body">
+      <div class="login-drawer__body">
         <div v-if="loading && !state" class="hint">正在读取登录方式…</div>
         <div v-else-if="error" class="err" role="alert">{{ error }}</div>
 
@@ -457,7 +457,7 @@ const stateText = computed(() => {
         </template>
       </div>
 
-      <footer class="drawer__foot">
+      <footer class="login-drawer__foot">
         <AppButton variant="ghost" @click="load">重新读取状态</AppButton>
         <AppButton variant="ghost" @click="close">完成</AppButton>
       </footer>
@@ -466,20 +466,30 @@ const stateText = computed(() => {
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 0.6); z-index: 150; }
-.drawer {
+/*
+ * 独立类名，不用裸 `.overlay` / `.drawer`。
+ *
+ * ── 为什么（"点登录没反应"的根因之一）──
+ * 这个组件被 `.acct-overlay` 内部挂载过，而父组件的 scoped 样式里
+ * 也有一条 `.drawer { position: fixed; top:0; right:0; bottom:0; width:620px }`。
+ * scoped 的作用域是"父组件的模板"，而已挂载的子组件根元素同样带父组件的
+ * `data-v-*` 标记 —— 于是同一份规则同时命中两边，宽度与层级互相污染。
+ * 换独立类名让两组规则彻底分开，不必依赖注入顺序。
+ */
+.login-overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 0.6); z-index: 150; }
+.login-drawer {
   position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100%);
   background: var(--card); border-left: 1px solid var(--border-light);
   display: flex; flex-direction: column;
 }
-.drawer__head {
+.login-drawer__head {
   display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-5);
   padding: var(--s-6); border-bottom: 1px solid var(--border);
 }
-.drawer__title { font-size: var(--t-lg); font-weight: 600; color: var(--fg); }
-.drawer__sub { font-size: var(--t-sm); color: var(--fg-4); margin-top: var(--s-2); }
-.drawer__body { flex: 1; overflow-y: auto; padding: var(--s-6); }
-.drawer__foot {
+.login-drawer__title { font-size: var(--t-lg); font-weight: 600; color: var(--fg); }
+.login-drawer__sub { font-size: var(--t-sm); color: var(--fg-4); margin-top: var(--s-2); }
+.login-drawer__body { flex: 1; overflow-y: auto; padding: var(--s-6); }
+.login-drawer__foot {
   display: flex; justify-content: flex-end; gap: var(--s-4);
   padding: var(--s-6); border-top: 1px solid var(--border);
 }
