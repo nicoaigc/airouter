@@ -714,6 +714,16 @@ export const api = {
       `/plugins/${encodeURIComponent(id)}/accounts/${encodeURIComponent(accountPk)}`,
       { method: 'PATCH', body: { status } },
     ),
+  /**
+   * 改账号名。名称是插件账户里**唯一**可自由编辑的字段 ——
+   * 供应商页对插件账户只读（providerType / provider / slot 共同决定凭据指向），
+   * 而名称只是个标签，不影响任何选路或凭据查找。
+   */
+  renamePluginAccount: (id: string, accountPk: string, name: string) =>
+    request<PluginAccountView>(
+      `/plugins/${encodeURIComponent(id)}/accounts/${encodeURIComponent(accountPk)}`,
+      { method: 'PATCH', body: { name } },
+    ),
   deletePluginAccount: (id: string, accountPk: string) =>
     request<{ deleted: boolean; removedBindings: number; credentialsCleared: number }>(
       `/plugins/${encodeURIComponent(id)}/accounts/${encodeURIComponent(accountPk)}`,

@@ -944,3 +944,93 @@ existing 查不到（槽位不是 default）
 - 再启用一次：账户数不变、`accountPk` 不变（不接管用户建的账号）。
 - 旧断言全部改写：不再有"启用会建账户"，改为"启用不建 + 用户建的那条可用"。
 - 真机：`accounts=0` → 建一条国内通道 → `accounts=1` → `/auth/start` 返回真实设备码。
+
+---
+
+## 17. 账号改名（D-44）
+
+### 17.1 为什么只有名称能改
+
+插件账户有三处身份信息，它们的可编辑性**不同**：
+
+| 字段 | 参与什么 | 可编辑 |
+|---|---|---|
+| `providerType`（`plugin:<id>`） | 归属哪个插件 | ✗ |
+| `pluginProvider` | 登录通道，决定登录方式与选路 | ✗ |
+| `pluginSlot` | 读哪一份凭据 | ✗ |
+| `name` | **只给人看** | ✓ |
+
+前三者任一被手改，账户与凭据就脱钩 —— D-42 那个「登录走完了还是待登录」
+正是 `pluginProvider` 与清单不一致造成的。所以供应商页对插件账户整体只读
+（D-38 `plugin_managed_readonly`）是对的。
+
+但 `name` 不参与任何查找：选路靠 `accountPk`，凭据靠 `(pluginId, provider, slot)`。
+它纯粹是标签。原先它只在创建时可填 → **写错就只能删号重建**，
+而删号会连带删掉 Key、别名绑定和凭据。为一个错字付出这个代价不合理。
+
+### 17.2 接口：只改传了的那个
+
+`PATCH /plugins/:id/accounts/:accountPk` 同时接受 `status` 与 `name`：
+
+```ts
+const hasStatus = rawStatus !== undefined;
+const hasName   = rawName   !== undefined;
+if (!hasStatus && !hasName) → 400 'nothing to update'
+if (hasName) {
+  name = String(rawName).trim();
+  if (name === '') → 400 'name must not be empty'
+  if (name.length > 64) → 400
+}
+...
+if (name !== undefined) await renameAccount(db, pk, name);
+if (hasStatus)          await changeSupplierStatus(db, pk, { status });
+```
+
+三个刻意的选择：
+
+- **没传的字段绝不覆盖**。旧调用方只传 `{ status }`，逐字兼容 ——
+  如果实现成「name 缺省就写空串」，启用/停用会把名字清掉。
+- **`trim()` 后判空**。纯空格与空串在列表里看起来一样，都是「一行没有标签」；
+  这种行在多个账号并存时无法辨认。
+- **什么都不传 → 400**。返回 200 会让前端以为改成功了，而库里什么都没动。
+
+### 17.3 为什么单独写 `renameAccount`
+
+没有复用 `patchSupplier` —— 它吃 `accountPatch`，字段里包括 `providerType` /
+`openaiBaseUrl` 等；在插件账户上这些都是只读的。`renameAccount` 只传 `{ name }`，
+让「能改什么」在类型层面就限死，而不是指望调用方自觉：
+
+```ts
+async function renameAccount(db: Database, accountPk: string, name: string): Promise<void> {
+  const row = await updateAccount(db, accountPk, { name });
+  if (!row) throw new Error(`account ${accountPk} vanished during rename`);
+}
+```
+
+### 17.4 前端：名称本身就是触发点
+
+不给「改名」加一个按钮：账号行里已经有登录（主）、停用、登出、删除四个按钮，
+再加第五个会把主操作稀释掉。改为名称本身可点：
+
+- 点击进入行内编辑，预填当前值并**自动全选**（改名最常见的是整条替换，
+  全选后直接打字即可）
+- 回车提交、Esc 取消、失焦不提交（避免误触把半截名字写进去）
+- 同一时刻只允许一行处于编辑态 —— 多个输入框并存时「回车提交哪一个」会含糊
+
+本地也做一次校验（空名 / 超 64），不是为了替代服务端，而是为了不让
+「点了没反应」发生：本地就能给一句话，不必等一次往返。
+
+改名成功后 `emit('changed')` + 重新拉列表：插件卡片上的账号概况（D-41 的
+`accountCount` / `loggedInCount` 同源）也要跟着刷新，否则两处显示不同名字。
+
+### 17.5 验证
+
+- 改名后 `providerType` / `pluginProvider` / `pluginSlot` / `accountPk` 全不变，
+  且凭据仍能按原 `(provider, slot)` 读到 —— 改名不该把账号挤下线。
+- 两端空格被 trim；空串 / 纯空格 / `\t\n` 全部 400 且不留副作用。
+- 65 字符 400、64 字符 200（与创建时同上限）。
+- 非字符串（对象）400，不会写成 `[object Object]`。
+- 空请求体 400；只传 `status` 时名称保留。
+- 改别的插件下的 accountPk → 404。
+- 供应商页 PATCH 仍 403 `plugin_managed_readonly` —— 改名不能从那条路绕过。
+- 变异验证：忽略 `name`、去掉空名校验 → 3 条断言立刻变红。

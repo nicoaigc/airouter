@@ -28,6 +28,7 @@ import {
   setAccountPluginProvider,
   setAccountPluginSlot,
   createAccount,
+  updateAccount,
   type Database,
 } from '@airouter/storage';
 import { pluginProviderType, type RuntimePluginRegistry } from '@airouter/plugins';
@@ -71,6 +72,20 @@ function newSlot(): string {
 function baseUrlOf(manifest: PluginManifest): string {
   const host = manifest.permissions.allowedOutboundHosts[0];
   return host ? `https://${host}` : 'https://runtime-plugin.invalid';
+}
+
+/**
+ * 只改名称。
+ *
+ * ── 为什么不用 `patchSupplier` ──
+ * 那个函数吃 `accountPatch`，字段包括 `providerType` / `openaiBaseUrl` 等 ——
+ * 在插件账户上这些都是**只读**的（改了就与凭据指向脱钩，D-38/D-42）。
+ * 这里刻意只传 `{ name }`，让"能改什么"由类型层面就限死，
+ * 而不是指望调用方不传别的字段。
+ */
+async function renameAccount(db: Database, accountPk: string, name: string): Promise<void> {
+  const row = await updateAccount(db, accountPk, { name });
+  if (!row) throw new Error(`account ${accountPk} vanished during rename`);
 }
 
 export function registerPluginAccountRoutes(
@@ -197,26 +212,79 @@ export function registerPluginAccountRoutes(
     })
   );
 
-  /** 单独启停某个账号（停用只影响这一个账号，其他账号照常投递） */
+  /**
+   * 改一个账号：启停（`status`）与改名（`name`）。
+   *
+   * ── 为什么改名必须走这个端点，而不是供应商页 ──
+   * 插件账户在供应商页是**只读**的（D-38 的 `plugin_managed_readonly`）：
+   * providerType / pluginProvider / pluginSlot 三者共同决定它读哪份凭据，
+   * 手改会破坏一致性。但 `name` 不属于那套约束 —— 它纯粹是给人看的标签。
+   * 所以它是插件账户里**唯一**可以自由编辑的字段，由这里单独开口子，
+   * 而不是放宽供应商页的只读守卫。
+   *
+   * ── 为什么 name 与 status 共用一个 PATCH ──
+   * 两者都只作用于一条账户行、都不改凭据指向。分成两个端点会让
+   * "改个名字顺手停掉账号"的误操作变成两次请求，但收益不足以抵消接口膨胀。
+   * 关键约束在下面：**只改传了的那一个**，没传的绝不覆盖。
+   */
   app.patch<{
     Params: { id: string; accountPk: string };
-    Body: { status?: string };
+    Body: { status?: unknown; name?: unknown };
   }>(`${P}/plugins/:id/accounts/:accountPk`, (req, reply) =>
     guard(req, reply, async () => {
-      const status = req.body?.status;
-      if (status !== 'active' && status !== 'disabled') {
+      const rawStatus = req.body?.status;
+      const rawName = req.body?.name;
+      const hasStatus = rawStatus !== undefined;
+      const hasName = rawName !== undefined;
+
+      if (!hasStatus && !hasName) {
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST,
+          'nothing to update: pass status and/or name',
+          traceIdFor(req),
+        ));
+      }
+      if (hasStatus && rawStatus !== 'active' && rawStatus !== 'disabled') {
         return reply.code(400).send(errorBody(
           ERROR_CODES.INVALID_REQUEST, 'status must be active or disabled', traceIdFor(req),
         ));
       }
+      /**
+       * 名称非空且 ≤64。不用 `trim()` 后判空就存 —— 全空格的名字在列表里
+       * 与空字符串无法区分，等于把这个账号变成一条没有标签的行。
+       */
+      let name: string | undefined;
+      if (hasName) {
+        if (typeof rawName !== 'string') {
+          return reply.code(400).send(errorBody(
+            ERROR_CODES.INVALID_REQUEST, 'name must be a string', traceIdFor(req),
+          ));
+        }
+        name = rawName.trim();
+        if (name.length === 0) {
+          return reply.code(400).send(errorBody(
+            ERROR_CODES.INVALID_REQUEST, 'name must not be empty', traceIdFor(req),
+          ));
+        }
+        if (name.length > 64) {
+          return reply.code(400).send(errorBody(
+            ERROR_CODES.INVALID_REQUEST, 'account name too long (max 64)', traceIdFor(req),
+          ));
+        }
+      }
+
       const view = (await views(req.params.id)).find((v) => v.accountPk === req.params.accountPk);
       if (!view) {
         return reply.code(404).send(errorBody(
           ERROR_CODES.NOT_FOUND, 'plugin account not found', traceIdFor(req),
         ));
       }
-      await changeSupplierStatus(db, view.accountPk, { status });
-      return { ...view, status };
+
+      if (name !== undefined) await renameAccount(db, view.accountPk, name);
+      if (hasStatus) await changeSupplierStatus(db, view.accountPk, { status: rawStatus });
+
+      const status = hasStatus ? (rawStatus as string) : view.status;
+      return { ...view, ...(name !== undefined ? { name } : {}), status };
     })
   );
 

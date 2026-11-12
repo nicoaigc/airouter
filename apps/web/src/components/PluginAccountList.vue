@@ -13,7 +13,7 @@
  * 所有操作都按 (provider, slot) 定位：登出、启停、删除都只影响一个账号。
  * 列表只读摘要（loggedIn / accountId / expired），token 永不进浏览器。
  */
-import { onMounted, ref, computed } from 'vue';
+import { onMounted, ref, computed, nextTick } from 'vue';
 import {
   api, ApiError,
   type PluginAccountView, type PluginSummary,
@@ -33,6 +33,15 @@ const showAdd = ref(false);
 const newName = ref('');
 const newProvider = ref('');
 const loginTarget = ref<PluginAccountView | null>(null);
+/**
+ * 正在改名的账号（只可能有一个）。
+ *
+ * 用行内编辑而不是弹窗：改名是个小动作，弹一个居中的确认框会把
+ * "刚刚那句话写错了，改一个字"的体验变成一次流程。同一时刻只允许一行
+ * 处于编辑态 —— 否则多个输入框同时存在时，回车提交的是哪一个会含糊。
+ */
+const editingPk = ref<string | null>(null);
+const editingName = ref('');
 
 const providers = computed(() => props.plugin.providers ?? []);
 
@@ -102,8 +111,77 @@ async function toggle(a: PluginAccountView): Promise<void> {
   }
 }
 
-async function logout(a: PluginAccountView): Promise<void> {
-  const ok = await confirm({
+/**
+ * 进入改名态，预填当前名称。
+ *
+ * 预填而不是清空：多数改名是「在这条的基础上改一点」，
+ * 清空会让人以为要重打一遍，也容易把通道信息一起丢掉。
+ *
+ * 进入后自动聚焦并全选 —— 改名最常见的动作就是整条替换，
+ * 全选之后直接打字即可，不必先按一次 Ctrl+A。
+ */
+function startEdit(a: PluginAccountView): void {
+  editingPk.value = a.accountPk;
+  editingName.value = a.name;
+  void nextTick(() => {
+    renameInput.value?.focus();
+    renameInput.value?.select();
+  });
+}
+
+/** 函数 ref：输入框随 `v-if` 挂载/卸载，这里只记住当前那一个 */
+const renameInput = ref<HTMLInputElement | null>(null);
+function focusRenameInput(el: unknown): void {
+  renameInput.value = (el as HTMLInputElement | null) ?? null;
+}
+
+function cancelEdit(): void {
+  editingPk.value = null;
+  editingName.value = '';
+}
+
+/**
+ * 提交改名。
+ *
+ * 三条与后端一致的本地前置校验 —— 不是为了替代服务端，而是为了让
+ * "点了没反应"不发生：空名、纯空格、超长都在这里直接给一句话，
+ * 不必等一次往返再显示错误。
+ */
+async function saveName(a: PluginAccountView): Promise<void> {
+  const next = editingName.value.trim();
+  if (next.length === 0) {
+    error.value = '账号名称不能为空';
+    return;
+  }
+  if (next.length > 64) {
+    error.value = '账号名称不能超过 64 个字符';
+    return;
+  }
+  /** 没变就只退出编辑态：不必为一次「打开又关掉」写库，也不必弹 toast */
+  if (next === a.name) {
+    cancelEdit();
+    return;
+  }
+  busy.value = true;
+  error.value = null;
+  try {
+    await api.renamePluginAccount(props.plugin.id, a.accountPk, next);
+    cancelEdit();
+    toast(`已改名为「${next}」`, 'ok');
+    /**
+     * 通知外层刷新：插件卡片上的账号概况用的也是这些行，
+     * 只更新抽屉内的数组会让两处显示的账号名不一致。
+     */
+    emit('changed');
+    await load();
+  } catch (e) {
+    error.value = errText(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function logout(a: PluginAccountView): Promise<void> {  const ok = await confirm({
     title: `登出「${a.name}」？`,
     detail: '只清除这个账号的凭据，其它账号不受影响；账户与别名绑定都会保留，重新登录即可恢复。',
     confirmText: '登出',
@@ -179,17 +257,47 @@ function closeLogin(): void {
 
         <div v-if="!loading && accounts.length === 0" class="card empty">
           <p class="card__hint">
-            还没有账号。账号是登录的容器 —— 先创建一个账号，再对它发起登录。
-            启用插件时会自动创建默认账号；也可以在这里新增一个用别的订阅号登录。
+            还没有账号。账号是登录的容器 —— 先创建一个账号、选好登录通道，再对它发起登录。
           </p>
           <p class="card__hint">
-            没有账号时没有任何可登录的对象，也就不会产生凭据。
+            启用插件不会自动建账号：一个插件可能同时声明国内 / 国际两条通道，
+            用哪一条只有你知道（D-43）。
           </p>
         </div>
 
         <div v-for="a in accounts" :key="a.accountPk" class="acct">
           <div class="acct__top">
-            <strong class="acct__name">{{ a.name }}</strong>
+            <!--
+              改名：行内输入，回车提交、Esc 取消。
+              没有编辑态时名称本身就是触发点（点名字改名），
+              因为"账号名"是这一行里唯一可以改的东西 ——
+              通道与槽位都是只读的。
+            -->
+            <div v-if="editingPk === a.accountPk" class="acct__rename">
+              <input
+                v-model="editingName"
+                class="input acct__rename-input"
+                maxlength="64"
+                placeholder="账号名称"
+                :disabled="busy"
+                @keydown.enter.prevent="saveName(a)"
+                @keydown.esc.prevent="cancelEdit"
+                :ref="focusRenameInput"
+              />
+              <AppButton variant="primary" :disabled="busy" :loading="busy" @click="saveName(a)">
+                保存
+              </AppButton>
+              <AppButton variant="ghost" :disabled="busy" @click="cancelEdit">取消</AppButton>
+            </div>
+            <template v-else>
+              <button
+                class="acct__name acct__name--editable"
+                type="button"
+                :disabled="busy"
+                :title="`点击改名（当前：${a.name}）`"
+                @click="startEdit(a)"
+              >{{ a.name }}</button>
+            </template>
             <span :class="['tag', a.loggedIn && a.status === 'active' ? 'tag--ok' : 'tag--off']">
               {{ stateText(a) }}
             </span>
@@ -309,6 +417,26 @@ function closeLogin(): void {
 .acct { border: 1px solid var(--border); border-radius: var(--r-lg); padding: var(--s-5); }
 .acct__top { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); }
 .acct__name { font-size: var(--t-md); color: var(--fg); }
+/*
+ * 名称是这一行唯一可改的字段，所以要看上去能点：
+ * 给下划虚线暗示"可编辑"，hover 变实色。不加边框/背景 ——
+ * 否则每行都顶着个按钮，主操作（登录）会被削弱。
+ */
+.acct__name--editable {
+  font: inherit; font-size: var(--t-md); color: var(--fg);
+  background: none; border: 0; padding: 0; cursor: text; text-align: left;
+  border-bottom: 1px dashed var(--border-light, var(--border));
+  max-width: 100%; word-break: break-all;
+}
+.acct__name--editable:hover:not(:disabled) {
+  border-bottom-color: var(--neon); color: var(--neon);
+}
+.acct__name--editable:focus-visible {
+  outline: 2px solid var(--neon); outline-offset: 2px; border-radius: var(--r-sm);
+}
+.acct__name--editable:disabled { cursor: default; opacity: 0.7; }
+.acct__rename { display: flex; align-items: center; gap: var(--s-2); flex: 1; min-width: 0; }
+.acct__rename-input { flex: 1; min-width: 0; }
 .acct__meta { color: var(--fg-4); margin: var(--s-2) 0 var(--s-4); word-break: break-all; }
 .acct__ops { display: flex; flex-wrap: wrap; gap: var(--s-2); }
 .tag {

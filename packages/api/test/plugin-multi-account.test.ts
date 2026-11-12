@@ -535,3 +535,198 @@ describe('D-41 · 列表的账号概况（登录挂在账号上，不是插件�
     }
   });
 });
+
+/**
+ * D-44 · 账号名可编辑。
+ *
+ * ── 为什么只有名称能改 ──
+ * 插件账户在供应商页是只读的（D-38）：`providerType` / `pluginProvider` /
+ * `pluginSlot` 三者共同决定这个账号读哪份凭据，手改会让账户与凭据脱钩
+ * ——D-42 那个「登录完还是待登录」就是脱钩后的样子。而 `name` 不参与
+ * 任何选路或凭据查找（全是靠 accountPk / plugin_provider / plugin_slot），
+ * 它纯粹是给人看的标签。所以它是唯一可以自由编辑的字段。
+ *
+ * 这组用例要钉住的正是这个边界：**名称能改，凭据指向不能动**。
+ */
+describe('G. 账号改名（只改标签，不动凭据指向）', () => {
+  const P = '/api/v1/admin';
+
+  function patch(
+    app: Awaited<ReturnType<PluginFixture['appWithPlugin']>>['app'],
+    accountPk: string,
+    payload: Record<string, unknown>,
+  ) {
+    return app.inject({
+      method: 'PATCH', url: `${P}/plugins/${DEMO_PLUGIN_ID}/accounts/${accountPk}`,
+      headers: ADMIN, payload,
+    });
+  }
+
+  it('改名成功，且 provider / slot / accountPk 一个都不变', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, '原来叫这个');
+      await setPluginCredential(F.db, {
+        pluginId: DEMO_PLUGIN_ID, provider: 'demo', slot: a.slot,
+        accessToken: 'tok', refreshToken: 'ref', expiresAt: null, accountId: 'acc', meta: null,
+      });
+
+      const r = await patch(app, a.accountPk, { name: '改过之后的名字' });
+      expect(r.statusCode).toBe(200);
+      expect(r.json().name).toBe('改过之后的名字');
+
+      const rows = (await listAccounts(F.db)).filter((x) => x.accountPk === a.accountPk);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.name).toBe('改过之后的名字');
+      /* 凭据指向没动 —— 这是改名与"改配置"的分界线 */
+      expect(rows[0]?.pluginProvider).toBe('demo');
+      expect(rows[0]?.pluginSlot).toBe(a.slot);
+      expect(rows[0]?.providerType).toBe(`plugin:${DEMO_PLUGIN_ID}`);
+
+      /* 凭据仍能按原 (provider, slot) 读到 —— 改名不该把账号挤下线 */
+      const cred = await getPluginCredential(F.db, DEMO_PLUGIN_ID, 'demo', a.slot);
+      expect(cred?.accessToken).toBe('tok');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('名称两端空格被去掉（否则列表里看不出差别，排序也会飘）', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, 'x');
+      const r = await patch(app, a.accountPk, { name: '  中间有空格 的名字  ' });
+      expect(r.statusCode).toBe(200);
+      expect(r.json().name).toBe('中间有空格 的名字');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('空名 / 纯空格被拒绝：空标签的行在列表里无法辨认', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, '保留原名');
+      for (const bad of ['', '   ', '\t\n']) {
+        const r = await patch(app, a.accountPk, { name: bad });
+        expect(r.statusCode).toBe(400);
+        expect(r.json().error.details?.reason ?? r.json().error.code).toBeTruthy();
+      }
+      /* 失败不应留下副作用 */
+      const rows = (await listAccounts(F.db)).filter((x) => x.accountPk === a.accountPk);
+      expect(rows[0]?.name).toBe('保留原名');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('超过 64 字符被拒绝（与创建时同一上限）', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, 'short');
+      const r = await patch(app, a.accountPk, { name: 'z'.repeat(65) });
+      expect(r.statusCode).toBe(400);
+      const ok = await patch(app, a.accountPk, { name: 'z'.repeat(64) });
+      expect(ok.statusCode).toBe(200);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('非字符串 name 被拒绝，不会写成 "[object Object]" 这种名字', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, 'safe');
+      const r = await patch(app, a.accountPk, { name: { evil: true } });
+      expect(r.statusCode).toBe(400);
+      const rows = (await listAccounts(F.db)).filter((x) => x.accountPk === a.accountPk);
+      expect(rows[0]?.name).toBe('safe');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('什么都不传 → 400：PATCH 没有可更新字段时不该静默成功', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, 'noop');
+      const r = await patch(app, a.accountPk, {});
+      expect(r.statusCode).toBe(400);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('改名与启停可以一次做完，且两者互不覆盖', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, '两件事一起做');
+      const r = await patch(app, a.accountPk, { name: '新名字', status: 'disabled' });
+      expect(r.statusCode).toBe(200);
+      expect(r.json().name).toBe('新名字');
+      expect(r.json().status).toBe('disabled');
+
+      const rows = (await listAccounts(F.db)).filter((x) => x.accountPk === a.accountPk);
+      expect(rows[0]?.name).toBe('新名字');
+      expect(rows[0]?.status).toBe('disabled');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('只传 status 时名称不被清空（旧调用方逐字兼容）', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, '别把我改掉');
+      const r = await patch(app, a.accountPk, { status: 'disabled' });
+      expect(r.statusCode).toBe(200);
+      expect(r.json().name).toBe('别把我改掉');
+      const rows = (await listAccounts(F.db)).filter((x) => x.accountPk === a.accountPk);
+      expect(rows[0]?.name).toBe('别把我改掉');
+      expect(rows[0]?.status).toBe('disabled');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('改别的插件的账号 → 404（accountPk 存在但不在这个插件下）', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, '属于 demo-runtime');
+      const r = await app.inject({
+        method: 'PATCH', url: `${P}/plugins/another-plugin/accounts/${a.accountPk}`,
+        headers: ADMIN, payload: { name: '越界改名' },
+      });
+      expect(r.statusCode).toBe(404);
+      const rows = (await listAccounts(F.db)).filter((x) => x.accountPk === a.accountPk);
+      expect(rows[0]?.name).toBe('属于 demo-runtime');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('供应商页仍然只读 —— 改名不能走那条路把 provider 一起改了', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, '只读校验');
+      const r = await app.inject({
+        method: 'PATCH', url: `${P}/suppliers/${a.accountPk}`,
+        headers: ADMIN, payload: { name: '绕过试试', providerType: 'openai' },
+      });
+      expect(r.statusCode).toBe(403);
+      expect(r.json().error.details?.reason).toBe('plugin_managed_readonly');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
