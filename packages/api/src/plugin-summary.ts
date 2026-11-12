@@ -16,6 +16,7 @@
 import type { PluginManifest } from '@airouter/contracts';
 import type { PluginRegistry, RuntimePluginRegistry } from '@airouter/plugins';
 import {
+  listAccounts,
   listAllPluginCredentials,
   listPluginRegistry,
   type Database,
@@ -169,6 +170,48 @@ export async function buildPluginListView(
   }
 
   /**
+   * ── 账号计数（D-41）──
+   *
+   * **账号是容器，登录是账号上的动作。** 卡片上不能再给一个不指定账号的「登录」：
+   * 多账号下它说不清登录的是谁，实际隐式落到 `default` 槽位 ——
+   * 界面上于是出现「两个平级入口，其中一个偷偷改 default」这种结构。
+   *
+   * 要能消除它，界面必须先知道"这个插件有几个账号、有几个已登录"，
+   * 否则只能给一个笼统的「账号」按钮 + 一个笼统的「登录」按钮。
+   * 两个数都由服务端算：前端各算一次必然与 `state` 漂移（D-32 的教训）。
+   *
+   * `loggedIn` 的判据与登录面板一致：该账号**槽位**上有未过期的凭据。
+   * 与 `credentialsPresent` 的区别是粒度 —— 后者只回答"这个插件有没有凭据"，
+   * 它无法区分"两个账号里只有一个登录了"。
+   */
+  const accounts = await listAccounts(db);
+  const accountsByPlugin = new Map<string, Array<{ slot: string | null; provider: string | null }>>();
+  for (const a of accounts) {
+    if (!a.providerType.startsWith('plugin:')) continue;
+    const pluginId = a.providerType.slice('plugin:'.length);
+    const list = accountsByPlugin.get(pluginId) ?? [];
+    list.push({ slot: a.pluginSlot ?? null, provider: a.pluginProvider ?? null });
+    accountsByPlugin.set(pluginId, list);
+  }
+  /** (pluginId, provider, slot) → 是否有可用凭据 */
+  const credKey = (pluginId: string, provider: string, slot: string): string =>
+    `${pluginId}\u0000${provider}\u0000${slot}`;
+  const credSlots = new Set<string>();
+  for (const c of allCredentials) {
+    credSlots.add(credKey(c.pluginId, c.provider, c.slot ?? 'default'));
+  }
+
+  function accountStatsOf(pluginId: string): { accountCount: number; loggedInCount: number } {
+    const list = accountsByPlugin.get(pluginId) ?? [];
+    let loggedInCount = 0;
+    for (const a of list) {
+      if (!a.provider) continue;
+      if (credSlots.has(credKey(pluginId, a.provider, a.slot ?? 'default'))) loggedInCount += 1;
+    }
+    return { accountCount: list.length, loggedInCount };
+  }
+
+  /**
    * 每个插件的磁盘清单（一次性读，供 `present` 与 `manifestModified` 共用）。
    *
    * 读盘有一点点 IO 代价，但换来两个关键性质的正确性：
@@ -277,6 +320,7 @@ export async function buildPluginListView(
       loadError: rt.error,
       loadOutcome: rt.loadOutcome,
     });
+    const accountStats = accountStatsOf(rt.id);
 
     return {
       id: rt.id,
@@ -304,6 +348,8 @@ export async function buildPluginListView(
       providers: [...rt.providers],
       loginHints: [...(rt.manifest.runtime?.loginHints ?? [])],
       pinnedSha256: rt.manifest.runtime?.sha256 ?? null,
+      /** D-41：账号是容器，登录挂账号上；这两个数决定卡片给什么入口 */
+      ...accountStats,
       /** 安装时落进清单的原始文件名（只作追溯，绝不参与路径） */
       originalFilename: readOriginalFilename(rt.manifest),
       /**
@@ -331,6 +377,7 @@ export async function buildPluginListView(
     const authorized = row?.enabled === true;
     const credentialsPresent = (credProviders.get(d.id) ?? []).length > 0;
     const state: PluginState = authorized ? 'awaiting_restart' : 'installed_disabled';
+    const accountStats = accountStatsOf(d.id);
     return {
       id: d.id,
       version: d.manifest.version,
@@ -358,6 +405,7 @@ export async function buildPluginListView(
       providers: [...(d.manifest.runtime?.providers ?? [])],
       loginHints: [...(d.manifest.runtime?.loginHints ?? [])],
       pinnedSha256: d.manifest.runtime?.sha256 ?? null,
+      ...accountStats,
       originalFilename: readOriginalFilename(d.manifest),
       /* 没加载过 → 没有失败原因。给 null 而不是编一句"未加载"，
          否则前端会把"刚装完"显示成带原因的错误 */

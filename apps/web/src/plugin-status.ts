@@ -23,12 +23,23 @@ export type PluginState =
 
 export type Tone = 'off' | 'warn' | 'ok' | 'bad';
 
-/** 卡片主操作。`null` 表示没有单一主操作（给次要按钮组合） */
+/**
+ * 卡片主操作。`null` 表示没有单一主操作（给次要按钮组合）
+ *
+ * ── `login` / `credentials` 为什么合并成 `accounts`（D-41）──
+ * 原先这两格是**插件级**动作：点「登录」不指定任何账号，实际隐式登录
+ * `default` 槽位。多账号支持之后这就成了结构错误 ——
+ * 登录是**账号上的动作**，卡片上再放一个"不指定账号的登录"，
+ * 使用者说不清它登的是谁，而它会安静地改 `default` 那个账号。
+ *
+ * 现在卡片只保留一个「账号」入口，登录一律从账号行发起。
+ * 状态仍然区分「未登录」与「已登录」（文案与色调不同），
+ * 但两者的下一步动作是同一个：打开账号列表，看看到底哪个账号差凭据。
+ */
 export type PrimaryAction =
   | 'enable'
   | 'view_restart_guide'
-  | 'login'
-  | 'credentials'
+  | 'accounts'
   | 'view_error'
   | 'restart_then_uninstall'
   | 'reinstall'
@@ -67,14 +78,16 @@ const TABLE: Record<PluginState, Omit<StatusView, 'state'>> = {
   loaded_no_credential: {
     label: '运行中 · 未登录',
     tone: 'ok',
-    primaryAction: 'login',
-    hint: '代码已加载、账户已启用，但还没有凭据。不登录的话每次请求都会返回未登录。',
+    primaryAction: 'accounts',
+    hint: '代码已加载，但没有任何账号拿到凭据。登录是账号上的动作 —— 打开账号列表，'
+      + '对具体那个账号发起登录；不登录的话每次请求都会返回未登录。',
   },
   ready: {
     label: '可用',
     tone: 'ok',
-    primaryAction: 'credentials',
-    hint: '代码已加载且已有凭据。能否真正用起来还取决于别名绑定。',
+    primaryAction: 'accounts',
+    hint: '至少一个账号已有凭据。多账号时每个账号各自独立登录；'
+      + '能否真正用起来还取决于别名绑定。',
   },
   load_failed: {
     label: '加载失败',

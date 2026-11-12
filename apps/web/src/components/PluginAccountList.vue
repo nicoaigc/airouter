@@ -1,11 +1,14 @@
 <script setup lang="ts">
 /**
- * 插件账号列表抽屉（D-37）。
+ * 插件账号列表抽屉（D-37 / D-41）。
  *
- * 一个插件可以登录多个账号：每个账号一行 accounts、一份独立凭据。
- * 这里把"账号"做成一等对象，而不是把登录按钮塞在插件卡片里 ——
- * 否则多账号时只能显示一个笼统的「已登录」，用户无法知道
- * 登的是哪个、停的是哪个、还有哪个没登录。
+ * ── 这里是运行时插件**唯一**的登录入口 ──
+ * 层级是「插件 → 账号 → 登录」：账号是容器（一个 accounts 行、一份独立凭据），
+ * 登录是这个容器上的动作。所以登录按钮只出现在**账号行内**。
+ *
+ * 曾经卡片上还有一个不指定账号的「登录」，实际隐式登录 `default` 槽位：
+ * 多账号下它说不清登的是谁，还会安静改掉那个账号的凭据 ——
+ * 而界面上两个按钮平级，使用者没有任何线索知道它们的区别。D-41 删掉了它。
  *
  * 所有操作都按 (provider, slot) 定位：登出、启停、删除都只影响一个账号。
  * 列表只读摘要（loggedIn / accountId / expired），token 永不进浏览器。
@@ -155,7 +158,8 @@ function closeLogin(): void {
         <div>
           <h2 class="drawer__title">{{ plugin.id }} · 账号</h2>
           <p class="drawer__sub">
-            同一插件可登录多个账号；每个账号独立凭据、独立启停。选路会按账户分别展开候选。
+            一个账号 = 一份独立凭据。先有账号，再对它登录；同一插件的多个账号各自独立登录、独立启停。
+            选路按账户分别展开候选。
           </p>
         </div>
         <AppButton variant="ghost" @click="emit('close')">关闭</AppButton>
@@ -167,7 +171,11 @@ function closeLogin(): void {
 
         <div v-if="!loading && accounts.length === 0" class="card empty">
           <p class="card__hint">
-            还没有账号。启用插件会自动创建默认账号；也可以在这里新增一个用别的订阅号登录。
+            还没有账号。账号是登录的容器 —— 先创建一个账号，再对它发起登录。
+            启用插件时会自动创建默认账号；也可以在这里新增一个用别的订阅号登录。
+          </p>
+          <p class="card__hint">
+            没有账号时没有任何可登录的对象，也就不会产生凭据。
           </p>
         </div>
 
@@ -184,11 +192,15 @@ function closeLogin(): void {
             <template v-if="a.expired === true"> · 已过期</template>
           </p>
           <div class="acct__ops">
+            <!--
+              登录是本行账号的**主操作**：待登录时给实心按钮，已登录时降为「重新登录」。
+              这样"要登录的是哪个账号"永远不需要猜。
+            -->
             <AppButton
-              variant="subtle"
+              :variant="a.loggedIn ? 'subtle' : 'primary'"
               :disabled="busy"
               @click="loginTarget = a"
-            >{{ a.loggedIn ? '重新登录' : '登录' }}</AppButton>
+            >{{ a.loggedIn ? '重新登录' : '登录这个账号' }}</AppButton>
             <AppButton variant="subtle" :disabled="busy" @click="toggle(a)">
               {{ a.status === 'active' ? '停用' : '启用' }}
             </AppButton>

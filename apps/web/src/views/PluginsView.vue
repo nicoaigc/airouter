@@ -27,7 +27,6 @@ import {
   type PluginState,
 } from '../plugin-status';
 import AppButton from '../components/AppButton.vue';
-import PluginLoginDrawer from '../components/PluginLoginDrawer.vue';
 import PluginAccountList from '../components/PluginAccountList.vue';
 import PluginInstallDrawer from '../components/PluginInstallDrawer.vue';
 import PluginUninstallDialog from '../components/PluginUninstallDialog.vue';
@@ -59,9 +58,14 @@ interface EnableDraft {
 }
 const draft = ref<EnableDraft | null>(null);
 
-/** 正在登录的插件（null = 登录抽屉关闭） */
-const loginFor = ref<PluginSummary | null>(null);
-/** 账号管理抽屉（D-37：一个插件可登录多个账号） */
+/**
+ * 账号管理抽屉（D-37 / D-41）。
+ *
+ * ── 这里**没有**"插件级登录"状态，是有意的 ──
+ * 登录是账号上的动作。曾经卡片上还有一个不指定账号的「登录」按钮，
+ * 它隐式登录 `default` 槽位 —— 多账号下说不清登的是谁，还会安静改掉
+ * 那个账号的凭据。现在唯一入口是这个抽屉，登录只能从具体账号行发起。
+ */
 const accountsFor = ref<PluginSummary | null>(null);
 /** 安装抽屉开关 */
 const installing = ref(false);
@@ -186,10 +190,11 @@ async function submitEnable(): Promise<void> {
     }
     toast(`已启用 ${r.pluginId}`, 'ok');
     /**
-     * 运行时插件启用后**立刻引导去登录** —— 启用本身不产生可用凭据，
+     * 运行时插件启用后**立刻打开账号列表** —— 启用本身不产生可用凭据，
      * 停在这里的话使用者会以为已经能用了。
+     * 打开的是账号列表而不是登录抽屉：登录必须先有账号，且要指定是哪个账号。
      */
-    if (wasRuntime) loginFor.value = { ...target };
+    if (wasRuntime) accountsFor.value = { ...target };
   } catch (e) {
     actionError.value = errText(e);
   } finally {
@@ -224,8 +229,14 @@ async function disable(p: PluginSummary): Promise<void> {
   }
 }
 
-function openLogin(p: PluginSummary): void {
-  loginFor.value = p;
+/**
+ * 打开账号列表。
+ *
+ * 这是运行时插件**唯一**的登录入口：账号是容器，登录挂在账号上。
+ * 不再提供"不指定账号的登录" —— 那种入口在多账号下必然指向隐式的 default。
+ */
+function openAccounts(p: PluginSummary): void {
+  accountsFor.value = p;
 }
 
 /**
@@ -267,8 +278,7 @@ function runPrimary(p: PluginSummary): void {
   const s = statusOfPlugin(p);
   switch (s.primaryAction) {
     case 'enable': openEnable(p); break;
-    case 'login': openLogin(p); break;
-    case 'credentials': openLogin(p); break;
+    case 'accounts': openAccounts(p); break;
     case 'view_restart_guide': copyText(RESTART_COMMAND); break;
     case 'view_error': copyText(p.loadError ?? ''); break;
     case 'restart_then_uninstall': copyText(RESTART_COMMAND); break;
@@ -285,8 +295,7 @@ function primaryLabel(p: PluginSummary): string {
   const s = statusOfPlugin(p);
   switch (s.primaryAction) {
     case 'enable': return '启用';
-    case 'login': return '登录';
-    case 'credentials': return '凭据';
+    case 'accounts': return '账号';
     case 'view_restart_guide': return '重启指引';
     case 'view_error': return '复制错误';
     case 'restart_then_uninstall': return '重启指引';
@@ -450,6 +459,24 @@ function canUninstall(p: PluginSummary): boolean {
               <span v-for="pr in p.providers" :key="pr" class="path mono">{{ pr }}</span>
             </dd>
           </template>
+          <!--
+            D-41：账号概况必须摆在这里。
+            卡片原先只说「未登录 / 可用」，那是在描述**插件**；
+            而真正需要登录的是**账号**。多账号时"未登录"甚至可能是错的 ——
+            两个账号里有一个已登录，插件整体就算有凭据。
+          -->
+          <template v-if="isRuntime(p) && p.present">
+            <dt>账号</dt>
+            <dd>
+              <span v-if="(p.accountCount ?? 0) === 0" class="muted">还没有账号</span>
+              <span v-else class="mono">
+                {{ p.accountCount }} 个 · 已登录 {{ p.loggedInCount ?? 0 }} 个
+              </span>
+              <span v-if="(p.accountCount ?? 0) > 0 && (p.loggedInCount ?? 0) === 0" class="warn-inline">
+                还没有任何账号登录 —— 请求会返回未登录
+              </span>
+            </dd>
+          </template>
           <template v-if="isRuntime(p) && p.loginHints && p.loginHints.length > 0">
             <dt>登录要求</dt>
             <dd class="mono muted">{{ p.loginHints.join(' / ') }}</dd>
@@ -479,12 +506,10 @@ function canUninstall(p: PluginSummary): boolean {
             :disabled="busy"
             @click="runPrimary(p)"
           >{{ primaryLabel(p) }}</AppButton>
-          <AppButton
-            v-if="isRuntime(p) && p.present"
-            variant="subtle"
-            :disabled="busy"
-            @click="accountsFor = p"
-          >账号</AppButton>
+          <!--
+            不再单独给一个「账号」按钮：主操作已经是「账号」。
+            两个按钮做同一件事会让"哪个才是登录入口"变成猜谜。
+          -->
           <AppButton
             v-if="statusOfPlugin(p).primaryAction === 'enable'"
             variant="primary"
@@ -596,15 +621,6 @@ function canUninstall(p: PluginSummary): boolean {
       v-if="accountsFor"
       :plugin="accountsFor"
       @close="accountsFor = null"
-      @changed="onLoginChanged"
-    />
-
-    <!-- 登录抽屉（运行时插件） -->
-    <PluginLoginDrawer
-      v-if="loginFor"
-      :plugin-id="loginFor.id"
-      :plugin-name="loginFor.id"
-      @close="loginFor = null"
       @changed="onLoginChanged"
     />
 

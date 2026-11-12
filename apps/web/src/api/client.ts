@@ -436,6 +436,12 @@ export interface PluginSummary {
   loginHints?: string[];
   /** 运行时入口的固定哈希（前 16 位），供人工核对 */
   pinnedSha256?: string | null;
+  /**
+   * 账号数 / 已登录账号数（D-41）。账号是容器、登录挂在账号上，
+   * 卡片据此说实话说「2 个账号 · 1 个已登录」，而不是给一个不指定账号的「登录」。
+   */
+  accountCount?: number;
+  loggedInCount?: number;
   /** 运行时插件的加载错误；null 表示加载成功或未启用 */
   loadError?: string | null;
   /** 安装时的原始文件名（只作追溯，绝不参与路径） */

@@ -683,3 +683,89 @@ provider 决定登录方式与选路通道，换不掉就是换不掉 —— `st
   仍回 `already_loaded`（不误报，否则每次请求都会要求重启）。
 - 真机：`state=loaded_no_credential`、`meta.loadFailed=0`、两个 provider 各 1 个
   `oauth` 方式、`POST /auth/start` 返回真实设备授权（`user_code` 可见）。
+
+---
+
+## 14. 账号与登录的层级（D-41）
+
+### 14.1 结构错误：两个平级入口
+
+D-37 把"一个插件多个账号"做出来了，但界面把两件事放在同一层：
+
+```text
+[插件卡片]
+   ├─ 「登录」   ← 不指定账号，隐式落到 default 槽位
+   └─ 「账号」   ← 打开账号列表，在行内登录
+```
+
+两者都通向登录，但「登录」是个**插件级**动作。多账号下它有三个具体问题：
+
+1. **说不清登的是谁。** 使用者点它时没有任何线索指向某个账号。
+2. **它会安静改掉 `default`。** 那个槽位的凭据被覆盖，而界面上看不出发生了什么。
+3. **它让"先建账号再登录"这条正确顺序变得可选。** 既然不建账号也能点登录，
+   数据层就会出现"有凭据、没账号"—— 现场 `autoclaw` 正是这个状态。
+
+正确层级是单一方向：**插件 → 账号 → 登录**。登录按钮只属于账号行。
+
+### 14.2 前端：合并成一个动作
+
+`PrimaryAction` 里 `login` / `credentials` 合并为 `accounts`，卡片只留一个入口：
+
+| 状态 | 标签 | 主操作 |
+|---|---|---|
+| `loaded_no_credential` | 运行中 · 未登录 | `accounts` |
+| `ready` | 可用 | `accounts` |
+
+状态文案仍然区分（未登录 / 可用），但下一步动作相同 —— 打开账号列表，
+看**具体哪个账号**差凭据。`runPrimary` 里因此不再有 `openLogin`。
+
+顺带删掉 `PluginsView` 里的插件级登录抽屉：`PluginLoginDrawer` 现在只由
+`PluginAccountList` 持有，且必须传 `slot`。启用成功后的引导也从
+"打开登录"改成"打开账号列表"。
+
+### 14.3 后端：账号概况必须由服务端算
+
+`buildPluginListView` 新增 `accountCount` / `loggedInCount`：
+
+```ts
+// accounts 按 plugin: 前缀归组；(pluginId, provider, slot) → 有无凭据
+const credKey = (p, provider, slot) => `${p}\u0000${provider}\u0000${slot}`;
+// 账号行有 provider 且该 (provider, slot) 有凭据 → 算这个账号已登录
+```
+
+为什么不能用现成的 `credentialsPresent`：它是**插件级布尔**，无法区分
+「两个账号里只有一个登录了」。那种情况下它会说"有凭据"，
+而卡片如果照着说"可用"，另一个账号的登录缺失就被掩盖了。
+
+### 14.4 数据层：凭据不能没有容器
+
+`ensurePluginAccounts` 增加一段前置逻辑：遍历 `plugin_credentials`，
+凡 `(provider, slot)` 没有对应账号的，就按它补一个（名字标注「（已登录）」）。
+补完才走原有的"零账号时按 provider 补齐"——后者仍只在**完全没有账号**时执行，
+否则会把使用者删掉的账号复活。
+
+**最隐蔽的一处**：这段逻辑原先只挂在 `doLoad` 的"加载成功"分支上。
+而 `autoclaw` 每次启动就已加载 → 每次都走 `already_loaded` 那条捷径 →
+每次都跳过补齐，孤儿凭据永远不修。所以 `already_loaded` 分支也要调一次：
+
+```ts
+const accountsCreated = await ensurePluginAccounts(db, pluginId, entry.manifest);
+return accountsCreated > 0
+  ? { ok: true, status: 'already_loaded', accountsCreated }
+  : { ok: true, status: 'already_loaded' };
+```
+
+代价是每次 `already_loaded` 多查一次账号与凭据；相比"有一份可用 token
+却永远用不上"，这个成本可以接受。
+
+### 14.5 验证
+
+- 服务端：零账号报 `0/0`；建两个账号后只给一个写凭据 → `1/2`，
+  且插件级 `credentialsPresent=true`（证明它说不清这件事）。
+- 孤儿补齐：只写凭据不建账号 → 补齐 1 条，`pluginProvider` / `pluginSlot` 与凭据一致；
+  已有其它账号时不重复补建。
+- `already_loaded` 路径：先加载、再删账号、再写凭据 → 第二次 `ensureLoaded`
+  仍走 `already_loaded`，但 `accountsCreated=1`。
+- 变异验证：关掉孤儿循环、把 `loggedInCount` 恒置 0，两处都会立刻变红。
+- 真机：`autoclaw` 从 `accounts=0 / loggedIn=0` 变为 `accounts=1 / loggedIn=1`，
+  凭据仍 `hasAccess=true`。

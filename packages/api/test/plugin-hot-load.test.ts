@@ -17,8 +17,10 @@ import { addExternalKey } from '@airouter/admin';
 import {
   createAccount,
   listAccounts,
+  deleteAccount,
   setAccountPluginProvider,
   setAccountPluginSlot,
+  setPluginCredential,
   upsertPluginRegistry,
   type Database,
 } from '@airouter/storage';
@@ -62,6 +64,16 @@ async function authorize(fingerprint?: string): Promise<void> {
     fingerprint: fingerprint ?? pinned,
     enabledAt: new Date(),
   });
+}
+
+/**
+ * 该插件的账号行。
+ *
+ * 必须**现查**而不是缓存：这些用例中间会调 `ensurePluginAccounts` 写库，
+ * 缓存一份会在第二次断言时给出过期结果 —— 而"补建没生效"正是要测的东西。
+ */
+async function pluginAccounts() {
+  return (await listAccounts(F.db)).filter((a) => a.providerType === `plugin:${ID}`);
 }
 
 async function makeSupplier(db: Database, name: string, plugin: boolean): Promise<string> {
@@ -413,6 +425,112 @@ describe('H. 声明变更：provider 不一致时如实要求重启', () => {
     expect(again.reason).toContain('provider');
     expect(again.reason).toContain('brand-new-provider');
     expect(again.reason).toContain('重启');
+  });
+
+  it('孤儿凭据：有 token 但没有账号 → 按凭据的 provider/槽位补一个账号', async () => {
+    /**
+     * 现场：`autoclaw` 有 `plugin_credentials(autoclaw-cn, default)`，
+     * 而 `accounts` 里一条 `plugin:autoclaw` 都没有。
+     *
+     * 这不是"少一条记录"那么轻：① 界面会报「0 个账号 · 已登录 0 个」，
+     * 把使用者引去重新登录，而真实问题是没有账号；② 候选展开是
+     * 「账户 + Key」粒度，没有账号 = 那份 token 一次也用不上。
+     *
+     * 账号是容器，凭据不能没有容器。
+     */
+    const m = await diskManifest();
+    const providers = m.runtime?.providers ?? [];
+    expect(providers.length).toBeGreaterThan(0);
+    const provider = providers[0]!;
+
+    /** 只写凭据，不建账号 —— 复刻那个孤儿状态 */
+    await setPluginCredential(F.db, {
+      pluginId: ID,
+      provider,
+      slot: 'default',
+      accessToken: 'orphan-token',
+      refreshToken: null,
+      expiresAt: null,
+      accountId: null,
+      meta: null,
+    });
+    expect(await pluginAccounts()).toHaveLength(0);
+
+    const created = await ensurePluginAccounts(F.db, ID, m);
+    expect(created).toBe(1);
+
+    const rows = await pluginAccounts();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.pluginProvider).toBe(provider);
+    expect(rows[0]?.pluginSlot).toBe('default');
+    expect(rows[0]?.status).toBe('active');
+  });
+
+  it('already_loaded 这条捷径也必须补容器 —— 否则孤儿凭据永远修不好', async () => {
+    /**
+     * 真实故障：`autoclaw` 每次启动就已加载 → 每次都走 `already_loaded`
+     * 那条捷径 → 而账号补齐只挂在"刚加载成功"的分支上 → 孤儿凭据永远不修。
+     *
+     * 表现：列表报「0 个账号 · 已登录 0 个」，使用者被引去重新登录，
+     * 可凭据明明 `hasAccess=true`。真实问题是没有账号当容器。
+     *
+     * 所以这条用例不测"首次加载"，专测**已经加载好之后**再触发一次。
+     */
+    const { runtimePlugins } = await F.appWithPlugin();
+    await authorize();
+    const loader = makeLoader(runtimePlugins);
+
+    /* 先让它真正加载一次；此时会按 provider 建出默认账号（既有行为） */
+    expect((await loader.ensureLoaded(ID)).status).toBe('loaded');
+    const initial = await pluginAccounts();
+    expect(initial.length).toBeGreaterThan(0);
+
+    /**
+     * 复刻现场：**账号被删掉、凭据还在**。
+     * autoclaw 就是这个状态 —— 早期版本删账户时没有清凭据，
+     * 于是留下一份可用 token 却没有容器。
+     */
+    const m = await diskManifest();
+    const provider = (m.runtime?.providers ?? [])[0]!;
+    for (const a of initial) await deleteAccount(F.db, a.accountPk);
+    expect(await pluginAccounts()).toHaveLength(0);
+
+    await setPluginCredential(F.db, {
+      pluginId: ID, provider, slot: 'default',
+      accessToken: 'orphan', refreshToken: null, expiresAt: null, accountId: null, meta: null,
+    });
+
+    /* 再触发一次：这次一定走 already_loaded */
+    const again = await loader.ensureLoaded(ID);
+    expect(again.ok).toBe(true);
+    expect(again.status).toBe('already_loaded');
+    expect(again.accountsCreated).toBe(1);
+
+    const rows = await pluginAccounts();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.pluginProvider).toBe(provider);
+  });
+
+  it('已有账号时不因凭据存在而重复补建（删除按钮不能是假的）', async () => {
+    const m = await diskManifest();
+    const provider = (m.runtime?.providers ?? [])[0]!;
+    /* 先建一个 provider A 的账号，再给 provider B 写凭据 */
+    const acc = await createAccount(F.db, {
+      name: 'kept', providerType: `plugin:${ID}`, openaiBaseUrl: 'https://x.invalid',
+    });
+    await setAccountPluginProvider(F.db, acc!.accountPk, provider);
+    await setAccountPluginSlot(F.db, acc!.accountPk, 'default');
+    await setPluginCredential(F.db, {
+      pluginId: ID, provider: 'other-provider', slot: 'default',
+      accessToken: 't', refreshToken: null, expiresAt: null, accountId: null, meta: null,
+    });
+
+    const created = await ensurePluginAccounts(F.db, ID, m);
+    /* 只补孤儿凭据那一个，不动已有账号 */
+    expect(created).toBe(1);
+    const rows = await pluginAccounts();
+    expect(rows).toHaveLength(2);
+    expect(rows.some((r) => r.name === 'kept')).toBe(true);
   });
 
   it('provider 一致时仍然回 already_loaded（不误报，避免每次请求都要求重启）', async () => {

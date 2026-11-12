@@ -25,7 +25,7 @@ import {
 import { addBinding, createRouteAlias } from '@airouter/admin';
 import { expandCandidates } from '../src/candidate-expand';
 import { resolvePluginTarget } from '../src/plugin-bridge';
-import { ADMIN, createPluginFixture, type PluginFixture } from './plugin-fixture';
+import { ADMIN, DEMO_PLUGIN_ID, createPluginFixture, type PluginFixture } from './plugin-fixture';
 
 let F: PluginFixture;
 
@@ -395,6 +395,85 @@ describe('F. 多 provider 插件（启用时各建一条账户）', () => {
       expect(again.statusCode).toBe(200);
       expect((await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:dual'))
         .toHaveLength(2);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
+
+/**
+ * D-41 · 账号是容器，登录是账号上的动作。
+ *
+ * ── 为什么这条要在后端钉住 ──
+ * 界面曾经在插件卡片上同时给「登录」和「账号」两个平级按钮。那个「登录」
+ * 不指定账号，隐式落到 `default` 槽位 —— 多账号下说不清登的是谁，
+ * 还会安静改掉 default 那个账号的凭据。
+ *
+ * 前端能删掉按钮，但"删得对不对"取决于列表是否如实说出账号层面的真相：
+ * 有几个账号、其中几个已登录。只有 `credentialsPresent`（插件级布尔）
+ * 是不够的 —— 它无法区分「两个账号里只有一个登录了」，
+ * 于是卡片会把"部分可用"说成"可用"，或者把"部分可用"说成"未登录"。
+ */
+describe('D-41 · 列表的账号概况（登录挂在账号上，不是插件上）', () => {
+  const PID = DEMO_PLUGIN_ID;
+  const P = '/api/v1/admin';
+
+  async function listOne(app: Awaited<ReturnType<PluginFixture['appWithPlugin']>>['app']) {
+    const r = await app.inject({ method: 'GET', url: `${P}/plugins`, headers: ADMIN });
+    expect(r.statusCode).toBe(200);
+    return (r.json().data as Array<Record<string, unknown>>).find((x) => x.id === PID)!;
+  }
+
+  it('零账号时如实报 0/0，而不是省略字段让前端猜', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const row = await listOne(app);
+      expect(row.accountCount).toBe(0);
+      expect(row.loggedInCount).toBe(0);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('两个账号、只有一个拿到凭据 → 1/2（插件级 credentialsPresent 说不清这件事）', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      /* 走真实端点建两个账号，避免手工造行绕过断言 */
+      const a1 = await app.inject({
+        method: 'POST', url: `${P}/plugins/${PID}/accounts`, headers: ADMIN,
+        payload: { name: '订阅号 A' },
+      });
+      const a2 = await app.inject({
+        method: 'POST', url: `${P}/plugins/${PID}/accounts`, headers: ADMIN,
+        payload: { name: '订阅号 B' },
+      });
+      expect(a1.statusCode).toBe(200);
+      expect(a2.statusCode).toBe(200);
+
+      let row = await listOne(app);
+      expect(row.accountCount).toBe(2);
+      expect(row.loggedInCount).toBe(0);
+
+      /** 只给第一个账号写凭据 */
+      const slot = a1.json().data.slot as string;
+      await setPluginCredential(F.db, {
+        pluginId: PID,
+        provider: 'demo',
+        slot,
+        accessToken: 'token-a',
+        refreshToken: null,
+        expiresAt: null,
+        accountId: 'acc-a',
+        meta: null,
+      });
+
+      row = await listOne(app);
+      expect(row.accountCount).toBe(2);
+      expect(row.loggedInCount).toBe(1);
+      /* 插件整体"有凭据"= true，但它掩盖了"另一个账号还没登录" */
+      expect(row.credentialsPresent).toBe(true);
     } finally {
       loginSessions.dispose();
       await app.close();

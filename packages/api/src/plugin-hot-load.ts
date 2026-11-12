@@ -38,10 +38,12 @@ import {
   pluginProviderType,
   type RuntimeHost,
   type RuntimePluginRegistry,
-} from '@airouter/plugins';import {
+} from '@airouter/plugins';
+import {
   DEFAULT_PLUGIN_SLOT,
   createAccount,
   listAccounts,
+  listPluginCredentials,
   listPluginRegistry,
   setAccountPluginProvider,
   setAccountPluginSlot,
@@ -112,14 +114,58 @@ export async function ensurePluginAccounts(
 ): Promise<number> {
   const providerType = pluginProviderType(pluginId);
   const existing = (await listAccounts(db)).filter((a) => a.providerType === providerType);
-  if (existing.length > 0) return 0;
 
-  const providers = manifest.runtime?.providers ?? [];
-  const channels: Array<string | null> = providers.length > 0 ? providers : [null];
   const firstHost = manifest.permissions.allowedOutboundHosts[0];
   const baseUrl = firstHost ? `https://${firstHost}` : 'https://runtime-plugin.invalid';
+  const declared = manifest.runtime?.providers ?? [];
 
+  /**
+   * ── 孤儿凭据：有 token 但没有账号当容器（D-41）──
+   *
+   * 「账号是容器、登录挂在账号上」这条不只在界面上成立，数据层也必须成立。
+   * 现场：`autoclaw` 有 `plugin_credentials(autoclaw-cn, default)` 且 `hasAccess=true`，
+   * 但 `accounts` 里一条 `plugin:autoclaw` 都没有 —— 凭据存在，却没有账号作为它的容器。
+   *
+   * 后果分两层：① 界面报「0 个账号 · 已登录 0 个」，可凭据明明可用，
+   * 于是使用者被引导去"重新登录"，而真实问题是没有账号；
+   * ② 候选展开是「账户 + Key」粒度，没有账号 = 永远进不了选路，
+   * 那份 token 一次也用不上。
+   *
+   * 所以这里**先给孤儿凭据补账号**，再走"零账号按 provider 补齐"。
+   * 只补凭据实际存在的那个 provider + 槽位，不凭空造别的。
+   */
   let created = 0;
+  const haveSlot = new Set(
+    existing
+      .filter((a) => a.pluginProvider)
+      .map((a) => `${a.pluginProvider}\u0000${a.pluginSlot ?? DEFAULT_PLUGIN_SLOT}`),
+  );
+  const creds = await listPluginCredentials(db, pluginId);
+  for (const c of creds) {
+    const slot = c.slot ?? DEFAULT_PLUGIN_SLOT;
+    if (haveSlot.has(`${c.provider}\u0000${slot}`)) continue;
+    const acc = await createAccount(db, {
+      name: `plugin:${pluginId}（已登录）`,
+      providerType,
+      openaiBaseUrl: baseUrl,
+    });
+    if (!acc) continue;
+    await addExternalKey(db, acc.accountPk, '', 'plugin credential');
+    await setAccountPluginProvider(db, acc.accountPk, c.provider);
+    await setAccountPluginSlot(db, acc.accountPk, slot);
+    haveSlot.add(`${c.provider}\u0000${slot}`);
+    created += 1;
+  }
+
+  /**
+   * 已有账号时到此为止，不再按 provider 补齐。
+   *
+   * 使用者在插件页删掉某个账号是合法操作，若每次加载都把它加回来，
+   * 等于把删除按钮做成假的。
+   */
+  if (existing.length > 0 || created > 0) return created;
+
+  const channels: Array<string | null> = declared.length > 0 ? declared : [null];
   for (const channel of channels) {
     const acc = await createAccount(db, {
       name: `plugin:${pluginId}`,
@@ -207,9 +253,27 @@ export function createPluginHotLoader(opts: HotLoaderOptions): PluginHotLoader {
           };
         }
       }
-      return { ok: true, status: 'already_loaded' };
+      /**
+       * ── `already_loaded` 也必须补容器（D-41）──
+       *
+       * 这条捷径原先直接 `return`，于是「凭据存在但没有账号」的孤儿状态
+       * 永远不会被修：账号补齐只挂在"刚加载成功"那条分支上，而
+       * `autoclaw` 每次启动就已加载 → 每次都走这里 → 每次都跳过补齐。
+       *
+       * 现场证据：`autoclaw` 有 `plugin_credentials(autoclaw-cn, default)`
+       * 且 `hasAccess=true`，但 `accounts` 里一条 `plugin:autoclaw` 都没有。
+       * 界面因此报「0 个账号 · 已登录 0 个」，把使用者引去重新登录 ——
+       * 而真实问题是没有账号当容器，那份 token 一次也用不上。
+       *
+       * 这里只补**孤儿凭据的容器**，不按 provider 补齐全部（后者会复活
+       * 使用者删掉的账号）。代价是每次 `already_loaded` 查一次账号与凭据，
+       * 相比"有一份可用 token 却永远用不上"，这个成本可以接受。
+       */
+      const accountsCreated = await ensurePluginAccounts(db, pluginId, entry.manifest);
+      return accountsCreated > 0
+        ? { ok: true, status: 'already_loaded', accountsCreated }
+        : { ok: true, status: 'already_loaded' };
     }
-
     /* 闸门②：磁盘清单必须存在且合法（这里已含路径穿越校验） */
     const disk = await readValidatedManifest(root, pluginId);
     if (!disk.ok) {
