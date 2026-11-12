@@ -220,7 +220,7 @@ export async function ensurePluginAccounts(
    * ② 候选展开是「账户 + Key」粒度，没有账号 = 永远进不了选路，
    * 那份 token 一次也用不上。
    *
-   * 所以这里**先给孤儿凭据补账号**，再走"零账号按 provider 补齐"。
+   * 所以这里**先给孤儿凭据补账号**。
    * 只补凭据实际存在的那个 provider + 槽位，不凭空造别的。
    */
   let created = 0;
@@ -247,27 +247,21 @@ export async function ensurePluginAccounts(
   }
 
   /**
-   * 已有账号时到此为止，不再按 provider 补齐。
+   * ── 到此为止：**不再按 provider 批量建号**（D-43）──
    *
-   * 使用者在插件页删掉某个账号是合法操作，若每次加载都把它加回来，
-   * 等于把删除按钮做成假的。
+   * D-37 曾在这里"零账号时按每个声明的 provider 各建一条"，本意是让双通道
+   * 插件的两条通道都能进选路。但那是**替使用者选通道**：minimax 声明了
+   * 「国内 + 国际」两个 provider，启用后立刻多出两条账号，其中一条他不用，
+   * 还得手工删掉。
+   *
+   * 「账号是容器，登录挂在账号上」（D-41）的推论是容器由使用者创建 ——
+   * 用哪个通道、建几个，只有他知道。所以零账号时**一条也不建**，
+   * 界面的 `nextAction` 会指向「新增账号」，那里让他自己选通道。
+   *
+   * 保留的两条自动路径都是"有事实依据"的，不是猜测：
+   *   · 孤儿凭据补容器（上面）：已有 token 说明他确实登录过；
+   *   · 账户改名对齐（前面）：库里已有账户，只是名字旧了。
    */
-  if (existing.length > 0 || created > 0) return created;
-
-  const channels: Array<string | null> = declared.length > 0 ? declared : [null];
-  for (const channel of channels) {
-    const acc = await createAccount(db, {
-      name: `plugin:${pluginId}`,
-      providerType,
-      openaiBaseUrl: baseUrl,
-    });
-    if (!acc) continue;
-    /** 占位 Key 不能省：没有 active Key 的账户进不了选路（D-31 的旧坑） */
-    await addExternalKey(db, acc.accountPk, '', 'plugin credential');
-    if (channel) await setAccountPluginProvider(db, acc.accountPk, channel);
-    await setAccountPluginSlot(db, acc.accountPk, DEFAULT_PLUGIN_SLOT);
-    created += 1;
-  }
   return created;
 }
 

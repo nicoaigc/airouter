@@ -56,13 +56,16 @@ describe('E. 启用流程：运行时插件不读本机凭据', () => {
       const body = res.json();
       expect(body.enabled).toBe(true);
       expect(body.accountKind).toBe('runtime');
-      expect(body.nextAction).toBe('login_required');
-      expect(body.loginEndpoint).toContain('/auth/start');
+      /**
+       * ── D-43：零账号时 `nextAction` 指向「新增账号」，不是「登录」──
+       * 登录是账号上的动作；一个账号都没有时 `/auth/start` 没有槽位可写。
+       */
+      expect(body.nextAction).toBe('create_account');
+      expect(body.createAccountEndpoint).toContain('/accounts');
 
-      /* 账户已建，且 plugin_provider 正确落库（数据面靠它） */
+      /* 启用不建账号 —— 通道由使用者在新增加时自己选 */
       const acc = (await listSuppliers(F.db)).find((x) => x.providerType === 'plugin:demo-runtime');
-      expect(acc).toBeTruthy();
-      expect(acc!.pluginProvider).toBe('demo');
+      expect(acc).toBeUndefined();
 
       /* 此刻还没有凭据 —— 投递会明确报 not_logged_in */
       expect(await getPluginCredential(F.db, 'demo-runtime', 'demo')).toBeNull();
@@ -115,7 +118,8 @@ describe('E3. 启用返回值必须反映"代码是否真在进程里"', () => {
       expect(body.acknowledged).toBe(true);
       expect(body.hotLoad).toBe('loaded');
       expect(body.requiresRestart).toBeUndefined();
-      expect(body.nextAction).toBe('login_required');
+      /* D-43：还没有账号 → 指向新增账号，而不是让他点一个空列表里的"登录" */
+      expect(body.nextAction).toBe('create_account');
 
       /* 列表口径与 enable 口径必须一致 */
       const list = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
@@ -190,8 +194,9 @@ describe('E3. 启用返回值必须反映"代码是否真在进程里"', () => {
       expect(body.enabled).toBe(true);
       expect(body.acknowledged).toBe(true);
       expect(body.requiresRestart).toBeUndefined();
-      expect(body.nextAction).toBe('login_required');
-      expect(body.loginEndpoint).toContain('/auth/start');
+      /* D-43：零账号时不给 loginEndpoint —— 没有账号就没有可登录的对象 */
+      expect(body.nextAction).toBe('create_account');
+      expect(body.createAccountEndpoint).toContain('/accounts');
       /* 已加载就不该再提 RUNTIME_PLUGINS，否则使用者会以为配错了 */
       expect(body.requiredEnv).toBeUndefined();
     } finally {
@@ -352,7 +357,12 @@ describe('E2. 管理面可见性：运行时插件必须出现在列表里', () 
       expect(res.statusCode).toBe(200);
       const body = res.json();
       expect(body.enabled).toBe(false);
-      expect(body.accountDisabled).toBe(true);
+      /**
+       * D-43 之后启用不建账号，所以这里没有任何账户可停 ——
+       * `accountDisabled` 的语义是「本次是否真的停到了账户」，不是「插件被停用」。
+       * 断言 false 比断言 true 更诚实：它如实反映"没有账户需要停"。
+       */
+      expect(body.accountDisabled).toBe(false);
       expect(body.requiresRestart).toBe(true);
       /* 文案已中文化（面向使用者必须是中文），语义不变：撤销要重启 */
       expect(body.note).toContain('重启');

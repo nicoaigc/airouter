@@ -354,10 +354,14 @@ describe('D. 卸载后的绑定与账户语义（REQ-13 / REQ-15）', () => {
   it('卸载保留账户与绑定（只停用），并把凭据清空', async () => {
     const { app, loginSessions } = await appWith();
     try {
-      /* 启用会建账户 */
+      /* 启用（D-43 不再建号）+ 使用者自己建一个账户 */
       await app.inject({
         method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/enable', headers: ADMIN,
         payload: { acknowledgedPaths: [], acknowledgedCode: true },
+      });
+      await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/accounts', headers: ADMIN,
+        payload: { name: '卸载后应保留的账号' },
       });
       await setPluginCredential(F.db, {
         pluginId: 'demo-runtime', provider: 'demo',
@@ -486,7 +490,12 @@ describe('E. 停用/启用与库的一致性（REQ-11）', () => {
       expect(body.requiredEnvOptional).toBeUndefined();
       expect(body.requiredEnv).toBeUndefined();
       expect(body.requiresRestart).toBeUndefined();
-      expect(body.note).toBeUndefined();
+      /**
+       * `note` 不再恒为 undefined —— 零账号时它会说明"还没有账号，去新增并选通道"
+       * （D-43）。要守的是**不许出现重启/环境变量指引**，而不是"不许有任何提示"。
+       */
+      expect(body.note ?? '').not.toContain('重启');
+      expect(body.note ?? '').not.toContain('RUNTIME_PLUGINS');
     } finally {
       loginSessions.dispose();
       await app.close();

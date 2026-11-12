@@ -486,7 +486,8 @@ describe('D. 启用 / 停用的写库对称性（REQ-11）', () => {
       expect(body.acknowledged).toBe(true);
       expect(body.hotLoad).toBe('loaded');
       expect(body.requiresRestart).toBeUndefined();
-      expect(body.nextAction).toBe('login_required');
+      /* D-43：零账号 → 指向新增账号；有了账号才会是 login_required */
+      expect(body.nextAction).toBe('create_account');
       /* 已生效就不该再把人引向环境变量 */
       expect(body.requiredEnv).toBeUndefined();
       expect(body.requiredEnvOptional).toBeUndefined();
@@ -496,7 +497,16 @@ describe('D. 启用 / 停用的写库对称性（REQ-11）', () => {
     }
   });
 
-  it('启用后账户被建出来且 status=active（否则"启用"没有实体）', async () => {
+  it('启用不建账号，但用户新建的账号必须带 plugin_provider 且 active（D-43）', async () => {
+    /**
+     * ── 断言换了一侧，守的东西没变 ──
+     * D-43 之后启用**不再**替使用者建账号：一个声明了「国内 + 国际」的插件
+     * 若自动建两条，其中一条必然是他不用的。容器由他自己创建、通道由他自己选。
+     *
+     * 但"账号必须能进选路"这条仍然成立，只是验证点从"启用后"移到"新建后"：
+     * 缺 `plugin_provider` 就退化成普通账户（拿占位 token 直连 host → 401），
+     * 缺 active Key 则进不了候选展开。
+     */
     const { app, loginSessions } = await appWith();
     try {
       await app.inject({
@@ -505,6 +515,20 @@ describe('D. 启用 / 停用的写库对称性（REQ-11）', () => {
         headers: ADMIN,
         payload: { acknowledgedPaths: [], acknowledgedCode: true },
       });
+      /* 启用本身不产生账号 */
+      expect((await listSuppliers(F.db)).filter(
+        (s) => s.providerType === `plugin:${DEMO_PLUGIN_ID}`,
+      )).toHaveLength(0);
+
+      /* 用户自己建一个 */
+      const created = await app.inject({
+        method: 'POST',
+        url: `/api/v1/admin/plugins/${DEMO_PLUGIN_ID}/accounts`,
+        headers: ADMIN,
+        payload: { name: '我的账号' },
+      });
+      expect(created.statusCode).toBe(200);
+
       const acc = (await listSuppliers(F.db)).find(
         (s) => s.providerType === `plugin:${DEMO_PLUGIN_ID}`,
       );

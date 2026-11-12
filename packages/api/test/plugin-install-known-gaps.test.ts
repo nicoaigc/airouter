@@ -258,7 +258,12 @@ describe('GAP-03 · 安装成功后新插件在列表里看不见（REQ-09 验�
       expect(en.json().enabled).toBe(true);
       expect(en.json().hotLoad).toBe('loaded');
       expect(en.json().requiresRestart).toBeUndefined();
-      expect(en.json().nextAction).toBe('login_required');
+      /**
+       * D-43：启用不建账号，所以此刻零账号 → 指向「新增账号」。
+       * 本用例守的是"enable 不再是 404"（GAP-03 的后果），那一条已由
+       * `statusCode === 200` 与 `hotLoad === 'loaded'` 证明。
+       */
+      expect(en.json().nextAction).toBe('create_account');
     } finally {
       loginSessions.dispose();
       await app.close();

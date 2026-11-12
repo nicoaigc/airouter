@@ -421,12 +421,16 @@ describe('B. commit：三件 TOCTOU 防护（E3）', () => {
      */
     const { app, loginSessions } = await appWith();
     try {
-      /* 先启用并建账户，让"运行中"这个前提成立 */
+      /* 先启用 + 让用户建一个账户，让"运行中"这个前提成立（D-43 启用不建号） */
       const en = await app.inject({
         method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/enable', headers: ADMIN,
         payload: { acknowledgedPaths: [], acknowledgedCode: true },
       });
       expect(en.statusCode).toBe(200);
+      await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/accounts', headers: ADMIN,
+        payload: { name: '被覆盖前的账号' },
+      });
 
       const src = pluginSource();
       const res = await app.inject({
@@ -481,10 +485,17 @@ describe('C. 卸载：四后果 + 代码驻留不 500（REQ-13 / REQ-14 / Q-2 / 
   it('删目录 + 停账户 + 清凭据 + 删库行 + 留痕，绑定数不变', async () => {
     const { app, loginSessions } = await appWith();
     try {
-      /* 启用 → 建账户；再写一条凭据模拟"已登录" */
+      /**
+       * 启用 → **用户自己建账户**（D-43：启用不再自动建号）→ 再写凭据模拟"已登录"。
+       * 这条用例要验的是"卸载会停账户"，前提是账户确实存在，所以要显式建。
+       */
       await app.inject({
         method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/enable', headers: ADMIN,
         payload: { acknowledgedPaths: [], acknowledgedCode: true },
+      });
+      await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/accounts', headers: ADMIN,
+        payload: { name: '待卸载账号' },
       });
       await setPluginCredential(F.db, {
         pluginId: 'demo-runtime', provider: 'demo',

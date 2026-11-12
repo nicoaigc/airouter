@@ -474,11 +474,11 @@ export type {
 
 /** 登录 / 账号类型同样外置：本文件贴着 800 行门禁（D-37） */
 import type {
-  PluginAuthState, LoginSessionView, PluginAccountView,
+  PluginAuthState, LoginSessionView, PluginAccountView, PluginEnableResult,
 } from './plugin-auth-types';
 export type {
   PluginAuthMethod, PluginAuthMethodGroup, PluginCredentialSummary,
-  PluginAuthState, LoginState, LoginSessionView, PluginAccountView,
+  PluginAuthState, LoginState, LoginSessionView, PluginAccountView, PluginEnableResult,
 } from './plugin-auth-types';
 
 /** 预检结果（REQ-07：这些事实必须让人看过才能提交） */
@@ -556,28 +556,6 @@ export interface PluginUninstallResult {
   message: string;
 }
 
-/** 单个 provider 的登录方式（`GET /plugins/:id/auth`） */
-export interface PluginEnableResult {
-  pluginId: string;
-  /** 代码是否真的在进程里（运行时插件没能就地加载时为 false） */
-  enabled: boolean;
-  /** 本次授权是否已记录（运行时插件专用） */
-  acknowledged?: boolean;
-  /** D-38：热加载结果（loaded / already_loaded / stale_code / …） */
-  hotLoad?: string;
-  /** 代码未加载（多为覆盖安装后旧代码驻留），需重启 */
-  requiresRestart?: boolean;
-  nextAction?: 'login_required' | 'restart_required';
-  /** 可直接照抄的环境变量值，如 `RUNTIME_PLUGINS=autoclaw,foo` */
-  requiredEnv?: string;
-  note?: string;
-  loginEndpoint?: string;
-  providers?: string[];
-  accountPk: string;
-  protocol: string;
-  modelsAvailable: string[];
-  nextStep: string;
-}
 
 export interface PluginDisableResult {
   pluginId: string;

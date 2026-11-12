@@ -98,6 +98,17 @@ describe('A. 卸载的四条后果：逐条回表断言（REQ-13）', () => {
     const { app, loginSessions } = await appWith({ enabledRuntimePlugins: new Set([DEMO_PLUGIN_ID]) });
     try {
       await enablePlugin(app);
+      /**
+       * D-43：启用不再自动建账号。这条用例的前提是"账户存在且绑定了别名"，
+       * 所以要显式建一个 —— 它验的是卸载会不会带走使用者的数据。
+       */
+      const madeAcc = await app.inject({
+        method: 'POST',
+        url: `/api/v1/admin/plugins/${DEMO_PLUGIN_ID}/accounts`,
+        headers: ADMIN,
+        payload: { name: '卸不掉的账号' },
+      });
+      expect(madeAcc.statusCode).toBe(200);
       await setPluginCredential(F.db, {
         pluginId: DEMO_PLUGIN_ID,
         provider: 'demo',
@@ -613,6 +624,14 @@ describe('D. 覆盖安装 = 撤销授权 + 停账户（REQ-08 / E2）', () => {
     const { app, loginSessions } = await appWith({ enabledRuntimePlugins: new Set([DEMO_PLUGIN_ID]) });
     try {
       await enablePlugin(app);
+      /* D-43 启用不建号；这条要验"覆盖会停账户"，所以显式建一个 */
+      const made = await app.inject({
+        method: 'POST',
+        url: `/api/v1/admin/plugins/${DEMO_PLUGIN_ID}/accounts`,
+        headers: ADMIN,
+        payload: { name: '覆盖前的账号' },
+      });
+      expect(made.statusCode).toBe(200);
       const src = source();
       const res = await app.inject({
         method: 'POST',

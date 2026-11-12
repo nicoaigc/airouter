@@ -860,3 +860,87 @@ const boundProviderValid = computed(() =>
 - 不误改：完全命不中的名字保持原样。
 - 变异验证：把 `canonicalProvider` 恒返回 null，前两条断言立刻变红。
 - 真机：minimax 的两条账户 provider 已对齐，列表 `accounts=2`（国内 + 国际各一）。
+
+---
+
+## 16. 启用不建账号，通道由使用者选（D-43）
+
+### 16.1 为什么"自动建两条"是错的
+
+D-37 在启用时按声明的 provider 各建一条 default 账户：
+
+```ts
+const channels = isRuntime && summary.providers.length > 0
+  ? summary.providers      // ← minimax 有两个：国内 + 国际
+  : [null];
+```
+
+本意是让双通道插件的两条通道都能进选路（修的是"只认第一个 provider"的旧 bug）。
+方向对，但做法是**替使用者选通道**：minimax 启用后立刻多出两条账号，
+其中一条必然是他不用的 —— 还要手工删掉。
+
+「账号是容器，登录挂在账号上」（D-41）的推论是：**容器由使用者创建**。
+该用哪条通道、要建几个，只有他知道。
+
+### 16.2 三段改动
+
+| 位置 | 改法 |
+|---|---|
+| 启用 handler | 运行时插件只刷新**已有**账户（插件升级可能换 base_url），绝不 `createSupplier` |
+| `ensurePluginAccounts` | 删掉"零账号按 provider 批量补齐"，只保留孤儿凭据补容器 |
+| 响应 `nextAction` | 零账号时不再给 `login_required`，改给 `create_account` + `createAccountEndpoint` |
+
+声明式插件（无 provider 概念、凭据来自本机文件）**保持原样** ——
+它没有"选哪个通道"这个问题，自动建一条仍然是对的。
+
+### 16.3 顺手修掉的隐藏 bug
+
+原复用逻辑是：
+
+```ts
+const existing = suppliers.find((s) =>
+  s.providerType === providerType
+  && s.pluginProvider === channel
+  && (s.pluginSlot ?? 'default') === 'default');   // ← 只认 default 槽位
+```
+
+而使用者新增账号的槽位是**随机 id**（D-37 的 `newSlot()`）。于是：
+
+```text
+用户建了 (minimax-code, e3d8fad7)
+  ↓ 启用
+existing 查不到（槽位不是 default）
+  ↓
+另建一条 (minimax-code, default)      ← 同一通道两条账号
+```
+
+一条他登录过，另一条永远"待登录"。现在运行时插件按 `pluginProvider` 匹配
+已有账户（同通道可能刻意建多个），彻底不新建。
+
+### 16.4 什么时候仍然自动补
+
+只剩两条，都有"库里已有事实"作依据，不是猜测：
+
+| 情形 | 依据 |
+|---|---|
+| 孤儿凭据补容器 | 已有 token 说明他确实登录过（D-41） |
+| 账户改名对齐 | 库里已有账户，只是名字旧了（D-42） |
+
+「零账号时按 provider 补齐」被删掉，因为它的依据只是"插件声明了这些通道"，
+那不等于"使用者要用这些通道"。
+
+### 16.5 前端
+
+账号抽屉在零账号时**直接展开新增表单**：既然启用不再自动建号，
+让他先在"空列表 + 一个新增按钮"前停一下，等于把刚省掉的一步还给他。
+
+通道选择成为这一步的核心：多通道给下拉框并说明"想两个都用就建两个账号，
+各选一条"；单通道也把通道名显示出来，让人知道这个账号绑的是哪一条。
+
+### 16.6 验证
+
+- 启用后 `accounts=0`，`nextAction='create_account'`，`note` 列出可选通道。
+- 用户指定通道建一条 → 恰好 1 条，槽位是独立随机 id。
+- 再启用一次：账户数不变、`accountPk` 不变（不接管用户建的账号）。
+- 旧断言全部改写：不再有"启用会建账户"，改为"启用不建 + 用户建的那条可用"。
+- 真机：`accounts=0` → 建一条国内通道 → `accounts=1` → `/auth/start` 返回真实设备码。

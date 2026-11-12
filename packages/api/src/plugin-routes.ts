@@ -31,19 +31,9 @@ import {
   type PluginRegistry,
   type RuntimePluginRegistry,
 } from '@airouter/plugins';
+import { changeSupplierStatus, listSuppliers } from '@airouter/admin';
 import {
-  addExternalKey,
-  changeSupplierStatus,
-  createSupplier,
-  listSuppliers,
-  patchSupplier,
-} from '@airouter/admin';
-import {
-  DEFAULT_PLUGIN_SLOT,
-  listAccountKeys,
   listPluginRegistry,
-  setAccountPluginProvider,
-  setAccountPluginSlot,
   upsertPluginRegistry,
   type Database,
 } from '@airouter/storage';
@@ -56,6 +46,7 @@ import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
 import { firstDeclaredHost, runtimeEnvWith } from './plugin-route-utils';
 import { buildPluginListView, type PluginState } from './plugin-summary';
 import type { HotLoadResult, PluginHotLoader } from './plugin-hot-load';
+import { prepareEnableAccounts } from './plugin-enable-accounts';
 import { traceIdFor } from './trace';
 
 const P = '/api/v1/admin';
@@ -403,77 +394,22 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
           })();
 
       /**
-       * ── D-37：启用时按「通道」各建/复用一条账户 ──
-       *
-       * 旧实现用 `.find(providerType === ...)` 只认一个账户，还把
-       * `plugin_provider` 写死第一个 provider —— 于是 AutoClaw 这类
-       * 双通道插件的第二个通道即便登录成功，选路里也没有指向它的候选。
-       * 现在每个声明的 provider 各有一条 `default` 槽位账户。
-       *
-       * 声明式插件（无 provider 概念）仍走 `[null]` 单账户分支，
-       * 与旧行为逐字一致；单 provider 的运行时插件也仍是 1 条。
+       * ── 账户由使用者决定，启用只刷新（D-43）──
+       * 规则与理由见 `plugin-enable-accounts.ts` 头注释。这里只负责调用。
        */
-      const suppliers = await listSuppliers(db);
-      const channels: Array<string | null> = isRuntime && summary.providers.length > 0
-        ? summary.providers
-        : [null];
-      let accountPk = '';
-      for (const channel of channels) {
-        /* 复用只认 default 槽位：用户新增的账号不能被"启用"悄悄接管 */
-        const existing = suppliers.find((s) =>
-          s.providerType === providerType
-          && (channel === null
-            ? true
-            : s.pluginProvider === channel
-              && (s.pluginSlot ?? DEFAULT_PLUGIN_SLOT) === DEFAULT_PLUGIN_SLOT));
-
-        let pk: string;
-        if (existing) {
-          pk = existing.accountPk;
-          /**
-           * 复用时刷新 base_url 与状态 —— 插件可能升级后换了地址。
-           * 但**不动 Key**：token 可能仍然有效，重新写一遍会浪费一次
-           * 凭据读取（而且如果读取失败，会把原本能用的 Key 清掉）。
-           */
-          await patchSupplier(db, pk, {
-            openaiBaseUrl: m.protocol === 'openai_chat' ? m.baseUrl : null,
-            anthropicBaseUrl: m.protocol === 'anthropic_messages' ? m.baseUrl : null,
-            status: 'active',
-          });
-        } else {
-          const created = await createSupplier(db, {
-            name: `plugin:${pluginId}`,
-            providerType,
-            ...(m.protocol === 'openai_chat' ? { openaiBaseUrl: m.baseUrl } : {}),
-            ...(m.protocol === 'anthropic_messages' ? { anthropicBaseUrl: m.baseUrl } : {}),
-            ...(m.authStyle === 'x-api-key' ? { anthropicAuthStyle: 'x-api-key' } : {}),
-          });
-          pk = created.accountPk;
-        }
-
-        /**
-         * 写 Key。**只在没有可用 Key 时写** ——
-         * 每次启用都追加一条会让同一个 token 堆成多份 Key，
-         * 而选路会把它当成多个独立候选（同一个账户被尝试多次）。
-         * 用 addExternalKey 而不是 addKey：后者有人手输入的最短长度校验，
-         * 而插件 token 的长度由外部供应商决定，我们无权要求。
-         */
-        const keys = await listAccountKeys(db, pk);
-        if (!keys.some((k) => k.status === 'active')) {
-          await addExternalKey(db, pk, m.token, 'plugin credential');
-        }
-
-        /**
-         * 不写 plugin_provider 的插件账户会退化成普通账户：拿占位 token
-         * 直连 host 得到 401，再被熔断冻结 1 小时 —— 症状是"登录了也没用"。
-         * 老账户的 plugin_slot 保持 null（等价 default），不去改动它。
-         */
-        if (isRuntime && channel) {
-          await setAccountPluginProvider(db, pk, channel);
-          if (!existing) await setAccountPluginSlot(db, pk, DEFAULT_PLUGIN_SLOT);
-        }
-        if (!accountPk) accountPk = pk;
-      }
+      const prepared = await prepareEnableAccounts({
+        db,
+        pluginId,
+        providerType,
+        isRuntime,
+        baseUrl: m.baseUrl,
+        protocol: m.protocol,
+        authStyle: m.authStyle,
+        token: m.token,
+      });
+      const accountPk = prepared.accountPk;
+      /** 零账号时下一步不是"登录"—— 没有账号就没有可登录的对象 */
+      const zeroAccounts = !prepared.hasAccounts;
 
       /**
        * ── REQ-11：通过闸门后写库，授权源从此在数据库 ──
@@ -508,7 +444,15 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
            */
           req.log.error({ error: (err as Error).message }, '[plugins] enable registry write failed');
           if (summary.executionModel !== 'runtime') registry.disable(pluginId);
-          await changeSupplierStatus(db, accountPk, { status: 'disabled' }).catch(() => {});
+          /**
+           * 只回滚**本次真的动过**的账户。
+           * D-43 之后运行时插件启用时可能一个账户都没有（建账号交给使用者），
+           * `accountPk` 是空串；拿空串去 changeSupplierStatus 会更新 0 行，
+           * 看着无害，但一旦将来它变成抛错就会把原始错误顶掉。
+           */
+          if (accountPk) {
+            await changeSupplierStatus(db, accountPk, { status: 'disabled' }).catch(() => {});
+          }
           return reply.code(500).send(errorBody(
             ERROR_CODES.INTERNAL_ERROR,
             '授权已校验但写入 plugin_registry 失败，已回滚账户状态；请重试',
@@ -590,8 +534,25 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
                   }),
               ...(codeLoaded
                 ? {
-                    nextAction: 'login_required',
-                    loginEndpoint: `/api/v1/admin/plugins/${pluginId}/auth/start`,
+                    /**
+                     * ── 零账号时不能指去"登录"（D-43）──
+                     *
+                     * 登录是账号上的动作。一个账号都没有时，`login_required`
+                     * 指向的 `/auth/start` 没有槽位可写，界面也只能给他一个
+                     * 空列表。这里改成 `create_account`，并说明要选通道。
+                     */
+                    ...(zeroAccounts && isRuntime
+                      ? {
+                          nextAction: 'create_account' as const,
+                          createAccountEndpoint: `/api/v1/admin/plugins/${pluginId}/accounts`,
+                          note: '已启用并加载代码，但还没有任何账号。账号是登录的容器 —— '
+                            + '请新增一个账号并选择要用的通道（本插件声明了 '
+                            + `${summary.providers.join(' / ') || '未知通道'}），再对它发起登录。`,
+                        }
+                      : {
+                          nextAction: 'login_required' as const,
+                          loginEndpoint: `/api/v1/admin/plugins/${pluginId}/auth/start`,
+                        }),
                   }
                 : {}),
               providers: summary.providers,

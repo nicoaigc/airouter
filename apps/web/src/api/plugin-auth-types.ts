@@ -82,3 +82,28 @@ export interface PluginAccountView {
   expired: boolean | null;
   keyCount: number;
 }
+
+export interface PluginEnableResult {
+  pluginId: string;
+  /** 代码是否真的在进程里（运行时插件没能就地加载时为 false） */
+  enabled: boolean;
+  /** 本次授权是否已记录（运行时插件专用） */
+  acknowledged?: boolean;
+  /** D-38 热加载结果（loaded / already_loaded / stale_code / …） */
+  hotLoad?: string;
+  /** 代码未加载（多为覆盖安装后旧代码驻留），需重启 */
+  requiresRestart?: boolean;
+  /** `create_account` = 已加载但零账号（D-43：启用不建账号），不能引导去登录 */
+  nextAction?: 'login_required' | 'restart_required' | 'create_account';
+  /** 可直接照抄的环境变量值，如 `RUNTIME_PLUGINS=autoclaw,foo` */
+  requiredEnv?: string;
+  note?: string;
+  loginEndpoint?: string;
+  createAccountEndpoint?: string;
+  providers?: string[];
+  accountPk: string;
+  protocol: string;
+  modelsAvailable: string[];
+  nextStep: string;
+}
+

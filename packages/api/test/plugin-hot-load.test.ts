@@ -17,7 +17,6 @@ import { addExternalKey } from '@airouter/admin';
 import {
   createAccount,
   listAccounts,
-  deleteAccount,
   getPluginCredential,
   setAccountPluginProvider,
   setAccountPluginSlot,
@@ -314,32 +313,37 @@ describe('H2. 插件供应商记录只读（HTTP 层）', () => {
   });
 });
 
-describe('H3. 供应商记录自愈补齐', () => {
-  it('零账户时按声明的 provider 补建，重复调用不叠加', async () => {
+describe('H3. 供应商记录：只在有事实依据时补，不替使用者选通道（D-43）', () => {
+  /**
+   * ── 这一组的行为在 D-43 被明确反转 ──
+   * D-37 曾"零账户时按每个声明的 provider 各建一条"，本意是让双通道插件的
+   * 两条通道都能进选路。但那是**替使用者选通道**：minimax 声明「国内 + 国际」
+   * 两个 provider，启用后立刻多出两条账号，其中一条他不用，还得手工删。
+   *
+   * 现在的规则：
+   *   · 零账号 → **一条也不建**，让他在"新增账号"里自己选通道；
+   *   · 只有两种自动补是允许的 —— 孤儿凭据补容器、账户改名对齐，
+   *     两者都有"库里已有事实"作依据，不是猜测。
+   */
+  it('零账户时一条也不建（通道由使用者在新增账号时选）', async () => {
     const m = await diskManifest();
     expect((await listAccounts(F.db)).filter((a) => a.providerType === `plugin:${ID}`)).toHaveLength(0);
 
-    const created = await ensurePluginAccounts(F.db, ID, m);
-    /* fixture 只声明一个 provider */
-    expect(created).toBe(1);
-    const rows = (await listAccounts(F.db)).filter((a) => a.providerType === `plugin:${ID}`);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].pluginProvider).toBe('demo');
-    expect(rows[0].pluginSlot).toBe('default');
-    expect(rows[0].keyCount).toBe(1);
-
     expect(await ensurePluginAccounts(F.db, ID, m)).toBe(0);
-    expect((await listAccounts(F.db)).filter((a) => a.providerType === `plugin:${ID}`)).toHaveLength(1);
+    expect((await listAccounts(F.db)).filter((a) => a.providerType === `plugin:${ID}`)).toHaveLength(0);
+
+    /* 重复调用仍是 0 —— 幂等且不累积 */
+    expect(await ensurePluginAccounts(F.db, ID, m)).toBe(0);
   });
 
-  it('已有账号时不补齐，也不把使用者删掉的账号加回来', async () => {
+  it('已有账号时不动它，也不把使用者删掉的账号加回来', async () => {
     const m = await diskManifest();
     await makeSupplier(F.db, 'mine', true);
     expect(await ensurePluginAccounts(F.db, ID, m)).toBe(0);
     expect((await listAccounts(F.db)).filter((a) => a.providerType === `plugin:${ID}`)).toHaveLength(1);
   });
 
-  it('热加载成功会顺带补齐供应商记录（用户可见的"有记录"）', async () => {
+  it('热加载不再顺手造账号，但插件本身照常可用（loaded=true）', async () => {
     const { app, loginSessions } = await F.appWithPlugin({
       enabledRuntimePlugins: new Set<string>(),
     });
@@ -349,11 +353,11 @@ describe('H3. 供应商记录自愈补齐', () => {
         method: 'GET', url: `${P}/plugins/${ID}/auth`, headers: ADMIN,
       });
       expect(res.json().loaded).toBe(true);
-      const rows = (await listAccounts(F.db)).filter((a) => a.providerType === `plugin:${ID}`);
-      expect(rows).toHaveLength(1);
+      /* 关键：代码加载了，但账号一条都没有 —— 那不是 bug，是"等他建" */
+      expect((await listAccounts(F.db)).filter((a) => a.providerType === `plugin:${ID}`)).toHaveLength(0);
       const suppliers = await app.inject({ method: 'GET', url: `${P}/suppliers`, headers: ADMIN });
       expect((suppliers.json() as Array<Record<string, unknown>>)
-        .some((x) => x.providerType === `plugin:${ID}`)).toBe(true);
+        .some((x) => x.providerType === `plugin:${ID}`)).toBe(false);
     } finally {
       loginSessions.dispose();
       await app.close();
@@ -481,21 +485,17 @@ describe('H. 声明变更：provider 不一致时如实要求重启', () => {
     await authorize();
     const loader = makeLoader(runtimePlugins);
 
-    /* 先让它真正加载一次；此时会按 provider 建出默认账号（既有行为） */
+    /* 先让它真正加载一次。D-43 之后启用/加载不建账号，这里断言"确实没有" */
     expect((await loader.ensureLoaded(ID)).status).toBe('loaded');
-    const initial = await pluginAccounts();
-    expect(initial.length).toBeGreaterThan(0);
+    expect(await pluginAccounts()).toHaveLength(0);
 
     /**
-     * 复刻现场：**账号被删掉、凭据还在**。
-     * autoclaw 就是这个状态 —— 早期版本删账户时没有清凭据，
-     * 于是留下一份可用 token 却没有容器。
+     * 复刻现场：**有凭据、没账号**（D-41 的 autoclaw 状态）。
+     * D-43 不建账号之后，这个状态变得更容易出现 ——
+     * 使用者可能先登录、再误删账号；也可能是早期版本删账户时没清凭据。
      */
     const m = await diskManifest();
     const provider = (m.runtime?.providers ?? [])[0]!;
-    for (const a of initial) await deleteAccount(F.db, a.accountPk);
-    expect(await pluginAccounts()).toHaveLength(0);
-
     await setPluginCredential(F.db, {
       pluginId: ID, provider, slot: 'default',
       accessToken: 'orphan', refreshToken: null, expiresAt: null, accountId: null, meta: null,

@@ -47,6 +47,14 @@ async function load(): Promise<void> {
     const r = await api.listPluginAccounts(props.plugin.id);
     accounts.value = r.data;
     if (!newProvider.value) newProvider.value = providers.value[0] ?? '';
+    /**
+     * 零账号时直接展开新增表单（D-43）。
+     *
+     * 启用插件不再自动建账号 —— 通道由使用者自己选。此时若仍让他在
+     * "空列表 + 一个『+ 新增账号』按钮"前面停一下，等于把刚省掉的
+     * 一步又还给他。直接把表单摆出来，让"建账号 = 选通道"成为唯一入口。
+     */
+    if (accounts.value.length === 0) showAdd.value = true;
   } catch (e) {
     error.value = errText(e);
   } finally {
@@ -222,11 +230,32 @@ function closeLogin(): void {
               <label class="field__label" for="acct-name">账号名称（可选，便于区分订阅号）</label>
               <input id="acct-name" v-model="newName" class="input" maxlength="64" placeholder="例如：备用订阅号" />
             </div>
-            <div v-if="providers.length > 1" class="field">
+            <!--
+              通道选择是这一步的核心（D-43）。多通道时必须显式选；
+              单通道时也把通道名摆出来，让人知道这个账号绑定的是哪一条。
+            -->
+            <div class="field">
               <label class="field__label" for="acct-provider">登录通道</label>
-              <select id="acct-provider" v-model="newProvider" class="input">
+              <select
+                v-if="providers.length > 1"
+                id="acct-provider"
+                v-model="newProvider"
+                class="input"
+              >
                 <option v-for="p in providers" :key="p" :value="p">{{ p }}</option>
               </select>
+              <p v-else class="mono fixed-provider">
+                {{ providers[0] ?? '（插件未声明通道）' }}
+              </p>
+              <p class="field__hint">
+                <template v-if="providers.length > 1">
+                  本插件声明了 {{ providers.length }} 条通道，各是独立的登录入口。
+                  用哪一条由你决定 —— 想两个都用就建两个账号，各选一条。
+                </template>
+                <template v-else>
+                  本插件只有这一条通道，新建的账号会绑定它。
+                </template>
+              </p>
             </div>
             <p class="card__hint">
               新建的账号初始是「待登录」，创建后会直接打开登录抽屉。凭据只存在服务端。
@@ -292,6 +321,11 @@ function closeLogin(): void {
 .add__form { margin-top: var(--s-4); }
 .field { display: flex; flex-direction: column; gap: var(--s-3); margin-bottom: var(--s-5); }
 .field__label { font-size: var(--t-sm); color: var(--fg-3); }
+.field__hint { font-size: var(--t-sm); color: var(--fg-4); line-height: 1.7; }
+.fixed-provider {
+  padding: var(--s-3); background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--r-md); color: var(--fg-2);
+}
 .input {
   background: var(--bg); color: var(--fg); border: 1px solid var(--border);
   border-radius: var(--r-md); padding: var(--s-3); font-size: var(--t-sm);

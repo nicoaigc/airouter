@@ -312,7 +312,7 @@ describe('E. 启停覆盖全部账号', () => {
     try {
       await createAccount(app, '备用号 1');
       await createAccount(app, '备用号 2');
-      /* 再启用一次，模拟"插件已授权"的路径，会补出 default 账号 */
+      /* 启用一次（D-43：启用不建账号，也不会动这两个） */
       const enabled = await app.inject({
         method: 'POST', url: `${BASE}/enable`, headers: ADMIN,
         payload: { acknowledgedCode: true, acknowledgedPaths: [] },
@@ -320,7 +320,9 @@ describe('E. 启停覆盖全部账号', () => {
       expect(enabled.statusCode).toBe(200);
 
       const before = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:demo-runtime');
-      expect(before.length).toBeGreaterThanOrEqual(3);
+      /* 精确 2 条 —— 启用既不多建，也不删掉使用者建的 */
+      expect(before).toHaveLength(2);
+      expect(before.every((x) => x.status === 'active')).toBe(true);
 
       const disabled = await app.inject({ method: 'POST', url: `${BASE}/disable`, headers: ADMIN });
       expect(disabled.statusCode).toBe(200);
@@ -368,8 +370,15 @@ async function writeDualPlugin(root: string): Promise<void> {
   }, null, 2), 'utf8');
 }
 
-describe('F. 多 provider 插件（启用时各建一条账户）', () => {
-  it('两个通道各有账户，且重复启用不叠加', async () => {
+describe('F. 多 provider 插件：通道由使用者逐个选，启用不替他建', () => {
+  /**
+   * ── 这一组的行为在 D-43 反转 ──
+   * D-37 让启用时"每个声明的 provider 各建一条 default 账户"，是为了让
+   * 双通道插件的两条通道都能进选路。但那是替使用者选通道：一个声明
+   * 「国内 + 国际」的插件启用后立刻多出两条账号，其中一条他不用，
+   * 还得手工删掉 —— 而"用哪个通道"只有他自己知道。
+   */
+  it('启用不建任何账户；每个通道的账户都是新增时明确指定的', async () => {
     await writeDualPlugin(F.root());
     const { app, loginSessions } = await F.appWithPlugin({
       enabledRuntimePlugins: new Set(['dual']),
@@ -381,13 +390,29 @@ describe('F. 多 provider 插件（启用时各建一条账户）', () => {
         payload: { acknowledgedCode: true, acknowledgedPaths: [] },
       });
       expect(first.statusCode).toBe(200);
+      /* 启用只授权 + 加载代码，不产生账号 */
+      expect((await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:dual'))
+        .toHaveLength(0);
+      /* 零账号时指向新增账号 */
+      expect(first.json().nextAction).toBe('create_account');
+
+      /* 使用者自己选通道：先建国内，再建国际 */
+      for (const provider of ['demo', 'democn']) {
+        const r = await app.inject({
+          method: 'POST', url: '/api/v1/admin/plugins/dual/accounts', headers: ADMIN,
+          payload: { name: `账号-${provider}`, provider },
+        });
+        expect(r.statusCode).toBe(200);
+      }
 
       const rows = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:dual');
       expect(rows).toHaveLength(2);
       expect(rows.map((x) => x.pluginProvider).sort()).toEqual(['demo', 'democn']);
-      expect(rows.every((x) => (x.pluginSlot ?? 'default') === 'default')).toBe(true);
+      /* 每个账号一个独立槽位：凭据互不覆盖 */
+      const slots = rows.map((x) => x.pluginSlot ?? 'default');
+      expect(new Set(slots).size).toBe(2);
 
-      /* 幂等启用：不能每点一次就多一条账户（会多出一个重复候选） */
+      /* 幂等启用：不会因为再点一次启用就多出账户 */
       const again = await app.inject({
         method: 'POST', url, headers: ADMIN,
         payload: { acknowledgedCode: true, acknowledgedPaths: [] },
@@ -395,6 +420,36 @@ describe('F. 多 provider 插件（启用时各建一条账户）', () => {
       expect(again.statusCode).toBe(200);
       expect((await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:dual'))
         .toHaveLength(2);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('启用时会复用已有账户（不重复建、也不清掉它的 Key）', async () => {
+    await writeDualPlugin(F.root());
+    const { app, loginSessions } = await F.appWithPlugin({
+      enabledRuntimePlugins: new Set(['dual']),
+    });
+    try {
+      const created = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/dual/accounts', headers: ADMIN,
+        payload: { name: '先建好的', provider: 'demo' },
+      });
+      expect(created.statusCode).toBe(200);
+      const before = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:dual');
+
+      const en = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/dual/enable', headers: ADMIN,
+        payload: { acknowledgedCode: true, acknowledgedPaths: [] },
+      });
+      expect(en.statusCode).toBe(200);
+
+      const after = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:dual');
+      /* 数量不变、accountPk 不变 —— 启用不能"接管"用户建的账号 */
+      expect(after.map((x) => x.accountPk).sort()).toEqual(before.map((x) => x.accountPk).sort());
+      /* 已有账户时 nextAction 回到 login_required */
+      expect(en.json().nextAction).toBe('login_required');
     } finally {
       loginSessions.dispose();
       await app.close();
