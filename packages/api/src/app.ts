@@ -755,6 +755,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     registerCatalogRoutes(app, {
       database: options.database,
       ...(options.catalogFetchImpl ? { fetchImpl: options.catalogFetchImpl } : {}),
+      /** D-45：插件账户的目录要读插件自己的模型表，不是 `/v1/models` */
+      runtimeRegistry,
     });
     registerPluginRoutes(app, {
       database: options.database,

@@ -34,7 +34,31 @@ export interface RefreshAccountCatalogOptions {
   /** 注入点：测试不给真实网络 */
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /**
+   * 插件账户的模型清单（D-45）。
+   *
+   * ── 为什么它取代 `baseUrl` + HTTP ──
+   * 插件账户的 `base_url` 是占位地址（账户站点），拼 `/v1/models` 必然 404。
+   * 传了这个字段就**不再发任何请求**，直接拿这份清单去合并 ——
+   * 它是插件 `config()` 注册的静态模型表，比上游 `/v1/models` 更权威
+   * （订阅制通道通常根本不开放那个端点）。
+   *
+   * 传 `[]` 与不传要区分开：
+   *   · 不传 → 走 HTTP（普通供应商账户）
+   *   · 传 `[]` → 插件账户但拿不到清单，**明确失败**并说明原因，
+   *     绝不把空清单当成"模型全下线"写进目录
+   */
+  pluginModelIds?: string[];
 }
+
+/**
+ * 刷新结果。
+ *
+ * `errorCode` 比 `CatalogFetchError` 多一格 `plugin_models_unavailable`：
+ * 那不是"拉取失败"，而是"这个账户不该走拉取"（D-45）。
+ * 两者对使用者的含义完全不同 —— 前者去查网络/密钥，后者去查插件清单。
+ */
+export type RefreshErrorCode = CatalogFetchError | 'plugin_models_unavailable';
 
 export interface RefreshResult {
   accountPk: string;
@@ -44,7 +68,7 @@ export interface RefreshResult {
   unchanged: number;
   /** 人工行与上游冲突的模型 id（需复核） */
   conflicts: string[];
-  errorCode: CatalogFetchError | null;
+  errorCode: RefreshErrorCode | null;
   message: string | null;
   latencyMs: number;
   runPk: string | null;
@@ -63,13 +87,70 @@ export async function refreshAccountCatalog(
   const startedAt = now();
 
   /* ── 1. 拉取 ── */
-  const fetched = await fetchModelCatalog({
-    baseUrl: opts.baseUrl,
-    authStyle: opts.authStyle,
-    secret: opts.secret,
-    ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-  });
+  /**
+   * 插件账户走静态清单，不发请求（D-45）。
+   *
+   * `pluginModelIds` 只要**传了**（哪怕空数组）就说明这是插件账户，
+   * 不能回落到 HTTP —— 那个地址是占位值，问了只会得到 404，
+   * 然后把「问错对象」伪装成「上游不支持」。
+   */
+  const usePluginModels = opts.pluginModelIds !== undefined;
+  const pluginIds = opts.pluginModelIds ?? [];
+
+  if (usePluginModels && pluginIds.length === 0) {
+    /**
+     * 插件账户但拿不到模型清单：**明确失败，不动目录**。
+     *
+     * 空清单绝不能当成"所有模型都下线"——那会把已经绑好的别名
+     * 一次性标成 unavailable，使用者看到的是"我的模型突然全没了"，
+     * 而真实原因是这个插件的 `config()` 没有注册 `models`。
+     */
+    const endedAt = now();
+    let runPk: string | null = null;
+    try {
+      runPk = await recordSyncRun(opts.db, {
+        accountPk: opts.accountPk,
+        startedAt,
+        endedAt,
+        result: 'failed',
+        added: 0,
+        unavailable: 0,
+        unchanged: 0,
+        errorCode: 'plugin_models_unavailable',
+      });
+    } catch {
+      // 记录失败不该让"刷新失败"变成"刷新抛异常"
+    }
+    return {
+      accountPk: opts.accountPk,
+      ok: false,
+      added: 0,
+      unavailable: 0,
+      unchanged: 0,
+      conflicts: [],
+      errorCode: 'plugin_models_unavailable',
+      message:
+        'this is a plugin account: its catalog comes from the plugin\'s own model list, '
+        + 'not from a `/v1/models` request. The loaded plugin registered no models for this '
+        + 'provider — check that the plugin is enabled and its `config()` declares `models`',
+      latencyMs: 0,
+      runPk,
+    };
+  }
+
+  const fetched = usePluginModels
+    ? {
+        ok: true as const,
+        modelIds: pluginIds,
+        latencyMs: 0,
+      }
+    : await fetchModelCatalog({
+        baseUrl: opts.baseUrl,
+        authStyle: opts.authStyle,
+        secret: opts.secret,
+        ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      });
 
   if (!fetched.ok || !fetched.modelIds) {
     /**

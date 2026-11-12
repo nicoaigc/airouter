@@ -282,3 +282,28 @@ grep -nE "id: *['\"]|providerId *:" plugins/runtime/<id>/index.mjs | head
 
 名称约束：去掉两端空格后不能为空、不超过 64 字符。空名会让这一行在列表里
 无法辨认，所以会被拒绝。
+
+### 插件账户的模型目录（D-45）
+
+插件账户**不走** `/v1/models`。原因：它的 `openai_base_url` 是安装器写进去的
+占位地址（清单 `allowedOutboundHosts[0]`，通常是登录站点而不是 API 端点），
+拼上 `/v1/models` 必然 404。
+
+模型清单来自插件自己：
+
+```js
+await inst.config(cfg)
+cfg.provider['<你绑定的通道>'].models   // ← 「立即刷新」读的就是这份
+```
+
+所以插件账户的目录正确与否，取决于三件事：
+
+1. 插件代码已加载（否则报 `plugin_not_loaded`，去插件页启用）
+2. 账号绑定了某个 provider（否则报 `plugin_models_unavailable`）
+3. 该 provider 在 `config()` 里注册了 `models`（否则同样 `plugin_models_unavailable`）
+
+拿不到清单时**不会清空目录**，也不会把已有模型标成下线 —— 只会记一条
+failed 的同步记录并说明原因。若真有个模型从清单里被删掉，那次刷新会把
+它标 `unavailable`（物理行保留，已绑定的别名不会突然空掉）。
+
+普通供应商账户不受影响，仍然按 `base_url` 发 `/v1/models`。

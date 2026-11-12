@@ -1034,3 +1034,112 @@ async function renameAccount(db: Database, accountPk: string, name: string): Pro
 - 改别的插件下的 accountPk → 404。
 - 供应商页 PATCH 仍 403 `plugin_managed_readonly` —— 改名不能从那条路绕过。
 - 变异验证：忽略 `name`、去掉空名校验 → 3 条断言立刻变红。
+
+---
+
+## 18. 插件账户的模型目录（D-45）
+
+### 18.1 症状：刷新全部失败，原因看起来是"上游不支持"
+
+```text
+POST /model-catalog/refresh
+  plugin:autoclaw（已登录）   ok=false  http_error   upstream returned HTTP 404
+  我的 MiniMax 国内号         ok=false  http_error   upstream returned HTTP 404
+  summary: { total: 2, ok: 0, failed: 2 }
+```
+
+两个账户无一例外 404，很容易读成"这两家不提供 `/v1/models`"。实测确认：
+
+```text
+https://account.minimax.cn/v1/models        → 404
+https://autoglm-api.autoglm.ai/v1/models    → 404
+```
+
+### 18.2 真因：那个 base_url 本来就是占位值
+
+插件账户的 `openai_base_url` 是安装器写进去的：
+
+```ts
+// plugin-account-routes.ts
+function baseUrlOf(manifest: PluginManifest): string {
+  const host = manifest.permissions.allowedOutboundHosts[0];
+  return host ? `https://${host}` : 'https://runtime-plugin.invalid';
+}
+```
+
+`allowedOutboundHosts[0]` 是**出站白名单的第一个域名**（minimax 是
+`account.minimax.cn`，登录站点），不是数据面地址。数据面地址由插件的
+`auth.loader()` 在投递时给出，落不到 `accounts` 表里。
+
+这个占位值必须存在 —— 候选展开要求 `base_url` 非空（D-31 的旧约束）。
+但**它不适合拿来做 `/v1/models` 的基址**，而刷新逻辑先前一视同仁。
+
+### 18.3 插件本来就有权威模型表
+
+magpie 插件通过 `config({ provider })` 注册模型：
+
+```js
+await inst.config(cfg)
+cfg.provider['minimax-code'].models
+// { 'MiniMax-M3.1-Flash-Preview': {...}, 'MiniMax-M3': {...}, ... }  ← 8 个
+```
+
+这份表由插件作者维护，与该通道真正可用的模型一致 —— 比 `/v1/models`
+更权威，因为订阅制通道通常**根本不开放**那个端点。
+
+### 18.4 分流点：`providerType` 前缀，不是 base_url 长相
+
+```ts
+const isPluginAccount = full.providerType.startsWith('plugin:');
+```
+
+不用"`base_url` 是否像占位地址"去猜：
+
+- 那是一次字符串匹配，插件换个域名（真有可能）就会静默退回 HTTP 路径；
+- 症状还是 404，与修复前一模一样，等于这个 bug 会复发；
+- `plugin:` 前缀是 D-38 只读守卫已经在用的判据，两处同口径。
+
+### 18.5 为什么不调 `provider.models()` 钩子
+
+插件实例上有 `provider.models(provider, { auth })`，它内部会拿 access token
+去请求上游的私有端点（minimax 是 `/mavis/api/v1/models`）。调它等于在
+**目录刷新**这条路径上引入一次带凭据的外部请求：
+
+- NFR-19 明令目录拉取不得进入推理热路径；
+- 它需要有效凭据，而"还没登录"的账户正是最需要看到模型清单的时候；
+- 它可能因为 token 过期抛 `SignInExpired`，把"刷新目录"变成"必须先登录"。
+
+静态清单已经回答了本功能要回答的问题：**这个账户能用哪些模型。**
+"上游此刻是否新增了一个模型"是 Q-16 的自动刷新周期该管的，不是手动刷新。
+
+### 18.6 空清单必须明确失败，不能当成"模型全下线"
+
+```ts
+if (usePluginModels && pluginIds.length === 0) {
+  → errorCode: 'plugin_models_unavailable'，记 failed 的 sync_run，**不动目录**
+}
+```
+
+若把空清单喂进 `mergeCatalog`，它会把所有既有行标成 `unavailable` ——
+使用者看到"我的模型突然全没了"，而真实原因是这个插件的 `config()`
+没注册 `models`。这与 D-33 的 `enabled: true` 是同一类谎报。
+
+### 18.7 三种失败各自的含义
+
+| errorCode | 含义 | 使用者该做什么 |
+|---|---|---|
+| `plugin_not_loaded` | 插件装了但代码没进进程 | 去插件页启用（D-38 会就地加载） |
+| `plugin_models_unavailable` | 取不到模型表（provider 未绑定 / `config()` 没注册） | 查插件清单与账号绑定的通道 |
+| `http_error`（404） | 普通账户的 `/v1/models` 真的不可用 | 查该供应商是否提供目录端点 |
+
+三者分开的意义：修复前它们全是 `http_error`，使用者只会去查网络和密钥。
+
+### 18.8 验证
+
+- 纯函数层：按 provider 取模型、不混入另一通道、`config()` 抛异常回空数组。
+- 真机：minimax 8 个、autoclaw 4 个，`summary 2/2 ok`，可绑定列表 8 条。
+- 失败路径：provider 不在清单里 / 未绑定 provider / 插件未启用，各自给出
+  不同的 errorCode；已刷过的账户在取不到清单时**保持 active**。
+- 普通供应商账户仍走 `/v1/models`（断言 calledUrl），不被顺手改坏。
+- 变异验证：把 `isPluginAccount` 恒置 false → 7 条变红，且失败用例耗时 5 s
+  （正是真的发出了 HTTP 请求），坐实了原故障形态。

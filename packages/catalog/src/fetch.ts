@@ -38,6 +38,13 @@ export interface FetchCatalogOptions {
   fetchImpl?: typeof fetch;
 }
 
+/**
+ * 刷新失败的原因。
+ *
+ * `plugin_models_unavailable` 不在这个联合里 —— 它不是"拉取失败"，
+ * 而是"根本不该走拉取"（D-45：插件账户的目录来自插件自己的模型表）。
+ * 它定义在 `RefreshResult` 的错误码上，因为只有编排层能给出这个判断。
+ */
 export type CatalogFetchError =
   | 'bad_url'
   | 'timeout'

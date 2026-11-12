@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@airouter/admin": "workspace:*",
+    "@airouter/catalog": "workspace:*",
     "@airouter/contracts": "workspace:*",
     "@airouter/core": "workspace:*",
     "@airouter/plugins": "workspace:*",

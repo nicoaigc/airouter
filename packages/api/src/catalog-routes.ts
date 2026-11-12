@@ -17,8 +17,9 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { errorBody, ERROR_CODES } from '@airouter/contracts';
-import { refreshAccountCatalog } from '@airouter/catalog';
+import { modelsFromPlugin, refreshAccountCatalog } from '@airouter/catalog';
 import { listSuppliers } from '@airouter/admin';
+import type { RuntimePluginRegistry } from '@airouter/plugins';
 import {
   getAccount,
   listAccountKeys,
@@ -37,6 +38,15 @@ export interface CatalogRoutesOptions {
   database: Database;
   /** 注入点：测试不给真实网络 */
   fetchImpl?: typeof fetch;
+  /**
+   * 运行时插件注册表（D-45）。
+   *
+   * 插件账户的目录来自插件自己注册的模型表，不是 `/v1/models` ——
+   * 它们的 `base_url` 是占位地址（`https://account.minimax.cn` 这类
+   * 账户站点），拼上 `/v1/models` 必然 404。没有这个注册表时，
+   * 插件账户会明确报 `plugin_models_unavailable` 而不是静默 404。
+   */
+  runtimeRegistry?: RuntimePluginRegistry;
 }
 
 export function registerCatalogRoutes(app: FastifyInstance, opts: CatalogRoutesOptions): void {
@@ -133,6 +143,62 @@ export function registerCatalogRoutes(app: FastifyInstance, opts: CatalogRoutesO
             accountPk: acc.accountPk, accountName: acc.name,
             ok: false, errorCode: 'account_missing', message: 'account disappeared during refresh',
           });
+          continue;
+        }
+
+        /**
+         * ── 插件账户：走插件自己的模型表（D-45）──
+         *
+         * 判断依据是 `providerType` 以 `plugin:` 开头 —— 与 D-38 的
+         * 供应商只读守卫同一口径。**不能靠 base_url 是否像占位地址来猜**：
+         * 那是一个字符串匹配，插件换个域名就会静默退回 HTTP 路径，
+         * 而症状还是 404。
+         */
+        const isPluginAccount = full.providerType.startsWith('plugin:');
+        if (isPluginAccount) {
+          const pluginId = full.providerType.slice('plugin:'.length);
+          const provider = full.pluginProvider;
+          const entry = opts.runtimeRegistry?.get(pluginId) ?? null;
+
+          if (!entry || !entry.plugin) {
+            results.push({
+              accountPk: acc.accountPk, accountName: acc.name,
+              ok: false, added: 0, unavailable: 0, unchanged: 0, conflicts: [],
+              errorCode: 'plugin_not_loaded',
+              message: entry
+                ? `plugin "${pluginId}" is installed but its code is not loaded (${entry.error ?? entry.loadOutcome}); enable it first`
+                : `plugin "${pluginId}" is not registered; install and enable it first`,
+              latencyMs: 0, runPk: null,
+            });
+            continue;
+          }
+          if (!provider) {
+            results.push({
+              accountPk: acc.accountPk, accountName: acc.name,
+              ok: false, added: 0, unavailable: 0, unchanged: 0, conflicts: [],
+              errorCode: 'plugin_models_unavailable',
+              message: 'this plugin account has no provider bound, so there is no channel to read models from',
+              latencyMs: 0, runPk: null,
+            });
+            continue;
+          }
+
+          const instances = entry.plugin.perProvider;
+          const ids = await modelsFromPlugin(
+            { instanceFor: (p) => instances.get(p) ?? null },
+            provider,
+          );
+
+          const r = await refreshAccountCatalog({
+            db,
+            accountPk: acc.accountPk,
+            /** 不参与请求，只为满足签名；插件路径下不会被用到 */
+            baseUrl: full.anthropicBaseUrl ?? full.openaiBaseUrl ?? 'https://plugin.invalid',
+            authStyle: 'bearer',
+            secret: '',
+            pluginModelIds: ids,
+          });
+          results.push({ ...r, accountName: acc.name });
           continue;
         }
 
