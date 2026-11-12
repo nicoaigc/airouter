@@ -20,9 +20,16 @@
 
 ## 装一个运行时插件
 
-**主路径：界面安装。** 「插件管理」页 → 右上角「+ 安装插件」→ 选一个 `.mjs`
-→ 预检（会列出完整哈希、provider、出站域名）→ 勾选确认 → 确认安装。
-装完只是「已安装」：**代码要等重启后才加载**，之后还要在页面上启用与登录。
+**主路径：界面上的插件市场。** 「插件管理」→「+ 安装插件」→ 默认打开 **插件市场**
+（magpie 社区目录）→ 搜索并选中一个 → 「预检并安装」。
+服务端会下载它的 `index.mjs`，预检页列出完整 sha256、provider、出站域名与来源 URL，
+**勾选确认**后才落盘。装完只是「已安装」：**代码要等重启后才加载**，
+之后还要在页面上启用与登录。
+
+目录里的插件是 `@magpie-community/opencode-*-auth` 这类订阅插件，
+它们的 `index.mjs` 导出 `XxxAuthPlugin` 且带 `auth.loader(getAuth)` —— 与本网关的
+运行时契约一致，所以**不需要 Bun、不需要适配层、不需要解 npm 包**。
+`package.json` 里 `exports` 指向的 `opencode2.mjs` 是给 OpenCode 用的，别装那个。
 
 界面安装的三条硬约束：
 
@@ -31,6 +38,22 @@
 | 落盘名恒为 `index.mjs` | 下载文件名常含空格/中文/括号，而 `entry` 要参与闸门①的路径校验。原始文件名只进响应体供追溯 |
 | 单文件、上限 1 MiB | 实测 AutoClaw 109 KB，1 MiB 已留 10× 余量。超限**不截断**——截断后的代码永远不等于源文件哈希 |
 | 上传体是 JSON `{ filename, contentBase64 }` | 本机边界（ADR-014）要求所有管理面写操作 `content-type: application/json`，`multipart/form-data` 会被 403 挡下 |
+
+### 在线市场的边界（D-36）
+
+放开 D-11「不从网络下载安装包」之后，补的是这四道，不是把四道闸门放松：
+
+| 边界 | 说明 |
+|---|---|
+| 来源固定 | 目录 `cdn.jsdelivr.net/gh/magpie-community/plugins@main/registry.json`；备用 `api.github.com` contents；源码 `cdn.jsdelivr.net/npm/<pkg>@<version>/index.mjs`，npm 没有的包回落到仓库 `packages/<id>/index.mjs`。本机 `raw.githubusercontent.com` 超时，故不用它 |
+| 不接 URL | 请求体只认 `package` 名，且必须在当前目录里；带 `url` 字段会被忽略。让客户端决定下载地址等于把管理面变成 SSRF 代理 |
+| 下载 ≠ 落盘 | 市场端点只返回 base64 + 哈希 + 来源，**不写磁盘不写库**；仍要走 `preview` → 勾选 → `commit`，commit 会重算哈希与 provider |
+| 不假装能验签 | 装的是单文件，npm 的 `dist.integrity`（针对 tgz）无可比对物。预检页展示本次下载的 sha256 与域名，勾选 = 知情同意，不是沙箱隔离 |
+
+目录源不可达时会回落到**内置离线快照**，界面明确标「离线副本 + 抓取日期」，
+不会假装显示的是当前最新清单。想彻底断网：`AIROUTER_PLUGIN_MARKETPLACE=off`。
+
+本地已有的单个 `.mjs` 仍可用抽屉里的「手动上传 .mjs」Tab 安装，走的是同一条预检链路。
 
 ### 命令行安装（保留，但不是主路径）
 

@@ -2,8 +2,12 @@
 /**
  * 安装插件抽屉（REQ-07 / REQ-17 / REQ-18 / REQ-19）。
  *
- * ── 两步，而不是"选完文件就直接装"──
- * 第 1 步只选文件；第 2 步把"人需要看过才能做决定"的事实摆出来：
+ * ── 第 1 步有两个来源，但只有一条安装链路（D-36）──
+ * 「插件市场」从 magpie 社区目录挑一个（服务端下载 index.mjs），
+ * 「手动上传」用于本地已有的单个 .mjs。两者都把
+ * `{ filename, contentBase64 }` 交给**同一个** preview → review → commit，
+ * 不存在"从市场装"这条绕过哈希预检的旁路。
+ *
  * 完整哈希、字节数、推断出的 provider、出站域名、CDN 排除项、
  * 以及覆盖时的新旧对比。**必须勾选一次确认**才能点「确认安装」——
  * 不勾就能装的话，那次点击等于"我信任一个我没看过的文件"。
@@ -22,9 +26,11 @@
 import { computed, ref } from 'vue';
 import {
   api, ApiError,
+  type MarketplaceEntry, type MarketplaceFetchResult,
   type PluginInstallPreview, type PluginInstallResult,
 } from '../api/client';
 import AppButton from '../components/AppButton.vue';
+import PluginMarketplacePicker from '../components/PluginMarketplacePicker.vue';
 import { toast } from '../state/ui';
 
 const emit = defineEmits<{ close: []; installed: [result: PluginInstallResult] }>();
@@ -33,8 +39,14 @@ const emit = defineEmits<{ close: []; installed: [result: PluginInstallResult] }
 const MAX_BYTES = 1024 * 1024;
 
 type Step = 'pick' | 'review' | 'done';
+type SourceMode = 'market' | 'upload';
 
 const step = ref<Step>('pick');
+/** 默认进市场 —— 手动上传降为兜底入口 */
+const sourceMode = ref<SourceMode>('market');
+/** 市场来源信息：只用于展示，不参与落盘 */
+const provenance = ref<MarketplaceFetchResult['provenance'] | null>(null);
+const marketPackage = ref('');
 
 /** 第 1 步状态 */
 const filename = ref('');
@@ -122,6 +134,32 @@ async function onPick(event: Event): Promise<void> {
   } finally {
     /* 允许重复选择同一个文件（否则第二次选它不会触发 change） */
     input.value = '';
+  }
+}
+
+/**
+ * 市场选中 → 下载源码 → 交给同一条预检链路。
+ *
+ * `pluginMarketplaceFetch` 只读不写：它返回的是一份 base64 源码和本次下载的
+ * sha256/来源。这里**不把它的哈希当成已验证事实**，仍让 preview 重新扫描，
+ * 再让 commit 重算哈希 —— 与手动上传完全相同的两道校验。
+ */
+async function onPickMarket(entry: MarketplaceEntry): Promise<void> {
+  loading.value = true;
+  error.value = null;
+  try {
+    const r = await api.pluginMarketplaceFetch(entry.package);
+    contentBase64.value = r.contentBase64;
+    filename.value = r.filename;
+    fileBytes.value = r.bytes;
+    provenance.value = r.provenance;
+    marketPackage.value = r.package;
+    versionDraft.value = /^\d/.test(r.version) ? r.version : '1.0.0';
+    await runPreview();
+  } catch (e) {
+    error.value = errText(e);
+  } finally {
+    loading.value = false;
   }
 }
 
@@ -215,7 +253,18 @@ function backToPick(): void {
   overwrite.value = false;
   idDraft.value = '';
   providersDraft.value = '';
+  provenance.value = null;
+  marketPackage.value = '';
   error.value = null;
+}
+
+function switchMode(mode: SourceMode): void {
+  sourceMode.value = mode;
+  error.value = null;
+  pickError.value = null;
+  contentBase64.value = '';
+  filename.value = '';
+  fileBytes.value = 0;
 }
 
 function close(): void {
@@ -232,7 +281,9 @@ function close(): void {
             {{ step === 'pick' ? '安装插件' : step === 'review' ? '安装插件 · 预检' : '安装插件 · 完成' }}
           </h2>
           <p class="drawer__sub">
-            只支持单文件 .mjs（magpie 插件），上限 1 MiB。不支持从 URL 下载。
+            {{ sourceMode === 'market'
+              ? '从 magpie 社区插件目录选择安装；代码下载后仍需逐项预检，重启后生效。'
+              : '手动上传单个 .mjs（上限 1 MiB）；预检后仍需确认安装。' }}
           </p>
         </div>
         <AppButton variant="ghost" @click="close">关闭</AppButton>
@@ -241,27 +292,50 @@ function close(): void {
       <div class="drawer__body">
         <div v-if="error" class="err" role="alert">{{ error }}</div>
 
-        <!-- ── 第 1 步：选文件 ────────────────────────────── -->
+        <!-- ── 第 1 步：市场选择 / 手动上传 ────────────────── -->
         <template v-if="step === 'pick'">
-          <div class="pick">
-            <p class="pick__title">选择 .mjs 文件</p>
-            <input
-              type="file"
-              accept=".mjs"
-              class="pick__input"
-              aria-label="选择 .mjs 插件文件"
-              @change="onPick"
-            />
-            <p v-if="filename" class="pick__file">
-              已选：<span class="mono">{{ filename }}</span>
-              <span class="muted">（{{ humanBytes(fileBytes) }}）</span>
-            </p>
-            <p v-if="pickError" class="pick__err">{{ pickError }}</p>
+          <div class="tabs" role="tablist" aria-label="插件来源">
+            <button
+              type="button" role="tab" class="tabs__b"
+              :class="{ 'tabs__b--on': sourceMode === 'market' }"
+              :aria-selected="sourceMode === 'market'"
+              @click="switchMode('market')"
+            >插件市场</button>
+            <button
+              type="button" role="tab" class="tabs__b"
+              :class="{ 'tabs__b--on': sourceMode === 'upload' }"
+              :aria-selected="sourceMode === 'upload'"
+              @click="switchMode('upload')"
+            >手动上传 .mjs</button>
           </div>
-          <p class="card__hint">
-            预检只做静态扫描：读源码里的导出名与 URL，**不会执行这段代码**。
-            文件内容留在本页，确认安装时再提交一次，服务端会重算哈希比对。
-          </p>
+
+          <PluginMarketplacePicker
+            v-show="sourceMode === 'market'"
+            :busy="loading"
+            @select="onPickMarket"
+          />
+
+          <template v-if="sourceMode === 'upload'">
+            <div class="pick">
+              <p class="pick__title">选择 .mjs 文件</p>
+              <input
+                type="file"
+                accept=".mjs"
+                class="pick__input"
+                aria-label="选择 .mjs 插件文件"
+                @change="onPick"
+              />
+              <p v-if="filename" class="pick__file">
+                已选：<span class="mono">{{ filename }}</span>
+                <span class="muted">（{{ humanBytes(fileBytes) }}）</span>
+              </p>
+              <p v-if="pickError" class="pick__err">{{ pickError }}</p>
+            </div>
+            <p class="card__hint">
+              预检只做静态扫描：读源码里的导出名与 URL，**不会执行这段代码**。
+              文件内容留在本页，确认安装时再提交一次，服务端会重算哈希比对。
+            </p>
+          </template>
         </template>
 
         <!-- ── 第 2 步：预检结果 ──────────────────────────── -->
@@ -295,6 +369,13 @@ function close(): void {
             </dd>
             <dt>sha256</dt>
             <dd class="mono hash">{{ preview.sha256 }}</dd>
+            <template v-if="provenance">
+              <dt>来源</dt>
+              <dd>
+                <span class="path mono">{{ marketPackage }}</span>
+                <span class="muted">{{ provenance.channel }} · 已下载，尚未落盘</span>
+              </dd>
+            </template>
             <dt>导出名</dt>
             <dd>
               <span v-if="preview.exportedNames.length === 0" class="muted">未扫描到</span>
@@ -313,6 +394,12 @@ function close(): void {
               </dd>
             </template>
           </dl>
+
+          <p v-if="provenance" class="card__hint">
+            下载自固定源 <span class="mono hash">{{ provenance.url }}</span>。
+            哈希以本页为准（服务端在确认安装时会再算一次）；来源固定不代表代码可信，
+            下面这些域名与 provider 仍需要你亲自核对。
+          </p>
 
           <div class="field">
             <label class="field__label" for="install-providers">Provider（可纠正，逗号分隔）</label>
@@ -426,11 +513,13 @@ function close(): void {
         <template v-if="step === 'pick'">
           <AppButton variant="ghost" @click="close">取消</AppButton>
           <AppButton
+            v-if="sourceMode === 'upload'"
             variant="primary"
             :disabled="!contentBase64"
             :loading="loading"
             @click="runPreview"
           >预检</AppButton>
+          <span v-else class="foot__hint">点列表里的「预检并安装」继续</span>
         </template>
         <template v-else-if="step === 'review'">
           <AppButton variant="ghost" @click="backToPick">上一步</AppButton>
@@ -468,6 +557,16 @@ function close(): void {
 .mono { font-family: var(--font); font-size: var(--t-sm); }
 .muted { color: var(--fg-4); }
 .hash { word-break: break-all; }
+
+.tabs { display: flex; gap: var(--s-2); margin-bottom: var(--s-5); }
+.tabs__b {
+  padding: var(--s-3) var(--s-5); cursor: pointer;
+  background: var(--elevated); border: 1px solid var(--border-light);
+  border-radius: var(--r-md); color: var(--fg-3);
+  font-family: inherit; font-size: var(--t-sm);
+}
+.tabs__b--on { color: var(--fg); border-color: var(--neon); }
+.foot__hint { align-self: center; font-size: var(--t-sm); color: var(--fg-4); }
 
 .pick {
   padding: var(--s-6); margin-bottom: var(--s-5); text-align: center;

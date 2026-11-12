@@ -48,6 +48,7 @@ import {
 import { DEFAULT_PLUGIN_DIR } from '@airouter/plugins';
 import { registerPluginLoginRoutes } from './plugin-login-routes';
 import { registerPluginInstallRoutes } from './plugin-install-routes';
+import { registerPluginMarketplaceRoutes } from './plugin-marketplace-routes';
 import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
 import { buildPluginListView, type PluginState } from './plugin-summary';
 import { traceIdFor } from './trace';
@@ -82,6 +83,8 @@ export interface PluginRoutesOptions {
    * "装好了、重启了、还是没出现"，而两处代码各自看起来都对。
    */
   pluginDir?: string;
+  /** 测试注入：在线市场不真联网（D-36） */
+  marketplaceFetchImpl?: typeof fetch;
 }
 
 export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOptions): void {
@@ -710,6 +713,17 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
       runtimeRegistry: opts.runtimeRegistry,
       loginSessions: opts.loginSessions,
       guard,
+    });
+    /**
+     * 在线市场（D-36）。挂在这里而不是 app.ts，是为了共用同一个 `pluginDir`
+     * 与 `guard` —— 目录里的「已安装」标记读的就是安装落盘的那个目录，
+     * 两处各解一次默认值会给出错误的 installed 状态。
+     */
+    registerPluginMarketplaceRoutes(app, {
+      pluginDir,
+      guard,
+      enabled: process.env.AIROUTER_PLUGIN_MARKETPLACE !== 'off',
+      ...(opts.marketplaceFetchImpl ? { fetchImpl: opts.marketplaceFetchImpl } : {}),
     });
   }
 }

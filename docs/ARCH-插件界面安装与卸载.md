@@ -348,3 +348,66 @@ graph LR
 1. **`fingerprint` 口径**：PRD REQ-10 写「清单 sha256 前 16 位」，但 REQ-21 要拿它与磁盘比对 —— 清单文件自身的 sha256 会因格式化/换行抖动，而**入口文件 sha256**（即 `manifest.runtime.sha256`）才是"你同意的哪份代码"。建议取**入口 sha256 前 16 位**，响应里明确叫 `pinnedSha256`。
 2. **卸载后 entry 常驻内存**：为满足 REQ-14「列表里不消失」，注册表保留 entry 直到重启，代价是插件实例与其闭包（含 token 引用）继续驻留。建议接受（这是"如实告知"的代价）并暴露 `codeResident`；若要求卸载即腾内存，只能放弃"列表可见"，二者不可兼得。
 3. **覆盖安装是否顺带停用账户**：建议**停用** —— 否则重启前旧代码仍在内存、账户仍 active，会继续拿旧代码投递，而界面显示"已撤销授权"。停在「已停止 · 代码驻留」比「已启用 · 待重启」更诚实。
+
+---
+
+## 9. D-36 增量 · 在线插件市场（不推翻前八节）
+
+**需求方纠正了安装来源**：不是上传 `.mjs`，而是从 magpie 社区目录**选择**安装，并明确选了「在线市场」。前八节的两阶段 preview/commit、DB 授权求解、卸载语义、四维状态**全部不变**；本节只替换「第 1 步的文件从哪来」。
+
+### 9.1 关键事实（决定了不做适配层）
+
+- magpie 的 Discover 列表来自 `https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json`（`internal/plugin/market.go:44`），本机实测该域名超时；`cdn.jsdelivr.net` / `registry.npmjs.org` / `api.github.com` 均可达。
+- 线上 `registry.json` 有 117 条，其中 44 条是 `@magpie-community` 的 provider 类。
+- 社区包 `exports` 指向 `opencode2.mjs`（导出 `setup`），但 `index.mjs` 导出 `XxxAuthPlugin` 且带 `auth.loader(getAuth)` —— **与 `runtime.ts` 的 `pickPluginExports` / `runtime-adapter.ts` 契约一致**。所以装 `index.mjs` 单文件即可，不需要 Bun、不需要 tarball 解包、不需要适配层。
+- 现有 `plugins/runtime/autoclaw/index.mjs` 就是社区 `index.mjs` 的一个版本（109 KB vs 78 KB），这条同源关系让"市场装上就能加载"有了实证，而不是假设。
+
+### 9.2 新增文件与装配点
+
+| 类型 | 路径 | 职责 | 行数 |
+|---|---|---|---|
+| 新建 | `packages/api/src/plugin-marketplace-routes.ts` | 目录拉取/缓存/解析、源码下载与形状校验；**不写盘不写库** | ~400 |
+| 新建 | `packages/api/src/plugin-marketplace-snapshot.ts` | 44 条 provider 类内置快照（目录源不可达时如实标注） | ~66 |
+| 新建 | `apps/web/src/api/marketplace-types.ts` | 三组契约类型（`client.ts` 已贴 800 行门禁） | ~55 |
+| 新建 | `apps/web/src/components/PluginMarketplacePicker.vue` | 搜索/筛选/列表/选中，emit 给抽屉 | ~190 |
+| 修改 | `apps/web/src/components/PluginInstallDrawer.vue` | 第 1 步双 Tab；市场选中 → fetch → 复用 `runPreview()` | 546 → ~645 |
+| 修改 | `packages/api/src/plugin-routes.ts` / `app.ts` | 挂路由（共用 `pluginDir` 与 `guard`）、`marketplaceFetchImpl` 注入 | 各 +10 |
+| 新建 | `packages/api/test/plugin-marketplace.test.ts` | 21 条：目录解析/缓存/离线快照、SSRF、体积/编码/契约、端到端 preview→commit | ~300 |
+
+### 9.3 时序（关键：下载与落盘之间必须还有一次预检）
+
+```
+Web Picker   API marketplace     固定源              API install
+    |  GET /marketplace  |          |                    |
+    |------------------->| 拉 registry.json (缓存 10m)  |
+    |  entries[]         |--------->|                    |
+    |                    |<---------|                    |
+    |  POST /marketplace/fetch {package}                 |
+    |------------------->| npm metadata → 版本          |
+    |                    | 下载 index.mjs (固定 URL)    |
+    |                    | 静态扫描 + sha256，不落盘     |
+    |  {filename, contentBase64, provenance}            |
+    |<-------------------|                             |
+    |  POST /plugins/install/preview（同一份 base64）    |
+    |-------------------------------------------------->| 静态扫描、exists、域名差异
+    |  POST /plugins/install（勾选后，重算哈希再落盘）    |
+    |-------------------------------------------------->| writeStaged → upsert registry
+```
+
+**为什么不让 fetch 直接落盘**：一旦合并，就多出一条"从网上装"的旁路，而这条旁路没有 `acknowledged`、没有新旧域名对比、没有覆盖撤销。复用 preview/commit 是这次设计里唯一正确的选择。
+
+### 9.4 安全裁决（D-11 被显式放宽后的替代防护）
+
+| 风险 | 处理 |
+|---|---|
+| 管理面变 SSRF 代理 | 请求体只认 `package`；`url`/`baseURL` 字段忽略；包名须在当前目录内且匹配 `@magpie-community/<合法字符>`；URL 全由常量前缀拼出 |
+| 目录被篡改注入恶意条目 | 只保留 `kind` 缺省/provider 类、包名白名单、字段截断、最多 200 条；目录**不携带代码**，代码仍单独下载并静态扫描 |
+| 下载到非插件/二进制/超大文件 | 1 MiB、UTF-8 往返、必须有 `XxxAuthPlugin` 导出，任一不过 400 |
+| 供应链完整性被高估 | 单文件无可比对的 npm `dist.integrity`；如实展示本次 sha256 + 来源 URL，文案写明「来源固定不代表代码可信」；commit 重算 |
+| 离线时谎报新鲜度 | 主源 → GitHub contents API → 内置快照，逐级降级并标 `source`/`stale`/`snapshotDate` |
+| 想彻底断网 | `AIROUTER_PLUGIN_MARKETPLACE=off`（fetch 返回 403） |
+
+### 9.5 不做的事
+
+不做 npm tarball + `dist.integrity` 校验（本版装的是单文件，没有可比对物，见 §9.4）；不做自动更新已安装插件；不做插件运行时的 Bun 兼容层；不加载目录条目里的外链图标；不从 GitHub topic / npm search 扩展目录（只认社区仓 `registry.json`）。
+

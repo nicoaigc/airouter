@@ -107,6 +107,8 @@ export interface BuildAppOptions {
   idempotency?: IdempotencyCache;
   /** 目录拉取的 fetch 注入点，仅供测试 */
   catalogFetchImpl?: typeof fetch;
+  /** 在线插件市场的 fetch 注入点，仅供测试（D-36） */
+  marketplaceFetchImpl?: typeof fetch;
   /** 插件读取凭据的 home 目录，仅供测试（默认 os.homedir()） */
   pluginHomeDir?: string;
   /** 插件清单目录，默认仓库根的 plugins/ */
@@ -765,6 +767,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       loginSessions,
       pluginDir,
       ...(options.pluginHomeDir ? { homeDir: options.pluginHomeDir } : {}),
+      ...(options.marketplaceFetchImpl
+        ? { marketplaceFetchImpl: options.marketplaceFetchImpl }
+        : {}),
     });
   } else {
     // 兜底放在最后注册：有库时真实路由优先，无库时明确说"没配库"而不是 404

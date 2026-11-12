@@ -5,11 +5,13 @@
 | 语言 / 技术栈 | 简体中文；Vite + Vue 3 + Fastify 5 + Drizzle（沿用现有） |
 | Project Name | `airouter_plugin_ui_install` |
 | 文档性质 | **增量需求**，不重写 FR-23/24/25，只补「安装 / 卸载」两个缺口 |
-| 原始需求复述 | 插件管理页现在只能启用/停用/登录，装插件要走命令行 `pnpm plugin:install`，卸载要手工删目录 + 改 `RUNTIME_PLUGINS` + 重启。要在界面上完成「上传 `.mjs` 安装」与「卸载」，并把加载授权从环境变量迁到数据库。 |
+| 原始需求复述 | 插件管理页现在只能启用/停用/登录，装插件要走命令行 `pnpm plugin:install`，卸载要手工删目录 + 改 `RUNTIME_PLUGINS` + 重启。要在界面上完成安装与卸载，并把加载授权从环境变量迁到数据库。 |
 
-**已冻结的三项决策（不讨论）**：① 来源 = 浏览器选择文件上传单文件 `.mjs`；② 授权从 `RUNTIME_PLUGINS` 迁到 `plugin_registry` 表；③ 卸载 = 删文件 + 停账户（`disabled`，**保留**账户与别名绑定）。
+> **D-36 修订（2026-11-12，需求方纠正）**：初版把「界面安装」实现成了**浏览器上传 `.mjs`**。需求方指出这偏了：「不应该读取喜鹊的配置，然后选择安装吗」。核查后确认 magpie 的插件页是**在线目录（Discover）**：列表来自社区仓 `registry.json` / npm / GitHub topic，点一下安装。需求方在四种来源里明确选了「**magpie 的在线插件市场**」。因此本文 §5.2 的「选择文件」被 §7 的「从目录选择」取代；上传降为兜底入口。**其余决策（DB 授权、卸载语义、两阶段 preview/commit）不变**。D-36 显式放开 D-11 的「不从网络下载安装包」，护栏见 §7.3。
 
-**本版不做**：热加载/热替换插件代码（见 §3）；从 URL 下载安装（D-11）；多文件或含 `node_modules` 的包；声明式插件的界面安装（需表单化 `subscription`）；插件沙箱/`vm` 隔离（D-30 已裁决为「同权限 + 知情同意」）；**界面内重启服务**（重启会丢掉在途流式请求，且 dev/prod 启动方式不同，网关不自杀）。
+**已冻结的三项决策**：① 来源 = ~~浏览器选择文件上传单文件 `.mjs`~~ → **在线插件市场选择安装**（D-36 修订，上传保留为兜底）；② 授权从 `RUNTIME_PLUGINS` 迁到 `plugin_registry` 表；③ 卸载 = 删文件 + 停账户（`disabled`，**保留**账户与别名绑定）。
+
+**本版不做**：热加载/热替换插件代码（见 §3）；**任意 URL 下载安装**（只允许 §7.3 的固定源）；多文件或含 `node_modules` 的包；声明式插件的界面安装（需表单化 `subscription`）；插件沙箱/`vm` 隔离（D-30 已裁决为「同权限 + 知情同意」）；**界面内重启服务**（重启会丢掉在途流式请求，且 dev/prod 启动方式不同，网关不自杀）。
 
 ---
 
@@ -248,3 +250,71 @@
 | Q-5 | 1 MiB 上限是否够 | 按实测 AutoClaw 109 KB 留 10× 余量；若后续遇到更大插件，提到 4 MiB 也不会撞 body limit（64 MiB） |
 | Q-6 | 预检需要前端持有 base64 内容并二次提交，是否接受 | 倾向接受（无服务端临时文件，少一个可写路径攻击面，本机传输无感）；若不接受，需引入临时目录 + 生命周期清理，成本与风险都更高 |
 | Q-7 | 安装后「去启用」是否需要再确认一次（等于两次知情） | 倾向保留两步但**内容不重复**：安装页讲「文件身份」（哈希/体积/域名/provider），启用页讲「权限后果」（同权限/白名单局限/需登录），措辞各自收窄 |
+
+---
+
+## 7. 增量 · 在线插件市场（D-36 / REQ-26 ~ REQ-32）
+
+### 7.1 需求来源与事实核查
+
+需求方对「上传」的纠正：「不应该读取喜鹊的配置，然后选择安装吗」。核查本机两份仓库克隆后的事实：
+
+| 查到的东西 | 实际是什么 |
+|---|---|
+| magpie 主仓 `internal/gui/assets/plugins.js` | Plugins 页 **Discover 市场**：列表来自社区仓 `registry.json`、npm、GitHub topic；安装走 `magpie plugin add <name>`（需要 Bun） |
+| `internal/plugin/market.go:44` | 目录 URL 固定为 `https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json`，且 magpie **自己内置了一份副本**应对 GitHub 不可读 |
+| magpie 的 `plugins.json` | 只是**已安装列表 + options**，不是可安装目录 |
+| `magpie-community/plugins` 的 `registry.json` | 线上 117 条，字段 `package` / `name` / `kind` / `providers` / `summary.{en,zh}` / `community`；其中 44 条是 `@magpie-community` 的 provider 类 |
+| 社区包 `package.json` | `exports` 指向 `opencode2.mjs`（OpenCode 适配层，导出 `setup`）；但 `index.mjs` 导出 `XxxAuthPlugin` 且带 `auth.loader(getAuth)` —— **与 AIRouter 运行时契约完全一致，不需要 Bun、不需要适配层** |
+
+> 当前仓库里的 `plugins/runtime/autoclaw/index.mjs`（109,104 B）本就是社区 `index.mjs` 的一个版本，这条不是推测：两者导出结构与 `auth.loader` 位置逐行对应。
+
+**需求方在四种来源里选择「magpie 的在线插件市场」**，等于显式放开 D-11「不从网络下载安装包」。这不是把安全等级降低，而是把「人自己找文件」换成「服务端从固定源取文件」，四道闸门原样保留。
+
+### 7.2 新增需求
+
+| # | 需求 | 验收标准 |
+|---|---|---|
+| REQ-26 | 安装抽屉第 1 步为**市场列表**（默认），上传降为次要 Tab | 打开抽屉即加载目录；列表显示名称、中文摘要、包名、provider、已安装标记；支持搜索与「只看未安装」 |
+| REQ-27 | 目录来自固定源，且不谎报新鲜度 | 主源 `cdn.jsdelivr.net/gh/magpie-community/plugins@main/registry.json`，备用 GitHub contents API；都失败时回内置快照并标 `source:'snapshot'` + `stale:true` + 抓取日期。缓存 10 分钟，`refresh=1` 强制重拉 |
+| REQ-28 | **下载不等于落盘** | `POST /plugins/marketplace/fetch` 只返回 `{ filename, contentBase64, sha256, provenance }`；目录 mtime 前后不变；必须继续走既有 `preview` → 勾选 → `commit` |
+| REQ-29 | 服务端**绝不接客户端 URL** | 请求体只认 `package`；带 `url` / `baseURL` 字段一律忽略；包名必须匹配 `@magpie-community/<合法字符>` 且出现在本次目录里；所有下载 URL 由常量前缀 + 校验过的包名/版本拼出 |
+| REQ-30 | 下载内容的形状校验 | 解码后 ≤ 1 MiB、合法 UTF-8 文本、静态扫描必须推出 `XxxAuthPlugin` 命名导出；任一不过即 400 且不落盘；npm 通道 404 时回落固定仓库目录并回报 `channel:'github'` |
+| REQ-31 | 供应链口径**不假装更强** | 装的是单文件 `index.mjs` 而非整个 npm 包，`dist.integrity`（针对 tgz）无可比对物；界面展示本次下载的完整 sha256 与来源 URL，commit 重算哈希；文案明说「来源固定不代表代码可信」 |
+| REQ-32 | 一键断网 | `AIROUTER_PLUGIN_MARKETPLACE=off` 时取源码返回 403；目录仍可浏览离线快照 |
+
+### 7.3 放开 D-11 后补上的四道护栏
+
+1. **来源固定**：`cdn.jsdelivr.net`（目录 / npm 单文件 / 仓库单文件）、`registry.npmjs.org`（版本）、`api.github.com`（备用目录）四个固定前缀。本机实测 `raw.githubusercontent.com` 超时，故不用它。
+2. **包白名单**：只接 `@magpie-community/*`，且必须是本次目录（live 或快照）里的条目；目录本身只从固定两端点拉取。
+3. **形状与体积**：1 MiB 上限、UTF-8 往返、必须有 `XxxAuthPlugin` 导出、只列 `kind` 缺省/provider 类。
+4. **哈希与知情**：完整 sha256 + 来源 URL 展示，预检页照常列 provider / 出站域名，勾选确认后 commit 重算。D-30 的四道闸门（入口不出目录 / 哈希钉死 / 显式确认 / 域名白名单）**一条都没减**。
+
+> **残余风险**：CDN 与社区仓库的内容由第三方控制，AIRouter 没有签名可验。产品口径是「同权限 + 知情同意」，不是「沙箱隔离」。若将来需要更强保证，应改为下载 npm tarball 并校验 `dist.integrity`，再从中提取 `index.mjs` —— 本版没做，不宣称做了。
+
+### 7.4 接口契约
+
+| 方法 / 路径 | 入参 | 返回要点 |
+|---|---|---|
+| `GET /api/v1/admin/plugins/marketplace?refresh=1` | 无 | `{ enabled, available, source, stale, snapshotDate, fetchedAt, total, entries[], message }` |
+| `POST /api/v1/admin/plugins/marketplace/fetch` | `{ package }` | `{ filename, contentBase64, bytes, sha256, providers, hosts, provenance:{channel,url}, requiresPreview:true }` |
+
+`entries[]` 每项：`{ package, name, summaryZh, summaryEn, providers[], community, id, installed }`。**不返回外链图标**（避免前端加载任意图片带来的追踪与 SSRF 面）。
+
+### 7.5 UI
+
+```
+安装插件                                     [x]
+[ 插件市场 ] [ 手动上传 .mjs ]
+[ 搜索…                              ] [刷新目录]
+[ ] 只看未安装        ! 目录源不可达，显示内置离线副本
++----------------------------------------------+
+| Demo Provider        [社区] [已安装]          |
+| @magpie-community/opencode-demo-auth         |
+| 演示用订阅插件                                |
+| (demo)                    预检并安装 ->      |
++----------------------------------------------+
+```
+
+选中后**复用** §5.3 的预检页，只在其中加一行「来源：包名 + 固定 URL」；完成态与 §5.4 完全相同（「已安装，重启后生效」）。
+

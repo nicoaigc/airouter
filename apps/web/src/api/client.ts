@@ -452,6 +452,14 @@ export interface PluginListResponse {
   };
 }
 
+/** 在线市场类型放在独立文件里：本文件已贴着 800 行门禁（D-36） */
+import type {
+  MarketplaceList, MarketplaceFetchResult,
+} from './marketplace-types';
+export type {
+  MarketplaceEntry, MarketplaceList, MarketplaceFetchResult,
+} from './marketplace-types';
+
 /** 预检结果（REQ-07：这些事实必须让人看过才能提交） */
 export interface PluginInstallPreview {
   id: string;
@@ -753,6 +761,22 @@ export const api = {
    * 代价是前端要持有这份 base64 再传一次（服务端因此不需要临时目录）：
    * 少一个可写路径，就少一个攻击面。
    */
+  /**
+   * 在线插件市场（D-36）。
+   * 目录是 GET；取源码是 POST 但**不落盘** —— 拿到的 base64 要再走一次
+   * `pluginInstallPreview`，让哈希/provider/域名由同一套预检逻辑算出来。
+   */
+  pluginMarketplace: (refresh = false) =>
+    request<MarketplaceList>('/plugins/marketplace', {
+      query: { refresh: refresh ? 1 : undefined },
+    }),
+
+  pluginMarketplaceFetch: (pkg: string) =>
+    request<MarketplaceFetchResult>('/plugins/marketplace/fetch', {
+      method: 'POST',
+      body: { package: pkg },
+    }),
+
   pluginInstallPreview: (body: { filename: string; contentBase64: string }) =>
     request<PluginInstallPreview>('/plugins/install/preview', { method: 'POST', body }),
 
