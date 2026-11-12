@@ -37,6 +37,14 @@ export interface ExpandedCandidate {
    * 而选路逻辑（熔断/配额/fallback）本该与"候选从哪来"无关。
    */
   pluginProvider?: string | null;
+  /**
+   * 该账户使用的插件凭据槽位（D-37）。`null` / 缺省 → `default`。
+   *
+   * 不能从 `accountPk` 推：一个账户可能被删除后重建（pk 变了），
+   * 但它仍该用原来那份凭据；反之两个账户也可能共享一个订阅账号
+   * 做不同优先级路由。槽位是**凭据的键**，不是账户的键。
+   */
+  pluginSlot?: string | null;
 }
 
 /** 候选失败的摘要，进最终错误体与日志。**不含 secret / 完整 base_url**。 */

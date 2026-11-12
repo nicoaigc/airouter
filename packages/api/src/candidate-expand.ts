@@ -50,6 +50,8 @@ export interface ExpandOptions {
     anthropicBaseUrl: string | null;
     /** 运行时插件 provider id（D-31）；非插件账户为 null */
     pluginProvider: string | null;
+    /** 该账户的插件凭据槽位（D-37）；null 等价 default */
+    pluginSlot: string | null;
   }) => Record<string, unknown>;
 }
 
@@ -93,6 +95,7 @@ export async function expandCandidates(
           openaiBaseUrl: account.openaiBaseUrl,
           anthropicBaseUrl: account.anthropicBaseUrl,
           pluginProvider: account.pluginProvider,
+          pluginSlot: account.pluginSlot,
         })
       : {};
 
@@ -126,6 +129,12 @@ export async function expandCandidates(
          * "字段没传"混为一谈。
          */
         pluginProvider: account.pluginProvider ?? null,
+        /**
+         * 凭据槽位必须跟着候选一路带到数据面（D-37）。
+         * 少了这一列，多个账号会在 `pluginFetchFor` 里重新塌回同一份
+         * token —— 界面上看着是 N 个账号，投递时其实还是第一个。
+         */
+        pluginSlot: account.pluginSlot ?? null,
         ...extra,
       });
     }

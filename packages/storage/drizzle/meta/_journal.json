@@ -36,6 +36,13 @@
       "when": 1794365149996,
       "tag": "0004_nifty_epoch",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1794459399188,
+      "tag": "0005_plugin_multi_account",
+      "breakpoints": true
     }
   ]
 }

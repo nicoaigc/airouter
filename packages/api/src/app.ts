@@ -11,6 +11,7 @@ import {
   type RuntimePluginRegistry,
 } from '@airouter/plugins';
 import {
+  DEFAULT_PLUGIN_SLOT,
   backfillPluginRegistry,
   listPluginRegistry,
   loadRateLimitStrategies,
@@ -33,6 +34,7 @@ import { registerPortabilityRoutes } from './portability-routes';
 import { registerCatalogRoutes } from './catalog-routes';
 import { registerPluginRoutes } from './plugin-routes';
 import { traceIdFor, markRequestStart } from './trace';
+import { pluginSlotContext } from './plugin-slot-context';
 import { createLegacyMarker } from './legacy-paths';
 import { hasBodyMethod, logPayloadTooLarge, payloadTooLargeBody } from './body-limit';
 
@@ -337,6 +339,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             await setPluginCredential(options.database!, {
               pluginId: found.entry.id,
               provider,
+              /**
+               * D-37：取"当前正在执行的是哪个账号"的异步上下文。
+               * 没有上下文（例如插件在启动阶段自己回写）才回落到 default。
+               */
+              slot: pluginSlotContext.getStore() ?? DEFAULT_PLUGIN_SLOT,
               accessToken: String(a.access ?? ''),
               refreshToken: (a.refresh as string | undefined) ?? null,
               expiresAt: typeof a.expires === 'number' ? a.expires : null,

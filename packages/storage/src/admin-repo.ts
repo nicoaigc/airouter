@@ -118,6 +118,8 @@ export interface AccountRow {
   anthropicStreamProtocol: string | null;
   /** 运行时插件 provider id（D-31）；非插件账户为 null */
   pluginProvider: string | null;
+  /** 该账户使用的插件凭据槽位（D-37）；null 等价 default */
+  pluginSlot: string | null;
   status: string;
   keyCount: number;
 }
@@ -155,6 +157,7 @@ export async function listAccounts(db: Database): Promise<AccountRow[]> {
       anthropicAuthStyle: accounts.anthropicAuthStyle,
       anthropicStreamProtocol: accounts.anthropicStreamProtocol,
       pluginProvider: accounts.pluginProvider,
+      pluginSlot: accounts.pluginSlot,
       status: accounts.status,
     })
     .from(accounts)
@@ -224,6 +227,26 @@ export async function setAccountPluginProvider(
   const [row] = await db
     .update(accounts)
     .set({ pluginProvider })
+    .where(eq(accounts.accountPk, accountPk))
+    .returning({ accountPk: accounts.accountPk });
+  return Boolean(row);
+}
+
+/**
+ * 设置账户使用的插件凭据槽位（D-37）。
+ *
+ * 与 `setAccountPluginProvider` 同为机器字段：只允许插件管理端点写，
+ * 不进通用 `updateAccount` 的可编辑字段集。手填错的后果是
+ * "登录了 A 账号，请求却拿 B 账号的 token"，排查时极难定位。
+ */
+export async function setAccountPluginSlot(
+  db: Database,
+  accountPk: string,
+  slot: string | null,
+): Promise<boolean> {
+  const [row] = await db
+    .update(accounts)
+    .set({ pluginSlot: slot })
     .where(eq(accounts.accountPk, accountPk))
     .returning({ accountPk: accounts.accountPk });
   return Boolean(row);

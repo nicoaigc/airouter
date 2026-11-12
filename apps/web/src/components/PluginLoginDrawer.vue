@@ -29,6 +29,12 @@ import { toast } from '../state/ui';
 const props = defineProps<{
   pluginId: string;
   pluginName: string;
+  /** 目标账号槽位（D-37）；省略 = 单账号时代的 default */
+  slot?: string;
+  /** 账号显示名，只用于标题，不参与任何请求判断 */
+  accountName?: string;
+  /** 账号所属通道；传了就锁定，避免登录后凭据写到另一个通道 */
+  initialProvider?: string;
 }>();
 const emit = defineEmits<{ close: []; changed: [] }>();
 
@@ -38,7 +44,9 @@ const busy = ref(false);
 const error = ref<string | null>(null);
 
 /** 当前选中的 provider 与登录方式 */
-const provider = ref<string>('');
+const provider = ref<string>(props.initialProvider ?? '');
+/** 老后端没有 slot 字段时按 default 解释，不让界面因字段缺失而显示"未登录" */
+const targetSlot = computed(() => props.slot || 'default');
 const methodIndex = ref(0);
 /** prompts 的输入值，按 `key` 存 */
 const inputs = ref<Record<string, string>>({});
@@ -98,9 +106,11 @@ watch(methodIndex, () => {
   inputs.value = {};
 });
 
-/** 该 provider 是否已登录（有可用凭据且未过期） */
+/** 该 provider + 该账号槽位是否已登录（有可用凭据且未过期） */
 function credentialOf(p: string) {
-  return state.value?.credentials.find((c) => c.provider === p) ?? null;
+  return state.value?.credentials.find(
+    (c) => c.provider === p && (c.slot ?? 'default') === targetSlot.value,
+  ) ?? null;
 }
 
 const loggedIn = computed(() => {
@@ -173,6 +183,7 @@ async function startLogin(): Promise<void> {
       provider: provider.value,
       methodIndex: methodIndex.value,
       inputs: inputs.value,
+      slot: targetSlot.value,
     });
     session.value = view;
     code.value = '';
@@ -227,11 +238,15 @@ async function logout(): Promise<void> {
   busy.value = true;
   error.value = null;
   try {
-    await api.logoutPlugin(props.pluginId, provider.value);
+    /**
+     * 必须带上 slot：不带的话服务端按"清该通道全部账号"处理，
+     * 多账号下会变成"登出 A → B、C 一起掉线"。
+     */
+    await api.logoutPlugin(props.pluginId, provider.value, targetSlot.value);
     session.value = null;
     code.value = '';
     stopPolling();
-    toast(`已登出 ${provider.value}`, 'ok');
+    toast(`已登出 ${props.accountName || provider.value}`, 'ok');
     emit('changed');
     await load();
   } catch (e) {
@@ -269,7 +284,10 @@ const stateText = computed(() => {
       <header class="drawer__head">
         <div>
           <h2 class="drawer__title">登录 {{ pluginName }}</h2>
-          <p class="drawer__sub">运行时插件 · 凭据只存在服务端，页面只显示摘要</p>
+          <p class="drawer__sub">
+            运行时插件 · 凭据只存在服务端，页面只显示摘要
+            <template v-if="accountName"> · 账号：{{ accountName }}</template>
+          </p>
         </div>
         <AppButton variant="ghost" @click="close">关闭</AppButton>
       </header>
@@ -292,11 +310,20 @@ const stateText = computed(() => {
             <!-- provider 选择：一个插件包可能有国内/国际两套登录 -->
             <div v-if="state.methods.length > 1" class="field">
               <label class="field__label" for="plugin-provider">登录通道</label>
-              <select id="plugin-provider" v-model="provider" class="input">
+              <select
+                id="plugin-provider"
+                v-model="provider"
+                class="input"
+                :disabled="Boolean(initialProvider)"
+              >
                 <option v-for="m in state.methods" :key="m.provider" :value="m.provider">
                   {{ m.provider }}{{ m.methods.length === 0 ? '（无可用登录方式）' : '' }}
                 </option>
               </select>
+              <!-- 账号已绑定通道时锁定：换通道会让凭据与账户行指向不同的 provider -->
+              <p v-if="initialProvider" class="card__hint">
+                该账号绑定了 {{ initialProvider }} 通道，不能在这里切换；如需其它通道请新增账号。
+              </p>
             </div>
 
             <!-- 凭据状态 -->

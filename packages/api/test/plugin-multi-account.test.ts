@@ -1,0 +1,403 @@
+/**
+ * 插件多账号回归（D-37）。
+ *
+ * 核心命题：**一个插件可以登录多个账号，且互不干扰**。
+ * 要证伪的失败模式有四种，每一种都曾经是"看起来正常"的：
+ *  ① 第二次登录 upsert 覆盖第一次 → 界面仍显示两个账号，其实共用一个 token
+ *  ② 插件的 `client.auth.set` 是进程级共享的，不知道账号 → 悄悄写回 default
+ *  ③ 登出按 (plugin, provider) 清整行 → 退一个，全部掉线
+ *  ④ 候选不带槽位 → 数据面重新塌回第一份凭据
+ *
+ * 用真实插件跑登录流程，而不是只测 repo 函数：② 只有在插件回调里
+ * 真的调用 auth.set 时才会暴露。
+ */
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  clearPluginCredential,
+  getPluginCredential,
+  listAccounts,
+  listPluginCredentials,
+  setPluginCredential,
+} from '@airouter/storage';
+import { addBinding, createRouteAlias } from '@airouter/admin';
+import { expandCandidates } from '../src/candidate-expand';
+import { resolvePluginTarget } from '../src/plugin-bridge';
+import { ADMIN, createPluginFixture, type PluginFixture } from './plugin-fixture';
+
+let F: PluginFixture;
+
+const BASE = '/api/v1/admin/plugins/demo-runtime';
+
+beforeAll(async () => {
+  F = await createPluginFixture();
+}, 60_000);
+
+afterAll(async () => {
+  await F.dispose();
+});
+
+beforeEach(async () => {
+  await F.reset();
+});
+
+/** 走完整验证码登录（真实插件会顺带调 client.auth.set 回写凭据） */
+async function login(
+  app: Awaited<ReturnType<PluginFixture['appWithPlugin']>>['app'],
+  slot: string,
+): Promise<void> {
+  const started = await app.inject({
+    method: 'POST', url: `${BASE}/auth/start`, headers: ADMIN,
+    payload: { provider: 'demo', methodIndex: 0, inputs: { phone: '13800138000' }, slot },
+  });
+  expect(started.statusCode).toBe(200);
+  const { sessionId } = started.json();
+  const done = await app.inject({
+    method: 'POST', url: `${BASE}/auth/sessions/${sessionId}/code`, headers: ADMIN,
+    payload: { code: '888888' },
+  });
+  expect(done.json().state).toBe('success');
+  await app.inject({ method: 'GET', url: `${BASE}/auth/sessions/${sessionId}`, headers: ADMIN });
+}
+
+async function createAccount(
+  app: Awaited<ReturnType<PluginFixture['appWithPlugin']>>['app'],
+  name: string,
+): Promise<{ accountPk: string; slot: string }> {
+  const r = await app.inject({
+    method: 'POST', url: `${BASE}/accounts`, headers: ADMIN,
+    payload: { name, provider: 'demo' },
+  });
+  expect(r.statusCode).toBe(200);
+  const b = r.json();
+  expect(b.data).not.toBeNull();
+  return { accountPk: b.data.accountPk as string, slot: b.slot as string };
+}
+
+describe('A. 凭据槽位隔离（存储层）', () => {
+  it('同一 plugin+provider 的两个槽位各存一份，互不覆盖', async () => {
+    await setPluginCredential(F.db, {
+      pluginId: 'p', provider: 'demo', accessToken: 'token-default',
+    });
+    await setPluginCredential(F.db, {
+      pluginId: 'p', provider: 'demo', slot: 'backup', accessToken: 'token-backup',
+    });
+
+    expect((await getPluginCredential(F.db, 'p', 'demo'))!.accessToken).toBe('token-default');
+    expect((await getPluginCredential(F.db, 'p', 'demo', 'backup'))!.accessToken).toBe('token-backup');
+    expect(await listPluginCredentials(F.db, 'p')).toHaveLength(2);
+  });
+
+  it('老写法（不传 slot）只覆盖 default，不动其它账号', async () => {
+    await setPluginCredential(F.db, { pluginId: 'p', provider: 'demo', slot: 'backup', accessToken: 'keep' });
+    await setPluginCredential(F.db, { pluginId: 'p', provider: 'demo', accessToken: 'v1' });
+    await setPluginCredential(F.db, { pluginId: 'p', provider: 'demo', accessToken: 'v2' });
+
+    expect((await getPluginCredential(F.db, 'p', 'demo'))!.accessToken).toBe('v2');
+    expect((await getPluginCredential(F.db, 'p', 'demo', 'backup'))!.accessToken).toBe('keep');
+  });
+
+  it('带 slot 的删除只清一个；不带 slot 清全部（卸载语义）', async () => {
+    await setPluginCredential(F.db, { pluginId: 'p', provider: 'demo', accessToken: 'a' });
+    await setPluginCredential(F.db, { pluginId: 'p', provider: 'demo', slot: 'backup', accessToken: 'b' });
+
+    expect(await clearPluginCredential(F.db, 'p', 'demo', 'backup')).toBe(1);
+    expect(await getPluginCredential(F.db, 'p', 'demo')).not.toBeNull();
+    expect(await getPluginCredential(F.db, 'p', 'demo', 'backup')).toBeNull();
+
+    expect(await clearPluginCredential(F.db, 'p', 'demo')).toBe(1);
+    expect(await listPluginCredentials(F.db, 'p')).toHaveLength(0);
+  });
+
+  it('摘要带 slot 且不含任何 token 字段', async () => {
+    await setPluginCredential(F.db, { pluginId: 'p', provider: 'demo', slot: 'backup', accessToken: 'secret-xyz' });
+    const s = (await listPluginCredentials(F.db, 'p'))[0]!;
+    expect(s.slot).toBe('backup');
+    expect(JSON.stringify(s)).not.toContain('secret-xyz');
+    expect(JSON.stringify(s)).not.toContain('accessToken');
+  });
+});
+
+describe('B. 账号管理端点', () => {
+  it('创建两个账号 → 槽位不同、provider 正确、初始待登录', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, '主号');
+      const b = await createAccount(app, '备用号');
+      expect(a.slot).not.toBe(b.slot);
+
+      const r = await app.inject({ method: 'GET', url: `${BASE}/accounts`, headers: ADMIN });
+      const list = r.json().data;
+      expect(list).toHaveLength(2);
+      expect(list.every((x: { provider: string }) => x.provider === 'demo')).toBe(true);
+      expect(list.every((x: { loggedIn: boolean }) => x.loggedIn === false)).toBe(true);
+      expect(JSON.stringify(list)).not.toContain('accessToken');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('未声明的 provider 与非法 slot 形状都被挡下', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const bad = await app.inject({
+        method: 'POST', url: `${BASE}/accounts`, headers: ADMIN,
+        payload: { provider: 'not-declared' },
+      });
+      expect(bad.statusCode).toBe(400);
+
+      const badSlot = await app.inject({
+        method: 'POST', url: `${BASE}/auth/start`, headers: ADMIN,
+        payload: { provider: 'demo', slot: '../escape' },
+      });
+      expect(badSlot.statusCode).toBe(400);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('停用 / 删除只影响目标账号', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const a = await createAccount(app, '主号');
+      const b = await createAccount(app, '备用号');
+
+      const paused = await app.inject({
+        method: 'PATCH', url: `${BASE}/accounts/${a.accountPk}`, headers: ADMIN,
+        payload: { status: 'disabled' },
+      });
+      expect(paused.json().status).toBe('disabled');
+      const rows = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:demo-runtime');
+      expect(rows.find((x) => x.accountPk === a.accountPk)!.status).toBe('disabled');
+      expect(rows.find((x) => x.accountPk === b.accountPk)!.status).toBe('active');
+
+      await setPluginCredential(F.db, { pluginId: 'demo-runtime', provider: 'demo', slot: a.slot, accessToken: 'a' });
+      await setPluginCredential(F.db, { pluginId: 'demo-runtime', provider: 'demo', slot: b.slot, accessToken: 'b' });
+      const del = await app.inject({
+        method: 'DELETE', url: `${BASE}/accounts/${a.accountPk}`, headers: ADMIN,
+      });
+      expect(del.json().credentialsCleared).toBe(1);
+      expect(await getPluginCredential(F.db, 'demo-runtime', 'demo', a.slot)).toBeNull();
+      expect(await getPluginCredential(F.db, 'demo-runtime', 'demo', b.slot)).not.toBeNull();
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
+
+describe('C. 两次登录互不覆盖（含插件 auth.set 回写）', () => {
+  it('给新账号登录不会污染 default，两份凭据同时存在', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      /* 先让 default 有一份"另一个账号"的凭据，token 故意不同 */
+      await setPluginCredential(F.db, {
+        pluginId: 'demo-runtime', provider: 'demo', accessToken: 'token-of-default-account',
+      });
+      const b = await createAccount(app, '备用号');
+
+      await login(app, b.slot);
+
+      expect((await getPluginCredential(F.db, 'demo-runtime', 'demo'))!.accessToken)
+        .toBe('token-of-default-account');
+      const backup = await getPluginCredential(F.db, 'demo-runtime', 'demo', b.slot);
+      expect(backup).not.toBeNull();
+      expect(backup!.accessToken).toBe('access-token-demo');
+      expect(await listPluginCredentials(F.db, 'demo-runtime')).toHaveLength(2);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('会话视图带回 slot，/auth 状态按槽位分组', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const b = await createAccount(app, '备用号');
+      const started = await app.inject({
+        method: 'POST', url: `${BASE}/auth/start`, headers: ADMIN,
+        payload: { provider: 'demo', methodIndex: 0, inputs: { phone: '13800138000' }, slot: b.slot },
+      });
+      expect(started.json().slot).toBe(b.slot);
+
+      await login(app, b.slot);
+      const state = await app.inject({ method: 'GET', url: `${BASE}/auth`, headers: ADMIN });
+      const creds = state.json().credentials as Array<{ slot: string }>;
+      expect(creds.map((c) => c.slot)).toContain(b.slot);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('单独登出只清目标账号，其它槽位仍在', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const b = await createAccount(app, '备用号');
+      await login(app, 'default');
+      await login(app, b.slot);
+      expect(await listPluginCredentials(F.db, 'demo-runtime')).toHaveLength(2);
+
+      const out = await app.inject({
+        method: 'DELETE', url: `${BASE}/auth?provider=demo&slot=${b.slot}`, headers: ADMIN,
+      });
+      expect(out.json().cleared).toBe(1);
+      expect(await getPluginCredential(F.db, 'demo-runtime', 'demo', b.slot)).toBeNull();
+      expect(await getPluginCredential(F.db, 'demo-runtime', 'demo')).not.toBeNull();
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
+
+describe('D. 数据面按账号取各自的 token', () => {
+  it('两个候选带不同 slot → resolvePluginTarget 交出不同的 fetch', async () => {
+    const { app, runtimePlugins, loginSessions } = await F.appWithPlugin();
+    try {
+      await setPluginCredential(F.db, {
+        pluginId: 'demo-runtime', provider: 'demo', accessToken: 'token-A',
+        expiresAt: Date.now() + 3_600_000,
+      });
+      await setPluginCredential(F.db, {
+        pluginId: 'demo-runtime', provider: 'demo', slot: 'backup', accessToken: 'token-B',
+        expiresAt: Date.now() + 3_600_000,
+      });
+
+      const deps = { db: F.db, registry: runtimePlugins };
+      const a = await resolvePluginTarget(deps, { pluginProvider: 'demo', pluginSlot: 'default' });
+      const b = await resolvePluginTarget(deps, { pluginProvider: 'demo', pluginSlot: 'backup' });
+      expect(a.ok).toBe(true);
+      expect(b.ok).toBe(true);
+      if (a.ok !== true || b.ok !== true) return;
+      expect(a.slot).toBe('default');
+      expect(b.slot).toBe('backup');
+
+      const ra = await a.fetch('https://demo.example.com/v1/chat');
+      const rb = await b.fetch('https://demo.example.com/v1/chat');
+      expect((await ra.json() as { echoedAuth: string }).echoedAuth).toBe('token-A');
+      expect((await rb.json() as { echoedAuth: string }).echoedAuth).toBe('token-B');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('候选展开把账户的 slot 带到下游', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      const b = await createAccount(app, '备用号');
+      await createRouteAlias(F.db, { alias: 'demo-alias' });
+      const rows = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:demo-runtime');
+      for (const r of rows) {
+        await addBinding(F.db, 'demo-alias', { accountPk: r.accountPk, realModel: 'demo-fast' });
+      }
+      const candidates = await expandCandidates(F.db, 'demo-alias', { defaultAuthStyle: 'bearer' });
+      expect(candidates).toHaveLength(rows.length);
+      expect(candidates.some((c) => (c as { pluginSlot?: string }).pluginSlot === b.slot)).toBe(true);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
+
+describe('E. 启停覆盖全部账号', () => {
+  it('停用插件时该插件下每个账号都标为 disabled', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      await createAccount(app, '备用号 1');
+      await createAccount(app, '备用号 2');
+      /* 再启用一次，模拟"插件已授权"的路径，会补出 default 账号 */
+      const enabled = await app.inject({
+        method: 'POST', url: `${BASE}/enable`, headers: ADMIN,
+        payload: { acknowledgedCode: true, acknowledgedPaths: [] },
+      });
+      expect(enabled.statusCode).toBe(200);
+
+      const before = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:demo-runtime');
+      expect(before.length).toBeGreaterThanOrEqual(3);
+
+      const disabled = await app.inject({ method: 'POST', url: `${BASE}/disable`, headers: ADMIN });
+      expect(disabled.statusCode).toBe(200);
+      const after = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:demo-runtime');
+      expect(after.every((x) => x.status === 'disabled')).toBe(true);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});
+
+/**
+ * 双通道插件：两个导出名分别对应清单里的两个 provider。
+ * 用来证明"启用只建一条账户、plugin_provider 写死第一个"已修复。
+ */
+const DUAL_SOURCE = `
+export const DemoAuthPlugin = async () => ({
+  config: async () => {},
+  auth: { provider: 'demo', methods: [], async loader() { return {}; } },
+});
+export const DemocnAuthPlugin = DemoAuthPlugin;
+`;
+
+async function writeDualPlugin(root: string): Promise<void> {
+  const dir = join(root, 'runtime', 'dual');
+  await mkdir(dir, { recursive: true });
+  const entry = join(dir, 'index.mjs');
+  await writeFile(entry, DUAL_SOURCE, 'utf8');
+  const sha = createHash('sha256').update(await readFile(entry)).digest('hex');
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify({
+    id: 'dual',
+    version: '1.0.0',
+    protocols: ['openai_chat'],
+    permissions: {
+      readablePaths: [],
+      allowedOutboundHosts: ['demo.example.com'],
+      mayDecryptSecrets: false,
+      mayReadSystemCredentials: false,
+    },
+    runtime: {
+      kind: 'esm', entry: 'index.mjs', sha256: sha.slice(0, 16),
+      providers: ['demo', 'democn'], loginHints: [],
+    },
+  }, null, 2), 'utf8');
+}
+
+describe('F. 多 provider 插件（启用时各建一条账户）', () => {
+  it('两个通道各有账户，且重复启用不叠加', async () => {
+    await writeDualPlugin(F.root());
+    const { app, loginSessions } = await F.appWithPlugin({
+      enabledRuntimePlugins: new Set(['dual']),
+    });
+    try {
+      const url = '/api/v1/admin/plugins/dual/enable';
+      const first = await app.inject({
+        method: 'POST', url, headers: ADMIN,
+        payload: { acknowledgedCode: true, acknowledgedPaths: [] },
+      });
+      expect(first.statusCode).toBe(200);
+
+      const rows = (await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:dual');
+      expect(rows).toHaveLength(2);
+      expect(rows.map((x) => x.pluginProvider).sort()).toEqual(['demo', 'democn']);
+      expect(rows.every((x) => (x.pluginSlot ?? 'default') === 'default')).toBe(true);
+
+      /* 幂等启用：不能每点一次就多一条账户（会多出一个重复候选） */
+      const again = await app.inject({
+        method: 'POST', url, headers: ADMIN,
+        payload: { acknowledgedCode: true, acknowledgedPaths: [] },
+      });
+      expect(again.statusCode).toBe(200);
+      expect((await listAccounts(F.db)).filter((x) => x.providerType === 'plugin:dual'))
+        .toHaveLength(2);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+});

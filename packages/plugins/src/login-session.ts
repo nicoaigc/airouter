@@ -77,6 +77,8 @@ export interface LoginSessionView {
   sessionId: string;
   pluginId: string;
   provider: string;
+  /** 本次登录要写入哪个凭据槽位（D-37），成功落库时由调用方读取 */
+  slot: string;
   methodLabel: string;
   state: LoginState;
   /** 需要用户打开的地址（auto 型才有） */
@@ -98,6 +100,8 @@ interface SessionRecord {
   sessionId: string;
   pluginId: string;
   provider: string;
+  /** 本次登录要写入哪个凭据槽位（D-37），成功落库时由调用方读取 */
+  slot: string;
   methodLabel: string;
   state: LoginState;
   url: string | null;
@@ -130,6 +134,12 @@ export interface LoginSessionOptions {
 
 const DEFAULT_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_SWEEP_MS = 60 * 1000;
+
+/**
+ * 单账号时代的凭据槽位名（D-37）。
+ * 登录会话只负责**透传**这个标识，不解释它 —— 槽位的存储语义在 storage 层。
+ */
+export const DEFAULT_PLUGIN_CREDENTIAL_SLOT = 'default';
 
 export class LoginSessionManager {
   private sessions = new Map<string, SessionRecord>();
@@ -191,6 +201,7 @@ export class LoginSessionManager {
     provider: string,
     methodIndex: number,
     inputs: Record<string, unknown>,
+    slot: string = DEFAULT_PLUGIN_CREDENTIAL_SLOT,
   ): Promise<{ ok: true; view: LoginSessionView } | { ok: false; reason: string }> {
     const methods = LoginSessionManager.methodsOf(plugin, provider);
     const method = methods[methodIndex];
@@ -221,6 +232,7 @@ export class LoginSessionManager {
       sessionId,
       pluginId: plugin.id,
       provider,
+      slot,
       methodLabel: method.label ?? `method #${methodIndex}`,
       /**
        * 初始状态看 `method`：
@@ -459,6 +471,7 @@ function toView(rec: SessionRecord, ttlMs: number): LoginSessionView {
     sessionId: rec.sessionId,
     pluginId: rec.pluginId,
     provider: rec.provider,
+    slot: rec.slot,
     methodLabel: rec.methodLabel,
     state: rec.state,
     url: rec.url,

@@ -1,0 +1,84 @@
+/**
+ * 运行时插件登录与账号的前端类型（D-31 / D-37）。
+ *
+ * 从 `client.ts` 拆出来有两个原因：① 那个文件贴着 800 行门禁；
+ * ② 登录会话、凭据摘要、账号视图是同一组契约，散在两处会让
+ * 「服务端加了 slot、前端类型忘了加」这类漂移无人察觉。
+ *
+ * 所有类型都**不含 token**：服务端只回摘要，明文凭据永不进浏览器。
+ */
+export interface PluginAuthMethod {
+  index: number;
+  label: string;
+  type: string;
+  prompts: Array<{
+    type?: string;
+    key?: string;
+    message?: string;
+    placeholder?: string;
+    options?: Array<{ label: string; value: string }>;
+  }>;
+}
+
+export interface PluginAuthMethodGroup {
+  provider: string;
+  methods: PluginAuthMethod[];
+}
+
+/** 凭据摘要。**不含 token** —— 这是该端点唯一的硬约束 */
+export interface PluginCredentialSummary {
+  pluginId: string;
+  provider: string;
+  /** 账号槽位（D-37）；`default` = 单账号时代的凭据 */
+  slot: string;
+  hasAccess: boolean;
+  hasRefresh: boolean;
+  expiresAt: string | null;
+  /** 已过期 / 未过期。`null` = 没有过期信息，谈不上"是否过期" */
+  expired: boolean | null;
+  accountId: string | null;
+  updatedAt: string;
+}
+
+export interface PluginAuthState {
+  pluginId: string;
+  loaded: boolean;
+  loadError: string | null;
+  declaredProviders: string[];
+  methods: PluginAuthMethodGroup[];
+  credentials: PluginCredentialSummary[];
+}
+
+export type LoginState = 'awaiting_input' | 'pending' | 'success' | 'failed' | 'expired';
+
+/** 登录会话视图（轮询用） */
+export interface LoginSessionView {
+  sessionId: string;
+  pluginId: string;
+  provider: string;
+  /** 本次登录写入哪个账号槽位；成功落库时由服务端读它 */
+  slot: string;
+  methodLabel: string;
+  state: LoginState;
+  url: string | null;
+  instructions: string | null;
+  prompts: PluginAuthMethod['prompts'];
+  error: string | null;
+  accountId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  ttlMs: number;
+}
+
+/** 一个插件账号 = 一条账户 + 一份 (plugin, provider, slot) 凭据 */
+export interface PluginAccountView {
+  accountPk: string;
+  name: string;
+  provider: string | null;
+  slot: string;
+  status: string;
+  loggedIn: boolean;
+  accountId: string | null;
+  expired: boolean | null;
+  keyCount: number;
+}

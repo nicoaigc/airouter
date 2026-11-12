@@ -21,6 +21,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { errorBody, ERROR_CODES } from '@airouter/contracts';
 import { LoginSessionManager, type RuntimePluginRegistry } from '@airouter/plugins';
 import {
+  DEFAULT_PLUGIN_SLOT,
+  PLUGIN_SLOT_RE,
   clearPluginCredential,
   listAllPluginCredentials,
   listPluginCredentials,
@@ -28,6 +30,7 @@ import {
   type Database,
 } from '@airouter/storage';
 import { traceIdFor } from './trace';
+import { pluginSlotContext } from './plugin-slot-context';
 
 /** 管理面前缀（与 plugin-routes.ts 保持一致） */
 const P = '/api/v1/admin';
@@ -133,7 +136,11 @@ export function registerPluginLoginRoutes(
    */
   app.post<{
     Params: { id: string };
-    Body: { provider?: string; methodIndex?: number; inputs?: Record<string, unknown> };
+    Body: {
+      provider?: string; methodIndex?: number; inputs?: Record<string, unknown>;
+      /** 目标账号槽位（D-37）；省略 = default（重新登录单账号） */
+      slot?: string;
+    };
   }>(`${P}/plugins/:id/auth/start`, (req, reply) =>
     guard(req, reply, async () => {
       if (!runtime) return noRuntime(req, reply);
@@ -168,12 +175,39 @@ export function registerPluginLoginRoutes(
         ));
       }
 
-      const started = await sessions.start(
-        entry.plugin,
+      /**
+       * 目标账号槽位（D-37）。
+       *
+       * 只验形状、**不查账户是否存在**：单账号时代的调用点（含既有测试）
+       * 允许"插件加载了但还没启用/没建账户"就先登录，凭据照样先落库。
+       * 新账号的创建由 `POST /plugins/:id/accounts` 负责，它保证账户与
+       * 槽位成对出现；这里再查一次只会把那条老路径挡掉。
+       *
+       * 形状必须收紧：slot 会进 SQL 唯一键与响应体，放任任意字符串
+       * 等于让调用方制造出界面上看不到、也删不掉的凭据行。
+       */
+      const slot = typeof req.body?.slot === 'string' && req.body.slot.length > 0
+        ? req.body.slot
+        : DEFAULT_PLUGIN_SLOT;
+      if (!PLUGIN_SLOT_RE.test(slot)) {
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST, 'invalid plugin account slot', traceIdFor(req),
+        ));
+      }
+
+      /**
+       * 先在闭包外取好已收窄的插件实例：TypeScript 不会把
+       * `entry.plugin !== null` 的收窄带进 lambda（回调可能延后执行，
+       * 而 entry 是可变对象），在闭包里直接读会报 `| null`。
+       */
+      const plugin = entry.plugin;
+      const started = await pluginSlotContext.run(slot, () => sessions.start(
+        plugin,
         provider,
         req.body?.methodIndex ?? 0,
         req.body?.inputs ?? {},
-      );
+        slot,
+      ));
 
       if (!started.ok) {
         /**
@@ -212,7 +246,7 @@ export function registerPluginLoginRoutes(
 
       if (view.state === 'success') {
         const auth = sessions.consumeAuth(req.params.sid);
-        if (auth) await persistLoginAuth(db, view.pluginId, view.provider, auth);
+        if (auth) await persistLoginAuth(db, view.pluginId, view.provider, view.slot, auth);
         /**
          * `consumeAuth` 取走凭据后会话里不再有 token，
          * 后续轮询仍能读到 success（前端不必在成功瞬间停止轮询），
@@ -236,7 +270,16 @@ export function registerPluginLoginRoutes(
         );
       }
 
-      const result = await sessions.submitCode(req.params.sid, code);
+      /**
+       * 插件的 callback 会调 `client.auth.set` 回写凭据，那条路径靠
+       * 异步上下文判断目标账号槽位 —— 不包这一层，给账号 B 登录会
+       * 把 token 写进 default，把账号 A 挤下线（D-37）。
+       */
+      const running = sessions.get(req.params.sid);
+      const result = await pluginSlotContext.run(
+        running?.slot ?? DEFAULT_PLUGIN_SLOT,
+        () => sessions.submitCode(req.params.sid, code),
+      );
       if (!result.ok && !result.view) {
         return reply.code(404).send(
           errorBody(ERROR_CODES.NOT_FOUND, result.reason, traceIdFor(req)),
@@ -246,7 +289,7 @@ export function registerPluginLoginRoutes(
       const view = result.view!;
       if (view.state === 'success') {
         const auth = sessions.consumeAuth(req.params.sid);
-        if (auth) await persistLoginAuth(db, view.pluginId, view.provider, auth);
+        if (auth) await persistLoginAuth(db, view.pluginId, view.provider, view.slot, auth);
       }
       return view;
     })
@@ -259,8 +302,11 @@ export function registerPluginLoginRoutes(
    * 只是没有 token 可用 → 候选会被跳过并如实报 `not_logged_in`。
    * 反过来（顺手删账户）会级联删掉绑定，重新登录后要重建路由，
    * 那是把"暂时不可用"升级成"配置丢失"。
+   *
+   * D-37：带 `slot` 时**只登出那一个账号**。不带 slot 时保持老语义
+   * （清掉指定 provider / 整个插件的全部凭据），供卸载与"全部退出"用。
    */
-  app.delete<{ Params: { id: string }; Querystring: { provider?: string } }>(
+  app.delete<{ Params: { id: string }; Querystring: { provider?: string; slot?: string } }>(
     `${P}/plugins/:id/auth`,
     (req, reply) => guard(req, reply, async () => {
       if (!runtime) return noRuntime(req, reply);
@@ -273,17 +319,23 @@ export function registerPluginLoginRoutes(
       }
 
       const provider = req.query.provider;
+      const slot = req.query.slot;
+      if (slot && !PLUGIN_SLOT_RE.test(slot)) {
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST, 'invalid plugin account slot', traceIdFor(req),
+        ));
+      }
       if (provider) {
-        const n = await clearPluginCredential(db, pluginId, provider);
-        return { pluginId, provider, cleared: n };
+        const n = await clearPluginCredential(db, pluginId, provider, slot);
+        return { pluginId, provider, slot: slot ?? null, cleared: n };
       }
 
-      /* 不指定 provider 时清掉该插件的全部 —— 登出通常是"这个插件别用了" */
+      /* 不指定 provider 时清掉该插件的全部（按 slot 收敛到一个账号） */
       let cleared = 0;
       for (const p of entry.providers) {
-        cleared += await clearPluginCredential(db, pluginId, p);
+        cleared += await clearPluginCredential(db, pluginId, p, slot);
       }
-      return { pluginId, provider: null, cleared };
+      return { pluginId, provider: null, slot: slot ?? null, cleared };
     })
   );
 
@@ -306,6 +358,7 @@ export async function persistLoginAuth(
   db: Database,
   pluginId: string,
   provider: string,
+  slot: string,
   auth: Record<string, unknown>,
 ): Promise<void> {
   const { access, refresh, expires, accountId, email, account_id, uid, type, ...rest } = auth;
@@ -316,6 +369,7 @@ export async function persistLoginAuth(
   await setPluginCredential(db, {
     pluginId,
     provider,
+    slot,
     accessToken: String(access ?? ''),
     refreshToken: (refresh as string | undefined) ?? null,
     expiresAt: typeof expires === 'number' ? expires : null,

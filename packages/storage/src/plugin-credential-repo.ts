@@ -18,10 +18,23 @@ import { and, eq } from 'drizzle-orm';
 import { pluginCredentials } from './schema';
 import type { Database } from './db';
 
+/**
+ * 单账号时代遗留数据的槽位名（D-37）。
+ *
+ * 迁移把已有的每一行凭据填成 `default`，账户行的 `plugin_slot` 留 null
+ * （也按 default 解释）—— 于是升级后行为与升级前完全一致，
+ * 不需要"迁移时猜该凭据属于哪个账户"这种不可靠的推断。
+ */
+export const DEFAULT_PLUGIN_SLOT = 'default';
+
+/** 槽位 id 由服务端生成，形状收紧到 URL / SQL 都安全的短标识 */
+export const PLUGIN_SLOT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
 /** 完整凭据（含明文 token）。**不得直接返回给任何 API 响应** */
 export interface PluginCredential {
   pluginId: string;
   provider: string;
+  slot: string;
   accessToken: string;
   refreshToken: string | null;
   /** 绝对过期时刻（毫秒）。`null` 表示插件没给过期信息 */
@@ -35,6 +48,8 @@ export interface PluginCredential {
 export interface PluginCredentialSummary {
   pluginId: string;
   provider: string;
+  /** 账号槽位；`default` = 单账号时代的凭据 */
+  slot: string;
   hasAccess: boolean;
   hasRefresh: boolean;
   expiresAt: string | null;
@@ -47,6 +62,8 @@ export interface PluginCredentialSummary {
 export interface WritePluginCredentialInput {
   pluginId: string;
   provider: string;
+  /** 省略时写 `default`（兼容所有单账号调用点） */
+  slot?: string;
   accessToken: string;
   refreshToken?: string | null;
   expiresAt?: number | null;
@@ -65,17 +82,23 @@ export async function getPluginCredential(
   db: Database,
   pluginId: string,
   provider: string,
+  slot: string = DEFAULT_PLUGIN_SLOT,
 ): Promise<PluginCredential | null> {
   const rows = await db
     .select()
     .from(pluginCredentials)
-    .where(and(eq(pluginCredentials.pluginId, pluginId), eq(pluginCredentials.provider, provider)))
+    .where(and(
+      eq(pluginCredentials.pluginId, pluginId),
+      eq(pluginCredentials.provider, provider),
+      eq(pluginCredentials.slot, slot),
+    ))
     .limit(1);
   const r = rows[0];
   if (!r) return null;
   return {
     pluginId: r.pluginId,
     provider: r.provider,
+    slot: r.slot,
     accessToken: r.accessToken,
     refreshToken: r.refreshToken,
     expiresAt: r.expiresAt,
@@ -86,7 +109,10 @@ export async function getPluginCredential(
 }
 
 /**
- * 写入/覆盖凭据（按 pluginId + provider 唯一键 upsert）。
+ * 写入/覆盖凭据（按 pluginId + provider + slot 唯一键 upsert）。
+ *
+ * 「重新登录」和「新增账号登录」共用这个函数：前者传已有 slot（覆盖那一行），
+ * 后者传新 slot（插入新行）。调用方**必须**先决定 slot，不能让这里猜。
  *
  * ── 为什么 refresh 是"有则更新、无则保留"而不是"没有就清空" ──
  * 插件续期时**通常**会返回新的 refresh，但并非总是（有些供应商只在
@@ -103,6 +129,7 @@ export async function setPluginCredential(
   const values = {
     pluginId: input.pluginId,
     provider: input.provider,
+    slot: input.slot ?? DEFAULT_PLUGIN_SLOT,
     accessToken: input.accessToken,
     refreshToken: input.refreshToken ?? null,
     expiresAt: input.expiresAt ?? null,
@@ -115,7 +142,7 @@ export async function setPluginCredential(
     .insert(pluginCredentials)
     .values(values)
     .onConflictDoUpdate({
-      target: [pluginCredentials.pluginId, pluginCredentials.provider],
+      target: [pluginCredentials.pluginId, pluginCredentials.provider, pluginCredentials.slot],
       set: {
         accessToken: values.accessToken,
         /**
@@ -137,14 +164,27 @@ export async function setPluginCredential(
 }
 
 /** 显式登出：删掉整行。与"把 token 置空"不同，后者会让存在性判断变模糊 */
+/**
+ * 删凭据。
+ *
+ * `slot` 省略 = 清掉该 (plugin, provider) 下**全部账号**（卸载插件时用，
+ * 一个账号都不能留）；传了 slot = 只登出那一个账号（D-37）。
+ * 这个区分不能反：登出按钮若清全部，多账号下会"退一个、全掉线"。
+ */
 export async function clearPluginCredential(
   db: Database,
   pluginId: string,
   provider: string,
+  slot?: string,
 ): Promise<number> {
+  const cond = [
+    eq(pluginCredentials.pluginId, pluginId),
+    eq(pluginCredentials.provider, provider),
+    ...(slot === undefined ? [] : [eq(pluginCredentials.slot, slot)]),
+  ];
   const deleted = await db
     .delete(pluginCredentials)
-    .where(and(eq(pluginCredentials.pluginId, pluginId), eq(pluginCredentials.provider, provider)))
+    .where(and(...cond))
     .returning({ pk: pluginCredentials.credentialPk });
   return deleted.length;
 }
@@ -173,6 +213,7 @@ function toSummary(r: typeof pluginCredentials.$inferSelect): PluginCredentialSu
   return {
     pluginId: r.pluginId,
     provider: r.provider,
+    slot: r.slot,
     hasAccess: r.accessToken.length > 0,
     hasRefresh: Boolean(r.refreshToken),
     expiresAt: r.expiresAt === null ? null : new Date(r.expiresAt).toISOString(),

@@ -460,6 +460,15 @@ export type {
   MarketplaceEntry, MarketplaceList, MarketplaceFetchResult,
 } from './marketplace-types';
 
+/** 登录 / 账号类型同样外置：本文件贴着 800 行门禁（D-37） */
+import type {
+  PluginAuthState, LoginSessionView, PluginAccountView,
+} from './plugin-auth-types';
+export type {
+  PluginAuthMethod, PluginAuthMethodGroup, PluginCredentialSummary,
+  PluginAuthState, LoginState, LoginSessionView, PluginAccountView,
+} from './plugin-auth-types';
+
 /** 预检结果（REQ-07：这些事实必须让人看过才能提交） */
 export interface PluginInstallPreview {
   id: string;
@@ -525,65 +534,6 @@ export interface PluginUninstallResult {
 }
 
 /** 单个 provider 的登录方式（`GET /plugins/:id/auth`） */
-export interface PluginAuthMethod {
-  index: number;
-  label: string;
-  type: string;
-  prompts: Array<{
-    type?: string;
-    key?: string;
-    message?: string;
-    placeholder?: string;
-    options?: Array<{ label: string; value: string }>;
-  }>;
-}
-
-export interface PluginAuthMethodGroup {
-  provider: string;
-  methods: PluginAuthMethod[];
-}
-
-/** 凭据摘要。**不含 token** —— 这是该端点唯一的硬约束 */
-export interface PluginCredentialSummary {
-  pluginId: string;
-  provider: string;
-  hasAccess: boolean;
-  hasRefresh: boolean;
-  expiresAt: string | null;
-  /** 已过期 / 未过期。`null` = 没有过期信息，谈不上"是否过期" */
-  expired: boolean | null;
-  accountId: string | null;
-  updatedAt: string;
-}
-
-export interface PluginAuthState {
-  pluginId: string;
-  loaded: boolean;
-  loadError: string | null;
-  declaredProviders: string[];
-  methods: PluginAuthMethodGroup[];
-  credentials: PluginCredentialSummary[];
-}
-
-export type LoginState = 'awaiting_input' | 'pending' | 'success' | 'failed' | 'expired';
-
-/** 登录会话视图（轮询用） */
-export interface LoginSessionView {
-  sessionId: string;
-  pluginId: string;
-  provider: string;
-  methodLabel: string;
-  state: LoginState;
-  url: string | null;
-  instructions: string | null;
-  prompts: PluginAuthMethod['prompts'];
-  error: string | null;
-  accountId: string | null;
-  createdAt: string;
-  updatedAt: string;
-  ttlMs: number;
-}
-
 export interface PluginEnableResult {
   pluginId: string;
   /** 代码是否真的在进程里（运行时插件没配 RUNTIME_PLUGINS 时为 false） */
@@ -729,7 +679,7 @@ export const api = {
   /* 运行时插件登录（D-31）：凭据只在服务端，前端只看摘要 */
   pluginAuth: (id: string) =>
     request<PluginAuthState>(`/plugins/${encodeURIComponent(id)}/auth`),
-  startPluginLogin: (id: string, body: { provider: string; methodIndex?: number; inputs?: Record<string, unknown> }) =>
+  startPluginLogin: (id: string, body: { provider: string; methodIndex?: number; inputs?: Record<string, unknown>; slot?: string }) =>
     request<LoginSessionView>(`/plugins/${encodeURIComponent(id)}/auth/start`, {
       method: 'POST', body,
     }),
@@ -742,10 +692,29 @@ export const api = {
       `/plugins/${encodeURIComponent(id)}/auth/sessions/${encodeURIComponent(sid)}/code`,
       { method: 'POST', body: { code } },
     ),
-  logoutPlugin: (id: string, provider?: string) =>
+  /** slot 省略 = 清该通道全部账号（老语义）；传了 = 只登出这一个账号（D-37） */
+  logoutPlugin: (id: string, provider?: string, slot?: string) =>
     request<{ pluginId: string; provider: string | null; cleared: number }>(
       `/plugins/${encodeURIComponent(id)}/auth`,
-      { method: 'DELETE', query: { provider } },
+      { method: 'DELETE', query: { provider, slot } },
+    ),
+
+  /* 插件多账号（D-37）：账户与凭据一一对应，列表中绝不含 token */
+  listPluginAccounts: (id: string) =>
+    request<{ data: PluginAccountView[] }>(`/plugins/${encodeURIComponent(id)}/accounts`),
+  createPluginAccount: (id: string, body: { name?: string; provider?: string }) =>
+    request<{ data: PluginAccountView | null; slot: string; message: string }>(
+      `/plugins/${encodeURIComponent(id)}/accounts`, { method: 'POST', body },
+    ),
+  setPluginAccountStatus: (id: string, accountPk: string, status: 'active' | 'disabled') =>
+    request<PluginAccountView>(
+      `/plugins/${encodeURIComponent(id)}/accounts/${encodeURIComponent(accountPk)}`,
+      { method: 'PATCH', body: { status } },
+    ),
+  deletePluginAccount: (id: string, accountPk: string) =>
+    request<{ deleted: boolean; removedBindings: number; credentialsCleared: number }>(
+      `/plugins/${encodeURIComponent(id)}/accounts/${encodeURIComponent(accountPk)}`,
+      { method: 'DELETE' },
     ),
 
   /* 限流策略 */

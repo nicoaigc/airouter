@@ -33,6 +33,17 @@ export const accounts = pgTable('accounts', {
    * 非插件账户为 null，语义明确：只有运行时插件账户才有这个字段。
    */
   pluginProvider: text('plugin_provider'),
+  /**
+   * 该账户使用哪一份插件凭据槽位（D-37）。
+   *
+   * 同一个插件可以登录多个账号：每个账号一行 accounts、一份凭据。
+   * 这一列就是账户 → 凭据的关联键；`null` 等价于 `default`
+   * （迁移前已有的账户没有这一列，必须保持单账号时的行为不变）。
+   *
+   * 不用 accountPk 直接做凭据键：启用时账户还不存在、登录会话就已经能
+   * 产生凭据；而且账户被删后重建，凭据应该仍能被认出来。
+   */
+  pluginSlot: text('plugin_slot'),
   status: text('status').notNull().default('active'),
 });
 
@@ -249,6 +260,15 @@ export const pluginCredentials = pgTable('plugin_credentials', {
    * （国内版 / 国际版），它们是**两个独立账号**，token 不能互相顶替。
    */
   provider: text('provider').notNull(),
+  /**
+   * 账号槽位（D-37）。同一个 (pluginId, provider) 可以登录 N 个账号，
+   * 每个槽位一份独立凭据；`default` 是迁移前单账号数据的落点。
+   *
+   * 由服务端生成短 id 而不是用登录名/手机号：插件返回的 accountId
+   * 可能是打码手机号、可能为空、也可能在续期时变化，拿它当主键
+   * 会让"重新登录"悄悄变成"又多一个账号"。
+   */
+  slot: text('slot').notNull().default('default'),
   accessToken: text('access_token').notNull(),
   refreshToken: text('refresh_token'),
   /** 绝对过期时刻（毫秒时间戳）；插件已按 skew 提前过，这里原样存 */
@@ -263,7 +283,7 @@ export const pluginCredentials = pgTable('plugin_credentials', {
    */
   meta: jsonb('meta').$type<Record<string, unknown>>(),
   updatedAt: utc('updated_at').notNull(),
-}, (t) => [uniqueIndex('plugin_credentials_unique').on(t.pluginId, t.provider)]);
+}, (t) => [uniqueIndex('plugin_credentials_unique').on(t.pluginId, t.provider, t.slot)]);
 
 export const schema = {
   accounts,

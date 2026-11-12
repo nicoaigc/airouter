@@ -28,6 +28,7 @@ import {
 } from '../plugin-status';
 import AppButton from '../components/AppButton.vue';
 import PluginLoginDrawer from '../components/PluginLoginDrawer.vue';
+import PluginAccountList from '../components/PluginAccountList.vue';
 import PluginInstallDrawer from '../components/PluginInstallDrawer.vue';
 import PluginUninstallDialog from '../components/PluginUninstallDialog.vue';
 import { toast, confirm } from '../state/ui';
@@ -60,6 +61,8 @@ const draft = ref<EnableDraft | null>(null);
 
 /** 正在登录的插件（null = 登录抽屉关闭） */
 const loginFor = ref<PluginSummary | null>(null);
+/** 账号管理抽屉（D-37：一个插件可登录多个账号） */
+const accountsFor = ref<PluginSummary | null>(null);
 /** 安装抽屉开关 */
 const installing = ref(false);
 /** 待卸载确认的插件 */
@@ -477,6 +480,12 @@ function canUninstall(p: PluginSummary): boolean {
             @click="runPrimary(p)"
           >{{ primaryLabel(p) }}</AppButton>
           <AppButton
+            v-if="isRuntime(p) && p.present"
+            variant="subtle"
+            :disabled="busy"
+            @click="accountsFor = p"
+          >账号</AppButton>
+          <AppButton
             v-if="statusOfPlugin(p).primaryAction === 'enable'"
             variant="primary"
             :disabled="busy"
@@ -581,6 +590,14 @@ function canUninstall(p: PluginSummary): boolean {
         </footer>
       </aside>
     </div>
+
+    <!-- 账号列表（D-37）：每个账号独立登录 / 登出 / 启停 / 删除 -->
+    <PluginAccountList
+      v-if="accountsFor"
+      :plugin="accountsFor"
+      @close="accountsFor = null"
+      @changed="onLoginChanged"
+    />
 
     <!-- 登录抽屉（运行时插件） -->
     <PluginLoginDrawer

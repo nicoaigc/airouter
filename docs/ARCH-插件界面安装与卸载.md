@@ -411,3 +411,58 @@ Web Picker   API marketplace     固定源              API install
 
 不做 npm tarball + `dist.integrity` 校验（本版装的是单文件，没有可比对物，见 §9.4）；不做自动更新已安装插件；不做插件运行时的 Bun 兼容层；不加载目录条目里的外链图标；不从 GitHub topic / npm search 扩展目录（只认社区仓 `registry.json`）。
 
+## 10. 一个插件登录多个账号（D-37）
+
+### 10.1 卡点不在账户表
+
+需求方问「一个插件只能登录一个账户吗，理论上可以登录多个」。核查结论是：**底座本来就支持**（`accounts` 无唯一约束，FR-10 候选展开按账户 + Key 粒度，`alias_bindings` 按 `accountPk`），四道卡点全在凭据建模：
+
+| # | 卡点 | 后果 |
+|---|---|---|
+| ① | `plugin_credentials` 唯一键 `(plugin_id, provider)`，`setPluginCredential` 是 upsert | 再登一次覆盖旧 token；界面「重新登录」不是「加一个账号」 |
+| ② | 账户行只有 `plugin_provider`，没有「读哪份凭据」的键 | 建 N 条账户也共用一行 token，只是把同一个账号重试 N 次 |
+| ③ | 启用 `.find(providerType === 'plugin:<id>')` 只建一条账户，`plugin_provider` 写死第一个 provider | 双通道插件的第二通道登录后没有候选指向它 |
+| ④ | 登出按 `(plugin, provider)` 清整行 | 多账号下退一个、全掉线 |
+
+### 10.2 槽位模型
+
+```
+accounts(plugin_provider, plugin_slot)  ──→  plugin_credentials(plugin_id, provider, slot)
+                    │                                        │
+                    └── 候选展开带 pluginSlot ────────────────┘
+                                      ↓
+                    credentialStoreOf(db, slot) → loader(getAuth) → fetch
+```
+
+- `slot` 由服务端生成 8 位短 id；`default` 是单账号时代的遗留槽位，迁移 `0005` 用列默认值把所有老行落进去，账户的 `plugin_slot` 留 `null`（按 default 解释）。**升级前后行为逐字一致**。
+- 唯一键改三列后，「重新登录」= 传已有 slot 覆盖那一行；「新增账号登录」= 传新 slot 插入新行。两者共用 `setPluginCredential`，由调用方决定 slot，仓储层不猜。
+- 不用插件返回的 `accountId` 当主键：它可能为空、是打码手机号、或在续期时变化，拿它当键会把「重新登录」悄悄变成「又多一个账号」。
+- `credentialStoreOf(db, slot)` 把槽位绑在闭包里，`CredentialStorePort` / `preparePluginDispatch` / plugins 包**一行未改** —— 一次投递只可能属于一个账户，没必要让 plugins 包知道存储概念。
+
+### 10.3 最隐蔽的一处：插件 `client.auth.set` 不知道账号
+
+插件工厂在 `buildApp` 里拿到 `client.auth.set(provider, auth)`，这是**进程级共享**函数，参数里没有账号信息。真实插件（含本项目 fixture）在登录 callback 里会调它回写凭据。多账号时若不处理：
+
+> 给账号 B 登录 → 插件把 B 的 token 写进 `default`（覆盖账号 A）→ 会话随后按 B 的 slot 再写一份 → 界面两个账号都显示正常，直到 A 的下一次请求才被发现。
+
+用 `AsyncLocalStorage`（`plugin-slot-context.ts`）把槽位沿异步链传下去：登录 `/auth/start`、`/sessions/:sid/code` 与数据面 `resolvePluginTarget` 都用 `run(slot, ...)` 包住插件调用；`auto` 型 OAuth 的后台 callback 与续期回调会继承同一上下文。没有上下文时（例如启动阶段插件自行回写）才回落 `default`。
+
+这条修复配了变异验证：把 `app.ts` 里的 `pluginSlotContext.getStore()` 改回常量 `default`，回归「给新账号登录不污染 default」立即变红，证明断言不是摆设。
+
+### 10.4 语义边界
+
+| 动作 | 带 slot | 不带 slot |
+|---|---|---|
+| `DELETE /plugins/:id/auth` | 只登出那一个账号 | 清该 provider / 整个插件的全部凭据（卸载、全部退出的老语义） |
+| `POST /plugins/:id/enable` | — | 每个声明的 provider 各建/复用一条 `default` 账户，幂等 |
+| `POST /plugins/:id/disable` | — | 该插件下**所有**账户标 `disabled` |
+| `DELETE /plugins/:id/accounts/:pk` | 删账户 + 只清它那份凭据 | 若同槽位还被别的账户引用则**保留凭据**，避免删 A 把 B 挤下线 |
+
+新增账号只建账户与占位 Key，**不自动建别名绑定**（FR-24：插件不替使用者改选路），所以要让它真正参与投递，仍需到「智能路由」手工绑定。账号创建后界面直接打开登录抽屉，避免留下一个永远「待登录」的空账号。
+
+### 10.5 已知边界
+
+插件实例按 provider 共享，多账号共用同一个 `LoadedRuntimePlugin` 实例；`loader(getAuth)` 每次投递都会重新调用并绑上对应 token，所以凭据不会串，但**插件自己若在闭包里缓存了账号级状态**（余额、设备号等），本版不做实例隔离。此外 `plugin_credentials` 可能出现「有凭据、无账户引用」的孤儿行（例如调用方直接写库）；列表按账户展示，因此这类行在界面上不可见，卸载会清掉它们。
+
+**运维注意**：`scripts/dev-fullstack.ts` 在持久化模式（`dev:local`）下只要检测到库里已有表就**跳过全部迁移**（因为 `CREATE TABLE` 没有 `IF NOT EXISTS`）。因此包含 DDL 的升级（本次 `0005`）必须对 `data/pglite` 单独执行该增量 SQL 后再启动，否则新代码会因缺列而 500；内存库与测试库会自动跑全量迁移，不受影响。
+

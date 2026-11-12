@@ -30,18 +30,31 @@ import {
  * 这里只转发 —— 否则 api 层会有一份副本，而副本迟早与 plugins 不同步。
  */
 export { isPluginLocalFailure, PLUGIN_LOCAL_FAILURE_KINDS } from '@airouter/plugins';
-import { getPluginCredential, setPluginCredential } from '@airouter/storage';
+import { pluginSlotContext } from './plugin-slot-context';
+import {
+  DEFAULT_PLUGIN_SLOT,
+  getPluginCredential,
+  setPluginCredential,
+} from '@airouter/storage';
 
 /**
  * 把 storage 的凭据 repo 包成 plugins 包认识的端口。
  *
  * `save` 里 refreshToken 传 null 时**保留旧值** —— 与 setPluginCredential 的
  * 语义一致。插件续期常常不返回新的 refresh，清空会让下一次过期无法续期。
+ *
+ * D-37：`slot` 在**工厂这里**绑定，而不是扩展 `CredentialStorePort` 的
+ * 方法签名。理由：plugins 包不该知道"账号槽位"这个存储概念，
+ * 而投递时一次请求只可能属于一个账户。绑成闭包后，
+ * `preparePluginDispatch` 及其全部调用点、测试替身都一行不用改。
  */
-export function credentialStoreOf(db: Database): CredentialStorePort {
+export function credentialStoreOf(
+  db: Database,
+  slot: string = DEFAULT_PLUGIN_SLOT,
+): CredentialStorePort {
   return {
     get: async (pluginId, provider) => {
-      const c = await getPluginCredential(db, pluginId, provider);
+      const c = await getPluginCredential(db, pluginId, provider, slot);
       if (!c) return null;
       return {
         accessToken: c.accessToken,
@@ -55,6 +68,7 @@ export function credentialStoreOf(db: Database): CredentialStorePort {
       await setPluginCredential(db, {
         pluginId,
         provider,
+        slot,
         accessToken: next.accessToken,
         refreshToken: next.refreshToken,
         expiresAt: next.expiresAt,
@@ -74,6 +88,8 @@ export interface PluginTarget {
   ok: true;
   pluginId: string;
   provider: string;
+  /** 本次投递用的凭据槽位（便于日志与测试断言"确实换了账号"） */
+  slot: string;
   /**
    * 已绑好凭据的 fetch，直接塞进 `fetchImpl`。
    *
@@ -99,10 +115,13 @@ export type ResolveResult =
  */
 export async function resolvePluginTarget(
   deps: PluginBridgeDeps,
-  c: { pluginProvider?: unknown },
+  c: { pluginProvider?: unknown; pluginSlot?: unknown },
 ): Promise<ResolveResult> {
   const provider = typeof c.pluginProvider === 'string' ? c.pluginProvider : null;
   if (!provider) return { ok: 'passthrough' };
+  const slot = typeof c.pluginSlot === 'string' && c.pluginSlot
+    ? c.pluginSlot
+    : DEFAULT_PLUGIN_SLOT;
 
   const found = deps.registry.findByProvider(provider);
   if (!found) {
@@ -115,12 +134,13 @@ export async function resolvePluginTarget(
     };
   }
 
-  const prepared = await preparePluginDispatch({
-    store: credentialStoreOf(deps.db),
+  /** 续期时插件也可能调 client.auth.set 回写，那个路径同样要认得账号 */
+  const prepared = await pluginSlotContext.run(slot, () => preparePluginDispatch({
+    store: credentialStoreOf(deps.db, slot),
     plugin: found.plugin,
     pluginId: found.entry.id,
     provider,
-  });
+  }));
 
   if (!prepared.ok) {
     return { ok: false, kind: prepared.kind, message: prepared.reason };
@@ -134,6 +154,7 @@ export async function resolvePluginTarget(
     ok: true,
     pluginId: found.entry.id,
     provider,
+    slot,
     fetch: prepared.fetch,
   };
 }
@@ -141,6 +162,7 @@ export async function resolvePluginTarget(
 /** 候选要交给 bridge 看的部分（避免引入整个 ExpandedCandidate 类型） */
 interface PluginCandidate {
   pluginProvider?: unknown;
+  pluginSlot?: unknown;
 }
 
 /**
