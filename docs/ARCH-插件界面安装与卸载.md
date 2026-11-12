@@ -769,3 +769,94 @@ return accountsCreated > 0
 - 变异验证：关掉孤儿循环、把 `loggedInCount` 恒置 0，两处都会立刻变红。
 - 真机：`autoclaw` 从 `accounts=0 / loggedIn=0` 变为 `accounts=1 / loggedIn=1`，
   凭据仍 `hasAccess=true`。
+
+---
+
+## 15. provider 改名后的账户/凭据对齐（D-42）
+
+### 15.1 一条完整的静默失效链
+
+D-40 把清单的 provider 从 `mini-max-code` 修成 `minimax-code`，但账户行
+`accounts.plugin_provider` 仍写旧名。两个名字指向同一个通道，字符串却不同，
+于是每一步"看起来都正常"：
+
+```text
+账户行          plugin_provider = 'mini-max-code'
+登录抽屉        initialProvider = 'mini-max-code'
+                → 不在 state.methods 里 → 兜底选 'minimax-code'（正确！）
+                → 但下拉框因 initialProvider 有值被 disabled，使用者无法纠正
+凭据写入        (minimax-code, default)          ← 新名
+账户视图读      (mini-max-code, default)         ← 旧名 → 读不到，loggedIn=false
+候选展开       按账户的 plugin_provider 取 token → 同样取不到
+```
+
+结果：**登录走完了，回来还是「待登录」**，而没有任何一处报错。
+这与 D-40 是同一类失效（名字对不上），但方向相反 —— D-40 修的是"推断出什么"，
+这里修的是"早已写进库的旧值怎么办"。
+
+### 15.2 判据：归一形态，而不是字符串相等
+
+字符串相等正是失效的那一格，不能用它判。归一形态（去掉 `-` / `_` / `.` 再小写）
+能同时满足两个要求：
+
+| 对比 | 归一后 | 结论 |
+|---|---|---|
+| `mini-max-code` vs `minimax-code` | 相同 | 同一个通道，可改写 |
+| `minimax-code` vs `minimax-code-global` | **不同** | 国内/国际两条通道，绝不互换 |
+
+第二条是硬约束：把国内凭据搬到国际通道上，表现是"token 无效"，
+比读不到更难查。
+
+### 15.3 账户与凭据必须一起搬
+
+只改账户不改凭据，会出现账户说 `(minimax-code, default)`、凭据还在
+`(mini-max-code, default)` —— 仍然是取不到，只是换了个方向。所以：
+
+```ts
+// 1) 账户
+for (const a of existing) {
+  const target = canonicalProvider(a.pluginProvider);
+  if (target && target !== a.pluginProvider) await setAccountPluginProvider(db, a.accountPk, target);
+}
+// 2) 凭据：先在新名下写一份完整副本（含 refresh），再删旧的
+for (const c of credsNow) {
+  const target = canonicalProvider(c.provider);
+  if (!target || target === c.provider) continue;
+  const full = await getPluginCredential(db, pluginId, c.provider, slot);
+  await setPluginCredential(db, { ...toWrite(full), provider: target });
+  await clearPluginCredential(db, pluginId, c.provider, slot);
+}
+```
+
+`refresh` 必须一起搬：只搬 access 的话，token 到期后无法续期，
+症状会延后到几小时后才出现 —— 那时已经没人把它和"改过 provider 名"联系起来。
+
+### 15.4 什么时候**不**改
+
+| 情形 | 处理 | 理由 |
+|---|---|---|
+| 多个声明归一后同形 | 不动 | 无法判断该绑哪个，猜错会把凭据接到另一通道 |
+| 账户名完全命不中任何声明 | 不动 | 可能是插件换了 provider 列表，静默改写会抹掉使用者配置 |
+| 模型没有 `plugin_provider` | 不动 | 那是"未绑定通道"的合法状态 |
+
+### 15.5 前端：锁定条件换成"名字真的存在"
+
+原下拉框的 `:disabled="Boolean(initialProvider)"` 是错的 —— 它只看"有没有传"，
+不看"传进来的名字在本插件里成不成立"。改成：
+
+```ts
+const boundProviderValid = computed(() =>
+  Boolean(props.initialProvider)
+  && (state.value?.methods ?? []).some((m) => m.provider === props.initialProvider));
+```
+
+绑定的名字不成立时允许切换，并提示"多半是插件清单的 provider 名改过，
+登录后服务端会把账户对齐到它"。这样即使后端对齐还没跑到，使用者也不会被卡死。
+
+### 15.6 验证
+
+- 账户对齐：旧名 → 规范名；凭据同步搬迁且 `refresh` / `accountId` 都在。
+- 通道隔离：`minimax-code-global` 不会被对齐成 `minimax-code`。
+- 不误改：完全命不中的名字保持原样。
+- 变异验证：把 `canonicalProvider` 恒返回 null，前两条断言立刻变红。
+- 真机：minimax 的两条账户 provider 已对齐，列表 `accounts=2`（国内 + 国际各一）。

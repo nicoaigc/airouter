@@ -60,6 +60,12 @@ function errText(e: unknown): string {
   return e instanceof ApiError ? e.display : String(e);
 }
 
+/** 账号绑定的通道是否真的存在于本插件的登录方式里（决定下拉框能不能锁） */
+const boundProviderValid = computed<boolean>(() =>
+  Boolean(props.initialProvider)
+  && (state.value?.methods ?? []).some((m) => m.provider === props.initialProvider),
+);
+
 async function load(): Promise<void> {
   loading.value = true;
   error.value = null;
@@ -70,6 +76,11 @@ async function load(): Promise<void> {
      * 默认选第一个**有登录方式**的 provider。
      * 取 `methods[0]` 而不看是否有 methods，会让"第一个 provider 恰好
      * 没配登录方式"时整个抽屉一片空白 —— 而第二个 provider 其实可用。
+     *
+     * ── 注意这里会**覆盖** `initialProvider`（D-42）──
+     * 账户行绑的 provider 若已被清单改名（`mini-max-code` → `minimax-code`），
+     * 它就不在 `r.methods` 里。此时必须允许改成真实存在的那个，
+     * 否则凭据会写到账户读不到的名字下 —— 表现为"登录走完了还是待登录"。
      */
     if (!provider.value || !r.methods.some((m) => m.provider === provider.value)) {
       const firstUsable = r.methods.find((m) => m.methods.length > 0) ?? r.methods[0];
@@ -314,15 +325,24 @@ const stateText = computed(() => {
                 id="plugin-provider"
                 v-model="provider"
                 class="input"
-                :disabled="Boolean(initialProvider)"
+                :disabled="boundProviderValid"
               >
                 <option v-for="m in state.methods" :key="m.provider" :value="m.provider">
                   {{ m.provider }}{{ m.methods.length === 0 ? '（无可用登录方式）' : '' }}
                 </option>
               </select>
               <!-- 账号已绑定通道时锁定：换通道会让凭据与账户行指向不同的 provider -->
-              <p v-if="initialProvider" class="card__hint">
+              <p v-if="boundProviderValid" class="card__hint">
                 该账号绑定了 {{ initialProvider }} 通道，不能在这里切换；如需其它通道请新增账号。
+              </p>
+              <!--
+                绑定的名字在本插件里不存在（多是清单被改名）：
+                此时**必须**允许切换，否则凭据会写到账户读不到的名字下。
+              -->
+              <p v-else-if="initialProvider" class="hint hint--warn">
+                该账号绑定的通道 <span class="mono">{{ initialProvider }}</span> 不在本插件的登录方式里
+                （多半是插件清单的 provider 名改过）。已为你选中实际可用的通道，
+                登录后服务端会把账户对齐到它。
               </p>
             </div>
 
@@ -465,6 +485,7 @@ const stateText = computed(() => {
 }
 
 .hint { font-size: var(--t-sm); color: var(--fg-4); }
+.hint--warn { color: var(--warn); }
 .card__hint { font-size: var(--t-sm); color: var(--fg-4); line-height: 1.7; margin-top: var(--s-3); }
 .mono { font-family: var(--font); font-size: var(--t-sm); }
 .muted { color: var(--fg-4); }

@@ -41,12 +41,15 @@ import {
 } from '@airouter/plugins';
 import {
   DEFAULT_PLUGIN_SLOT,
+  clearPluginCredential,
   createAccount,
+  getPluginCredential,
   listAccounts,
   listPluginCredentials,
   listPluginRegistry,
   setAccountPluginProvider,
   setAccountPluginSlot,
+  setPluginCredential,
   type Database,
 } from '@airouter/storage';
 import type { PluginManifest } from '@airouter/contracts';
@@ -111,6 +114,10 @@ export async function ensurePluginAccounts(
   db: Database,
   pluginId: string,
   manifest: PluginManifest,
+  log?: {
+    info: (obj: Record<string, unknown>, msg: string) => void;
+    warn: (obj: Record<string, unknown>, msg: string) => void;
+  },
 ): Promise<number> {
   const providerType = pluginProviderType(pluginId);
   const existing = (await listAccounts(db)).filter((a) => a.providerType === providerType);
@@ -118,6 +125,88 @@ export async function ensurePluginAccounts(
   const firstHost = manifest.permissions.allowedOutboundHosts[0];
   const baseUrl = firstHost ? `https://${firstHost}` : 'https://runtime-plugin.invalid';
   const declared = manifest.runtime?.providers ?? [];
+
+  /**
+   * ── 账户的 provider 必须对齐清单（D-42）──
+   *
+   * 现场：minimax 的清单 provider 从 `mini-max-code` 修成 `minimax-code` 之后，
+   * 账户行仍写着旧名。两个名字都指向同一个通道，但**字符串不同**：
+   *
+   *   · 登录抽屉拿到 `initialProvider = 'mini-max-code'`，它不在 `state.methods` 里
+   *     → 兜底选成 `minimax-code`；而下拉框因 `initialProvider` 有值被锁定，
+   *     使用者无法纠正。凭据于是写到 `(minimax-code, default)`。
+   *   · 账户视图读的是 `(mini-max-code, default)` → **永远读不到那份凭据**。
+   *   · 候选展开按账户的 `plugin_provider` 取 token → 同样取不到。
+   *
+   * 表现就是「账号建好了、登录也走完了，回来还是待登录」——而每一步都不报错。
+   *
+   * ── 用什么判据认定"同一个通道" ──
+   * 不能只看字符串相等，那正是失效的那一格。用归一形态（去掉 `-` / `_` / `.`
+   * 再小写）比对：`mini-max-code` 与 `minimax-code` 归一后相同，
+   * 而 `minimax-code` 与 `minimax-code-global` 归一后依然不同 —— 不会把
+   * 国内/国际两个通道搞混。
+   *
+   * 只在**唯一命中**时改写。有多个同形声明时不动，因为那时候无法判断
+   * 账户到底该绑哪个，猜错会让凭据接到另一个通道上。
+   * 命不中任何声明时也不动：那可能是插件刚换了 provider 列表，
+   * 静默改写会把使用者的配置抹掉。
+   */
+  const norm = (s: string): string => s.replace(/[-_.]/g, '').toLowerCase();
+  const declaredByShape = new Map<string, string>();
+  for (const p of declared) {
+    const k = norm(p);
+    /* 同形多声明 → 记成空串，表示"别猜" */
+    declaredByShape.set(k, declaredByShape.has(k) ? '' : p);
+  }
+  /** 把旧名字映射到清单里的规范名；映射不出来就返回 null（不动） */
+  function canonicalProvider(bound: string): string | null {
+    if (declared.includes(bound)) return bound;
+    const hit = declaredByShape.get(norm(bound));
+    return hit ? hit : null;
+  }
+
+  let realigned = 0;
+  for (const a of existing) {
+    if (!a.pluginProvider) continue;
+    const target = canonicalProvider(a.pluginProvider);
+    if (!target || target === a.pluginProvider) continue;
+    await setAccountPluginProvider(db, a.accountPk, target);
+    a.pluginProvider = target;
+    realigned += 1;
+  }
+  if (realigned > 0) {
+    log?.info(
+      { pluginId, realigned },
+      '[plugins] 账户的 provider 名已对齐到清单（旧名写法不一致会让凭据永远取不到）',
+    );
+  }
+
+  /**
+   * 把凭据也挪到规范 provider 名下。
+   *
+   * 只改账户不改凭据，会出现账户说 `(minimax-code, default)`、
+   * 凭据还在 `(mini-max-code, default)` —— 仍然是取不到，只是换了个方向。
+   * 这里逐条把旧名下的凭据重新写一份到新名下，再删旧的。
+   */
+  const credsNow = await listPluginCredentials(db, pluginId);
+  for (const c of credsNow) {
+    const target = canonicalProvider(c.provider);
+    if (!target || target === c.provider) continue;
+    const slot = c.slot ?? DEFAULT_PLUGIN_SLOT;
+    const full = await getPluginCredential(db, pluginId, c.provider, slot);
+    if (!full) continue;
+    await setPluginCredential(db, {
+      pluginId,
+      provider: target,
+      slot,
+      accessToken: full.accessToken,
+      refreshToken: full.refreshToken,
+      expiresAt: full.expiresAt,
+      accountId: full.accountId,
+      meta: full.meta,
+    });
+    await clearPluginCredential(db, pluginId, c.provider, slot);
+  }
 
   /**
    * ── 孤儿凭据：有 token 但没有账号当容器（D-41）──
@@ -269,7 +358,7 @@ export function createPluginHotLoader(opts: HotLoaderOptions): PluginHotLoader {
        * 使用者删掉的账号）。代价是每次 `already_loaded` 查一次账号与凭据，
        * 相比"有一份可用 token 却永远用不上"，这个成本可以接受。
        */
-      const accountsCreated = await ensurePluginAccounts(db, pluginId, entry.manifest);
+      const accountsCreated = await ensurePluginAccounts(db, pluginId, entry.manifest, log);
       return accountsCreated > 0
         ? { ok: true, status: 'already_loaded', accountsCreated }
         : { ok: true, status: 'already_loaded' };
@@ -326,7 +415,7 @@ export function createPluginHotLoader(opts: HotLoaderOptions): PluginHotLoader {
     });
     log?.info({ pluginId, providers }, '[plugins] 插件已热加载，无需重启即可登录/投递');
 
-    const accountsCreated = await ensurePluginAccounts(db, pluginId, disk.manifest);
+    const accountsCreated = await ensurePluginAccounts(db, pluginId, disk.manifest, log);
     return { ok: true, status: 'loaded', accountsCreated };
   }
 

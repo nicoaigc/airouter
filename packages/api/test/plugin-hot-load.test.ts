@@ -18,6 +18,7 @@ import {
   createAccount,
   listAccounts,
   deleteAccount,
+  getPluginCredential,
   setAccountPluginProvider,
   setAccountPluginSlot,
   setPluginCredential,
@@ -541,5 +542,100 @@ describe('H. 声明变更：provider 不一致时如实要求重启', () => {
     const again = await loader.ensureLoaded(ID);
     expect(again.ok).toBe(true);
     expect(again.status).toBe('already_loaded');
+  });
+});
+
+/**
+ * D-42 · 清单 provider 改名后，账户与凭据必须跟着对齐。
+ *
+ * ── 现场 ──
+ * minimax 的清单从 `mini-max-code` 改成 `minimax-code`（D-40 修推断），
+ * 但账户行仍写旧名。两个名字指向同一个通道，字符串却不同：
+ *
+ *   · 登录抽屉拿到 `initialProvider='mini-max-code'`，不在 `state.methods` 里
+ *     → 兜底选 `minimax-code`；下拉框因 `initialProvider` 有值被锁定，无法纠正
+ *   · 凭据写到 `(minimax-code, default)`
+ *   · 账户视图读 `(mini-max-code, default)` → 永远读不到
+ *
+ * 表现为「登录走完了还是待登录」，而每一步都不报错。
+ */
+describe('D-42 · 清单 provider 改名后的对齐', () => {
+  const OLD = 'mini-max-code';
+
+  async function rewriteProviders(next: string[]): Promise<PluginManifest> {
+    const path = join(runtimeRootOf(F.root()), ID, 'manifest.json');
+    const raw = JSON.parse(await readFile(path, 'utf8')) as PluginManifest;
+    const runtime = raw.runtime!;
+    const nextManifest = { ...raw, runtime: { ...runtime, providers: next } };
+    await writeFile(path, JSON.stringify(nextManifest, null, 2), 'utf8');
+    return nextManifest as PluginManifest;
+  }
+
+  /** 建一个绑在 OLD 名下的账号 */
+  async function accountBoundToOld(slot = 'default'): Promise<string> {
+    const acc = await createAccount(F.db, {
+      name: '旧名字账号', providerType: `plugin:${ID}`, openaiBaseUrl: 'https://x.invalid',
+    });
+    await addExternalKey(F.db, acc!.accountPk, '', 'plugin credential');
+    await setAccountPluginProvider(F.db, acc!.accountPk, OLD);
+    await setAccountPluginSlot(F.db, acc!.accountPk, slot);
+    return acc!.accountPk;
+  }
+
+  it('账户 provider 是旧名 → 对齐到清单里的规范名（归一形态相同才改）', async () => {
+    const manifest = await rewriteProviders(['minimax-code', 'minimax-code-global']);
+    const pk = await accountBoundToOld();
+
+    await ensurePluginAccounts(F.db, ID, manifest);
+
+    const row = (await listAccounts(F.db)).find((a) => a.accountPk === pk)!;
+    expect(row.pluginProvider).toBe('minimax-code');
+  });
+
+  it('凭据也一起搬过去 —— 只改账户不改凭据，仍然是取不到', async () => {
+    const manifest = await rewriteProviders(['minimax-code']);
+    const pk = await accountBoundToOld();
+    await setPluginCredential(F.db, {
+      pluginId: ID, provider: OLD, slot: 'default',
+      accessToken: 'tok', refreshToken: 'ref', expiresAt: null, accountId: 'acc', meta: null,
+    });
+
+    await ensurePluginAccounts(F.db, ID, manifest);
+
+    /* 旧名下已清空 */
+    expect(await getPluginCredential(F.db, ID, OLD, 'default')).toBeNull();
+    /* 新名下有完整的一份（refresh 也要跟过去，否则过期后无法续期） */
+    const moved = await getPluginCredential(F.db, ID, 'minimax-code', 'default');
+    expect(moved?.accessToken).toBe('tok');
+    expect(moved?.refreshToken).toBe('ref');
+    expect(moved?.accountId).toBe('acc');
+    /* 账户与凭据现在指向同一个 (provider, slot) */
+    const row = (await listAccounts(F.db)).find((a) => a.accountPk === pk)!;
+    expect(row.pluginProvider).toBe('minimax-code');
+  });
+
+  it('国内/国际两个通道不会被互相对齐（归一形态不同）', async () => {
+    const manifest = await rewriteProviders(['minimax-code', 'minimax-code-global']);
+    const globalAcc = await createAccount(F.db, {
+      name: '国际通道', providerType: `plugin:${ID}`, openaiBaseUrl: 'https://x.invalid',
+    });
+    await setAccountPluginProvider(F.db, globalAcc!.accountPk, 'minimax-code-global');
+    await setAccountPluginSlot(F.db, globalAcc!.accountPk, 'default');
+
+    await ensurePluginAccounts(F.db, ID, manifest);
+
+    const row = (await listAccounts(F.db)).find((a) => a.accountPk === globalAcc!.accountPk)!;
+    expect(row.pluginProvider).toBe('minimax-code-global');
+  });
+
+  it('名字根本不在清单里 → 不动（可能是插件换了 provider 列表，静默改写会抹掉配置）', async () => {
+    const manifest = await rewriteProviders(['minimax-code']);
+    const pk = await accountBoundToOld();
+    await setAccountPluginProvider(F.db, pk, 'totally-unrelated');
+
+    await ensurePluginAccounts(F.db, ID, manifest);
+
+    const row = (await listAccounts(F.db)).find((a) => a.accountPk === pk)!;
+    expect(row.pluginProvider).toBe('totally-unrelated');
   });
 });
