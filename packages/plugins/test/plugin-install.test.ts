@@ -171,6 +171,63 @@ export const _private = () => ({});
     expect(facts.providers).toEqual(['literal-provider']);
     expect(facts.warnings.join()).toContain('providerId');
   });
+
+  /**
+   * ── D-48：`export async function` 必须认（这是社区包的主流写法）──
+   *
+   * 旧正则 `export\s+(?:const|let|var|function|class)` 漏了 `async`，
+   * 于是 catpaw / loomy 这类包扫出零导出，市场端点以
+   * `marketplace_incompatible` 拒装 —— 而报错说"包不满足契约"，
+   * 与真因（扫描器少认一个关键字）毫无关系。
+   *
+   * 更值得钉住的是**两侧口径必须一致**：加载器走 `Object.keys(mod)`，
+   * 从不看源码正则，所以同一份文件手工放进目录能跑、市场装不了。
+   * 因此这里的断言不止"扫到了名字"，还要断言它给出的 provider
+   * 与加载器拼出的驼峰能对上（`catpaw` ↔ `CatPawAuthPlugin`）。
+   */
+  it('`export async function XxxAuthPlugin` 能被认出（社区包主流写法）', () => {
+    const facts = scanPluginSource(`
+      const ID = 'catpaw';
+      export async function CatPawAuthPlugin({ client } = {}) {
+        return { auth: { provider: ID } };
+      }
+    `);
+    expect(facts.exportedNames).toContain('CatPawAuthPlugin');
+    /** 字面量消歧：CatPaw 的连字符位置只能靠源码里的 ID 决定 */
+    expect(facts.providers).toEqual(['catpaw']);
+  });
+
+  it('`export default async function` / 生成器 / `export async const` 都不漏', () => {
+    /**
+     * 四种写法各自独立断言，不合并成一个源码块 —— 合并后一旦哪条正则回退，
+     * 失败信息只会说"期望包含四个名字"，定位不到是哪一支坏了。
+     */
+    expect(scanPluginSource('export default async function FooAuthPlugin() {}').exportedNames)
+      .toContain('FooAuthPlugin');
+    expect(scanPluginSource('export async function* GenAuthPlugin() {}').exportedNames)
+      .toContain('GenAuthPlugin');
+    expect(scanPluginSource('export function* BarAuthPlugin() {}').exportedNames)
+      .toContain('BarAuthPlugin');
+    expect(scanPluginSource('export default function BazAuthPlugin() {}').exportedNames)
+      .toContain('BazAuthPlugin');
+  });
+
+  /**
+   * 反向守：放宽 `async` 不能把非导出语句也当成导出。
+   *
+   * `async function foo()`（无 export）与 `await import('./x.mjs')` 里的
+   * `import` 都不该产生导出名 —— 前者会让 providers 里凭空多一个候选，
+   * 后者更糟：`scanRelativeRefs` 会把那个文件拉进依赖闭包。
+   */
+  it('放宽 async 后不误吞非导出的普通函数', () => {
+    const facts = scanPluginSource(`
+      async function NotExported() {}
+      const x = await import('./dep.mjs');
+      export const RealAuthPlugin = () => ({});
+    `);
+    expect(facts.exportedNames).toEqual(['RealAuthPlugin']);
+    expect(facts.providers).toEqual(['real']);
+  });
 });
 
 describe('C. 出站域名提取的边界', () => {

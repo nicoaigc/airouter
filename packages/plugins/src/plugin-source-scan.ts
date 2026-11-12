@@ -263,7 +263,26 @@ export function scanPluginSource(source: string): PluginSourceFacts {
 
   /* ── 导出名 ── */
   const exportedNames: string[] = [];
-  const exportRe = /^\s*export\s+(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/gm;
+  /**
+   * ── `async` / 生成器星号必须一起认（D-48）──
+   *
+   * 原来的正则只写 `export\s+(?:const|let|var|function|class)`，于是
+   * `export async function CatPawAuthPlugin(...)` **一个导出都扫不到** ——
+   * 而 catpaw / loomy 等一批社区包正是这么写的。后果不是"名字难看"：
+   * 市场端点扫出 `providers: []`，直接以 `marketplace_incompatible`
+   * （"这个包不满足 AIRouter 的运行时契约"）拒绝安装，而那句话把人
+   * 引向"包不兼容"，与真因「扫描器少认一个关键字」毫无关系。
+   *
+   * 更隐蔽的是：加载器侧（`pickPluginExports`）根本不看源码正则，
+   * 它拿 `Object.keys(mod)`，所以这些包**手工放进目录是能跑的**。
+   * 两边判断口径不一致，表现成"同样的文件，手工装行、市场装不行"。
+   *
+   * `function\*` 与 `function` 都要：`export function* gen()` 合法且存在。
+   * `default` 不在字母表里是有意的 —— 那由 `export default` 单独处理，
+   * 而 `export default function Foo` 也应当被这条正则认到名字。
+   */
+  const exportRe =
+    /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:const|let|var|function\*?|class)\s+([A-Za-z_$][\w$]*)/gm;
   for (const m of source.matchAll(exportRe)) {
     if (m[1] && !m[1].startsWith('_')) exportedNames.push(m[1]);
   }
