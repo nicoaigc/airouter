@@ -89,6 +89,27 @@ export interface RuntimePluginInstance {
      */
     loader?: (getAuth: () => Promise<RuntimeAuth | undefined>) =>
       Promise<{ baseURL?: string; fetch?: RuntimeFetch }>;
+    /**
+     * 查这个账号的额度（D-46）。
+     *
+     * 返回形状由插件决定（magpie 约定 `{ plan?, balance?, windows[], error?, signIn? }`），
+     * 这里只声明"有这么一个钩子"，**不约束内部结构** ——
+     * 三家插件的额度表达完全不同（积分 / 钱包 / 套餐窗口），
+     * 强行统一成一种类型只会逼着调用方做有损映射。
+     *
+     * 是**只读**的：不改凭据、不改状态。少数插件会在里面顺带补签
+     * （autoclaw 的 `signinOnUsage`，默认关），所以这里仍要如实说明
+     * "查额度可能触发一次签到"的可能，不能承诺它绝对无副作用。
+     */
+    usage?: (getAuth: () => Promise<RuntimeAuth | undefined>) => Promise<Record<string, unknown>>;
+    /**
+     * 每日签到（D-46）。
+     *
+     * magpie 契约：返回 `{ outcome, credit?, streak?, message? }`，
+     * `outcome` ∈ `claimed` / `already` / `ineligible` / `failed`。
+     * 抛异常被宿主当作 `failed` 并退避重试。
+     */
+    checkin?: (getAuth: () => Promise<RuntimeAuth | undefined>) => Promise<Record<string, unknown>>;
   };
 }
 

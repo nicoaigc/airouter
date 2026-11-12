@@ -31,8 +31,10 @@ import {
   updateAccount,
   type Database,
 } from '@airouter/storage';
-import { pluginProviderType, type RuntimePluginRegistry } from '@airouter/plugins';
+import { pluginProviderType, runPluginAccountAction, type LoadedRuntimePlugin, type RuntimePluginRegistry } from '@airouter/plugins';
 import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
+import { credentialStoreOf } from './plugin-bridge';
+import { pluginSlotContext } from './plugin-slot-context';
 import { traceIdFor } from './trace';
 import type { PluginHotLoader } from './plugin-hot-load';
 
@@ -113,9 +115,70 @@ export function registerPluginAccountRoutes(
     };
   }
 
+  /**
+   * 账号级动作（查额度 / 签到）的前置检查。
+   *
+   * ── 四道检查各自对应一种"查不到"的原因 ──
+   * 它们的下一步动作完全不同，所以必须分开报，不能合成一句"操作失败"：
+   *
+   * | 原因 | 状态码 | 使用者该做什么 |
+   * |---|---|---|
+   * | 账号不存在 | 404 | 刷新列表（可能已被别处删掉） |
+   * | 插件代码没加载 | 409 | 去插件页启用（D-38 会就地加载） |
+   * | 账号没绑 provider | 409 | 这个账号没有通道，查不了额度 |
+   */
+  async function accountActionContext(
+    pluginId: string,
+    accountPk: string,
+  ): Promise<
+    | {
+        ok: true;
+        plugin: LoadedRuntimePlugin;
+        pluginId: string;
+        accountPk: string;
+        provider: string;
+        slot: string;
+      }
+    | { ok: false; status: number; code: string; message: string; details?: Record<string, unknown> }
+  > {
+    const view = (await views(pluginId)).find((v) => v.accountPk === accountPk);
+    if (!view) {
+      return {
+        ok: false, status: 404, code: ERROR_CODES.NOT_FOUND,
+        message: 'plugin account not found',
+      };
+    }
+    if (!view.provider) {
+      return {
+        ok: false, status: 409, code: ERROR_CODES.INVALID_REQUEST,
+        message:
+          'this account has no provider bound, so there is no channel to ask for usage; '
+          + 'delete it and create one with a channel selected',
+        details: { reason: 'no_provider_bound' },
+      };
+    }
+    const entry = opts.runtimeRegistry?.get(pluginId) ?? null;
+    if (!entry?.plugin) {
+      return {
+        ok: false, status: 409, code: ERROR_CODES.INVALID_REQUEST,
+        message: entry
+          ? `plugin "${pluginId}" is installed but its code is not loaded; enable it first`
+          : `plugin "${pluginId}" is not registered`,
+        details: { reason: 'plugin_not_loaded', loadError: entry?.error ?? null },
+      };
+    }
+    return {
+      ok: true,
+      plugin: entry.plugin,
+      pluginId,
+      accountPk,
+      provider: view.provider,
+      slot: view.slot,
+    };
+  }
+
   /** 组装视图：账户与凭据按 (provider, slot) 对齐，不按数组下标 */
-  async function views(pluginId: string): Promise<PluginAccountView[]> {
-    const providerType = pluginProviderType(pluginId);
+  async function views(pluginId: string): Promise<PluginAccountView[]> {    const providerType = pluginProviderType(pluginId);
     const rows = (await listAccounts(db)).filter((a) => a.providerType === providerType);
     const creds = await listPluginCredentials(db, pluginId);
     return rows.map((a) => {
@@ -285,6 +348,108 @@ export function registerPluginAccountRoutes(
 
       const status = hasStatus ? (rawStatus as string) : view.status;
       return { ...view, ...(name !== undefined ? { name } : {}), status };
+    })
+  );
+
+  /**
+   * 查这个账号的额度（D-46）。
+   *
+   * ── 为什么按账号而不是按插件 ──
+   * 额度属于**账号**（一个订阅号的余额），不是插件的属性。
+   * 同一插件的两个账号各有一份余额，混在一起会让"我还剩多少"没有答案。
+   *
+   * ── 为什么是 GET 而不是 POST ──
+   * 只读。但它会 `await` 插件发一次上游请求（可能几秒），
+   * 所以前端要当"需要时间的读"处理，不能用它做轮询。
+   *
+   * ── 副作用的口径要诚实 ──
+   * 少数插件在 `usage` 里顺带补签（autoclaw 的 `signinOnUsage`，默认关）。
+   * 这一点写在响应注释里，不假装它绝对无副作用。
+   */
+  app.get<{ Params: { id: string; accountPk: string } }>(
+    `${P}/plugins/:id/accounts/:accountPk/usage`,
+    (req, reply) => guard(req, reply, async () => {
+      const prepared = await accountActionContext(req.params.id, req.params.accountPk);
+      if (!prepared.ok) {
+        return reply.code(prepared.status).send(errorBody(
+          prepared.code, prepared.message, traceIdFor(req), prepared.details,
+        ));
+      }
+      const { plugin, accountPk: _pk, slot, provider, pluginId } = prepared;
+
+      const r = await pluginSlotContext.run(slot, () => runPluginAccountAction(
+        {
+          plugin,
+          pluginId,
+          provider,
+          store: credentialStoreOf(db, slot),
+        },
+        'usage',
+      ));
+
+      return {
+        pluginId,
+        accountPk: prepared.accountPk,
+        provider,
+        slot,
+        ok: r.ok,
+        kind: r.kind,
+        /** 插件原始返回，**不含 token**（插件只回额度摘要） */
+        data: r.data,
+        message: r.message,
+        latencyMs: r.latencyMs,
+        refreshed: r.refreshed,
+      };
+    })
+  );
+
+  /**
+   * 手动签到这个账号（D-46）。
+   *
+   * ── 为什么必须 POST ──
+   * 它会**改上游状态**（领取当日积分）。GET 会被浏览器预取、链接预览、
+   * 甚至"刷新页面"意外触发，而签到一天只有一次 —— 误触发一次就没了。
+   *
+   * ── 为什么不做自动重试 ──
+   * 失败可能发生在"上游已受理、响应丢了"之后。重试会得到"今日已领"，
+   * 而使用者看到的是"签到失败"—— 比不重试更糟。这里只做一次，
+   * 结果原样回报，由使用者决定要不要再点。
+   */
+  app.post<{ Params: { id: string; accountPk: string } }>(
+    `${P}/plugins/:id/accounts/:accountPk/checkin`,
+    (req, reply) => guard(req, reply, async () => {
+      const prepared = await accountActionContext(req.params.id, req.params.accountPk);
+      if (!prepared.ok) {
+        return reply.code(prepared.status).send(errorBody(
+          prepared.code, prepared.message, traceIdFor(req), prepared.details,
+        ));
+      }
+      const { plugin, slot, provider, pluginId } = prepared;
+
+      const r = await pluginSlotContext.run(slot, () => runPluginAccountAction(
+        { plugin, pluginId, provider, store: credentialStoreOf(db, slot) },
+        'checkin',
+      ));
+
+      /**
+       * `outcome` 是 magpie 的契约字段。插件可能放在 `data.outcome`，
+       * 也可能因为 threw 而没有 —— 用 `kind` 兜一层，让前端只需读一个字段。
+       */
+      const outcome = typeof r.data?.outcome === 'string' ? r.data.outcome : null;
+
+      return {
+        pluginId,
+        accountPk: prepared.accountPk,
+        provider,
+        slot,
+        ok: r.ok,
+        kind: r.kind,
+        outcome,
+        data: r.data,
+        message: r.message,
+        latencyMs: r.latencyMs,
+        refreshed: r.refreshed,
+      };
     })
   );
 

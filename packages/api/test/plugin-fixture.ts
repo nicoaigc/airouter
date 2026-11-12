@@ -95,6 +95,18 @@ export const DemoAuthPlugin = async ({ client }, options) => ({
         },
       },
     ],
+    // 续期（D-46 的测试需要它）。真实插件都有这个钩子（三家都有）；
+    // 没有它时"快过期"这条路径只能测出 refresh_failed，
+    // 测不到"续期成功并落库"。返回固定的新 access，让断言能区分换没换。
+    async refresh(auth) {
+      if (auth?.type !== 'oauth' || !auth.refresh) return undefined;
+      return {
+        ...auth,
+        access: 'access-token-renewed',
+        refresh: 'refresh-token-renewed',
+        expires: Date.now() + 3_600_000,
+      };
+    },
     async loader(getAuth) {
       const auth = await getAuth();
       // 关键：只认 type==='oauth'，否则返回空（AutoClaw 就是这样）
@@ -107,6 +119,31 @@ export const DemoAuthPlugin = async ({ client }, options) => ({
           });
         },
       };
+    },
+    // 额度查询（D-46）。刻意复刻两家插件的两个关键行为：
+    //  1. 未登录时不 throw，返回 { error }（minimax 就是这样）
+    //  2. windows 是结构化数组，调用方不该解析字符串
+    async usage(getAuth) {
+      const auth = await getAuth();
+      if (auth?.type !== 'oauth' || !auth.access) return { error: 'not signed in' };
+      return {
+        plan: 'Demo Free',
+        balance: { remaining: 1234, total: 5000 },
+        windows: [
+          { name: '每日赠送', used: 10, total: 100, resetAt: '2026-11-13T00:00:00.000Z' },
+        ],
+        user: auth.accountId ?? 'demo-user',
+      };
+    },
+    // 签到（D-46）。契约：{ outcome, credit?, streak? }。
+    // 用"同一天第二次返回 already"的语义，让测试能验证
+    // 我们没有把 already 误写成 claimed（那会让使用者以为白领了一次）。
+    async checkin(getAuth) {
+      const auth = await getAuth();
+      if (auth?.type !== 'oauth' || !auth.access) {
+        throw new Error('未登录'); // autoclaw 就是这样 throw 的
+      }
+      return { outcome: 'claimed', credit: 100, streak: 3 };
     },
   },
 });

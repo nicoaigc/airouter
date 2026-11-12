@@ -1143,3 +1143,138 @@ if (usePluginModels && pluginIds.length === 0) {
 - 普通供应商账户仍走 `/v1/models`（断言 calledUrl），不被顺手改坏。
 - 变异验证：把 `isPluginAccount` 恒置 false → 7 条变红，且失败用例耗时 5 s
   （正是真的发出了 HTTP 请求），坐实了原故障形态。
+
+---
+
+## 19. 账号级动作：查额度与签到（D-46）
+
+### 19.1 三个插件都会，网关一个都没接
+
+```text
+plugins/runtime/minimax/index.mjs:1158   async usage(getAuth)
+plugins/runtime/minimax/index.mjs:1204   async checkin(getAuth)
+plugins/runtime/autoclaw/index.mjs:1473  async usage(getAuth)
+plugins/runtime/autoclaw/index.mjs:1582  async checkin(getAuth)
+plugins/runtime/workbuddy/index.mjs:4170 async usage(getAuth)
+plugins/runtime/workbuddy/index.mjs:3934 async checkin(getAuth)
+```
+
+而 `packages/` 下搜 `checkin` —— **零命中**。插件作者把钩子准备好了，
+宿主没有调用。这与 D-45（模型目录）是同一类缺口：能力在，入口不在。
+
+### 19.2 为什么先做额度、且只做手动签到
+
+| 动作 | 状态副作用 | 需要调度器 | 风险 |
+|---|---|---|---|
+| `usage` | 只读（少数插件顺带补签，默认关） | ✗ | 无 |
+| `checkin` 手动 | 改上游状态（领当日积分） | ✗ | 低（等同 magpie 的 "Check in now"） |
+| `checkin` 定时 | 同上，且无人值守 | ✓ | 中 |
+
+第三行是分界线。项目此前**没有任何后台定时任务** ——
+`catalog-routes.ts` 里唯一相关的一句是注释："需要定时就用系统 cron 调这个端点"。
+加一个调度器要同时解决：多实例重复执行、失败重试、进程重启后补跑。
+而更实际的顾虑是 token 轮换：autoclaw 源码自己写着
+
+> 不为签到去花 refresh token（一次换一次，每次消耗都多一分
+> 「轮换后写回失败 → 次日静默毁号」的风险）
+
+无人值守地跑，这个风险比手点一次高一个数量级。所以 D-46 只做到手动。
+
+### 19.3 凭据怎么传
+
+与投递同一套，但**不复用** `preparePluginDispatch` —— 那个会顺带
+`prepareRuntimeDispatcher` 造 fetch，而查额度不需要 fetch：
+
+```ts
+const cred = await store.get(pluginId, provider);       // 按 (plugin, provider, slot)
+let auth = toRuntimeAuth(cred);                          // type 必须是 'oauth'
+if (expires - now() < 60_000) {
+  auth = await refreshRuntimeAuth(...);
+  await store.save(...);                                 // ← 先落库，再调钩子
+}
+raw = await hook.call(instance.auth, async () => auth);
+```
+
+`store` 由 `credentialStoreOf(db, slot)` 在**工厂处**绑死 slot（D-37），
+所以调用点不需要知道槽位这个概念。整个调用还包在
+`pluginSlotContext.run(slot, ...)` 里，让插件内部的 `client.auth.set`
+回写落到同一个槽位。
+
+### 19.4 五种失败必须分开报
+
+修复前它们是同一种东西（"查不到"）。分开之后下一步动作完全不同：
+
+| kind | 含义 | 下一步 |
+|---|---|---|
+| `unsupported` | 插件没实现该钩子 | 换别的方式看，或接受这个插件不支持 |
+| `not_logged_in` | 没有凭据 / 不是 oauth | 去登录 |
+| `refresh_failed` | 过期且续不上 | 重新登录（拿过期 token 撞上游只会 401 → 熔断冻结一小时） |
+| `plugin_not_loaded` | 代码没进进程（409） | 去插件页启用 |
+| `hook_failed` | 钩子 throw 或返回 `{error}` | 看插件原文（原样保留，不改成"操作失败"） |
+
+`hook_failed` 的 message **只取 `message` 字段并截断 300 字**：
+上游 401 的响应体常回显 token 片段，整个错误对象序列化出去就泄漏了。
+
+### 19.5 签到必须 POST，且不自动重试
+
+**必须 POST**：它会改上游状态且一天一次。GET 会被浏览器预取、
+链接预览、刷新页面意外触发 —— 误触发一次就没了。测试里有一条
+`GET .../checkin → 404` 守着这条。
+
+**不自动重试**：失败可能发生在"上游已受理、响应丢了"之后。
+重试会得到"今日已签"，而使用者看到的是"签到失败"—— 比不重试更糟。
+点一次，看结果，由人决定要不要再点。
+
+### 19.6 `outcome` 不能预先假定值域（本轮踩的坑）
+
+我最初按 magpie 文档写了映射：`claimed` / `already` / `ineligible` / `failed`。
+真机一跑，autoclaw 返回的是：
+
+```json
+{ "ok": true, "outcome": "done", "data": { "outcome": "done", "credit": 200 } }
+```
+
+`done` 落进 fallback 变成泛泛的"已签到"，但两者是不同的事：
+
+| outcome | 含义 | credit 是什么 |
+|---|---|---|
+| `claimed` | 刚刚领到 | **本次**所得 |
+| `done` | 今天早就签过 | 当日已得，**不是**本次 |
+| `inactive` | 当天还没开始 | — |
+| `ineligible` | 这个账号不参与 | — |
+| `failed` | 失败 | — |
+
+把 `done` 说成 `claimed` 会让使用者以为积分又到账一次。所以：
+**服务端原样回报 `outcome`，不做归一化**（归一化会让前端失去区分能力），
+由前端按实测值域给文案。这条现在有测试钉住。
+
+### 19.7 额度渲染：认识就画好，不认识就原样列
+
+三家额度模型完全不同：
+
+```text
+minimax   { plan, until, balance, windows: [{name, used, total}] }
+autoclaw  { balance: "6,337 积分", windows: [
+            {name:"每日签到", display:"今日已签 ✓ +200", aside:true},
+            {name:"积分余额", balance:6337, unit:"积分"},
+            {name:"活动积分", display:"剩 5,000（每周限时激励）…", aside:true} ] }
+```
+
+套统一类型只能做有损映射，而丢掉的恰是细节（比如"今日已签 ✓"这一行）。
+所以：认识 `plan` / `balance` / `windows` / `user` 就画得好，
+其余顶层字段原样列 key-value；窗口有 `used`/`total` 画进度条，
+没有就把 `display` 或 `balance + unit` 直接显示。**任何插件都能显示，
+哪怕我们没见过它。**
+
+`aside: true` 的窗口（签到状态、活动积分）用弱化色 —— 它们是附属信息，
+不该抢配额条的注意力。
+
+### 19.8 验证
+
+- 凭据真传进钩子：两个账号各拿各的（`user` 字段来自 `auth.accountId`，串号会暴露）。
+- 续期：剩余寿命 < 60s 时触发，新 token **已落库**（断言库里变成了 `access-token-renewed`）。
+- 整个响应体序列化后**不含** access/refresh token。
+- 五种失败各自可区分；`GET /checkin` → 404。
+- 真机：autoclaw 余额 **6,337 积分**、今日已签 ✓ +200、活动积分剩 5,000；
+  签到返回 `outcome=done`；签完重查额度数据一致。
+- 变异验证：把 `getAuth` 改成返回 `undefined` → 3 条变红。

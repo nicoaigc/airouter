@@ -16,7 +16,7 @@
 import { onMounted, ref, computed, nextTick } from 'vue';
 import {
   api, ApiError,
-  type PluginAccountView, type PluginSummary,
+  type PluginAccountView, type PluginSummary, type PluginAccountActionResult,
 } from '../api/client';
 import AppButton from './AppButton.vue';
 import PluginLoginDrawer from './PluginLoginDrawer.vue';
@@ -42,6 +42,18 @@ const loginTarget = ref<PluginAccountView | null>(null);
  */
 const editingPk = ref<string | null>(null);
 const editingName = ref('');
+
+/**
+ * 额度 / 签到的结果，按 accountPk 缓存（D-46）。
+ *
+ * ── 为什么不自动加载 ──
+ * 查额度会真的发一次上游请求（可能几秒）。打开抽屉就替每个账号查一遍，
+ * 既慢又白烧请求 —— 而多数时候使用者并不看额度。
+ * 所以是显式点击，结果留在这一份缓存里，直到他刷新或再点一次。
+ */
+const usageByPk = ref<Record<string, PluginAccountActionResult>>({});
+/** 正在查/正在签的账号（同一时刻只允许一个动作在飞） */
+const actingPk = ref<string | null>(null);
 
 const providers = computed(() => props.plugin.providers ?? []);
 
@@ -181,7 +193,177 @@ async function saveName(a: PluginAccountView): Promise<void> {
   }
 }
 
-async function logout(a: PluginAccountView): Promise<void> {  const ok = await confirm({
+/**
+ * 查额度。
+ *
+ * ── 为什么失败也要把结果留下 ──
+ * 失败原因本身是信息（"这个插件没有额度查询""凭据过期了""没登录"），
+ * 弹个 toast 就消失等于让使用者什么都记不住。所以 `ok=false` 也存下来，
+ * 在账号行下方原地显示。
+ */
+async function loadUsage(a: PluginAccountView): Promise<void> {
+  actingPk.value = a.accountPk;
+  error.value = null;
+  try {
+    const r = await api.pluginAccountUsage(props.plugin.id, a.accountPk);
+    usageByPk.value = { ...usageByPk.value, [a.accountPk]: r };
+    if (!r.ok) error.value = r.message ?? '查额度失败';
+  } catch (e) {
+    error.value = errText(e);
+  } finally {
+    actingPk.value = null;
+  }
+}
+
+/**
+ * 手动签到。
+ *
+ * ── 签完必须重查额度 ──
+ * 签到会改余额与签到状态，不重查的话界面上那个数字就是过期快照 ——
+ * 而"我刚签了但余额没变"正是最容易被当成 bug 的现象。
+ *
+ * ── 不做自动重试 ──
+ * 失败可能发生在"上游已受理、响应丢了"之后。重试会得到"今日已领"，
+ * 让使用者以为签到失败。点一次，看结果。
+ */
+async function doCheckin(a: PluginAccountView): Promise<void> {
+  actingPk.value = a.accountPk;
+  error.value = null;
+  try {
+    const r = await api.pluginAccountCheckin(props.plugin.id, a.accountPk);
+    /**
+     * ── 文案必须覆盖真实插件给出的全部 outcome ──
+     * 我最初只写了 claimed / already / ineligible / failed，而真机
+     * autoclaw 返回的是 `done`（今日已签）—— 落进 fallback 变成泛泛的
+     * "已签到"，但 `done` 与 `claimed` 是两件事：
+     * 前者是"今天早就签过了，这次什么都没发生"，后者是"刚刚领到了"。
+     * 把前者说成后者会让使用者以为积分到账了。
+     *
+     * 实测值域（autoclaw + minimax）：
+     *   claimed   刚刚领到（credit 是本次所得）
+     *   done      今天已经签过（credit 是当日已得，不是本次）
+     *   inactive  当天还没开始 / 活动未开放
+     *   ineligible 这个账号不参与签到
+     *   failed    失败
+     */
+    const said: Record<string, string> = {
+      claimed: '签到成功',
+      done: '今天已经签过了',
+      inactive: '现在还不能签（活动未开始）',
+      ineligible: '这个账号不参与签到',
+      failed: '签到失败',
+    };
+    const label = r.ok ? (said[r.outcome ?? ''] ?? '已签到') : (r.message ?? '签到失败');
+    /* `done` 也带 credit，但那不是本次所得 —— 不能说"签到成功" */
+    toast(label, r.ok && r.outcome !== 'failed' ? 'ok' : 'bad');
+    if (!r.ok) error.value = r.message ?? '签到失败';
+    /* 签到后刷新额度：余额与签到状态都变了 */
+    await loadUsage(a);
+  } catch (e) {
+    error.value = errText(e);
+  } finally {
+    actingPk.value = null;
+  }
+}
+
+/**
+ * 把插件返回的额度渲染成若干行 key-value。
+ *
+ * ── 为什么是"尽量识别"而不是强类型 ──
+ * 三家插件形状完全不同：minimax 给 `plan` / `balance` / `windows`，
+ * autoclaw 给总余额 + 命名钱包，workbuddy 给免费窗口与企业额度。
+ * 套统一结构只能做有损映射，丢掉的恰好是细节。
+ * 所以：认识 `plan` / `balance` / `windows` / `user` 就画得好看，
+ * 其余字段原样列出 —— 任何插件都能显示，哪怕我们没见过它。
+ */
+const KNOWN_KEYS = new Set(['plan', 'balance', 'windows', 'user', 'error', 'signIn', 'until']);
+
+function usageLines(a: PluginAccountView): Array<{ label: string; value: string }> {
+  const r = usageByPk.value[a.accountPk];
+  if (!r?.ok || !r.data) return [];
+  const d = r.data;
+  const out: Array<{ label: string; value: string }> = [];
+  if (typeof d.plan === 'string') out.push({ label: '套餐', value: d.plan });
+  if (typeof d.until === 'string') out.push({ label: '有效期至', value: d.until.slice(0, 19).replace('T', ' ') });
+  if (typeof d.user === 'string') out.push({ label: '账号', value: d.user });
+
+  const b = d.balance;
+  if (b && typeof b === 'object') {
+    const bb = b as Record<string, unknown>;
+    const rem = bb.remaining ?? bb.balance;
+    const tot = bb.total;
+    if (rem !== undefined) {
+      out.push({
+        label: '余额',
+        value: tot !== undefined ? `${String(rem)} / ${String(tot)}` : String(rem),
+      });
+    }
+  } else if (b !== undefined && b !== null) {
+    out.push({ label: '余额', value: String(b) });
+  }
+
+  /* 不认识的顶层字段原样列出（数组/对象用 JSON，至少不会显示 [object Object]） */
+  for (const [k, v] of Object.entries(d)) {
+    if (KNOWN_KEYS.has(k) || k === 'windows') continue;
+    if (v === null || v === undefined) continue;
+    out.push({
+      label: k,
+      value: typeof v === 'object' ? JSON.stringify(v).slice(0, 120) : String(v),
+    });
+  }
+  return out;
+}
+
+/**
+ * 额度窗口（配额进度条）。
+ *
+ * ── 为什么三种形态都要认 ──
+ * 真实插件给出的窗口不止"已用/总量"一种。autoclaw 实测返回：
+ *   { name: "每日签到", display: "今日已签 ✓ +200", aside: true }
+ *   { name: "积分余额", balance: 6337, unit: "积分" }
+ *   { name: "活动积分", display: "剩 5,000（每周限时激励）…", aside: true }
+ * 只按 used/total 画条会把 `display` 与 `balance` 全丢掉 ——
+ * 而"今日已签 ✓"正是使用者最想看到的那一行。
+ * 所以：有 used/total 就画条；没有就把 display 或 balance+unit 原样显示。
+ */
+function usageWindows(a: PluginAccountView): Array<{
+  name: string;
+  used: number | null;
+  total: number | null;
+  text: string | null;
+  aside: boolean;
+}> {
+  const r = usageByPk.value[a.accountPk];
+  const w = r?.data?.windows;
+  if (!Array.isArray(w)) return [];
+  return w.map((x, i) => {
+    const o = (x ?? {}) as Record<string, unknown>;
+    const used = typeof o.used === 'number' ? o.used : null;
+    const total = typeof o.total === 'number' ? o.total : null;
+    const display = typeof o.display === 'string' ? o.display : null;
+    const bal = o.balance;
+    const text = display
+      ?? (bal !== undefined
+        ? `${typeof bal === 'number' ? bal.toLocaleString() : String(bal)} ${String(o.unit ?? '')}`.trim()
+        : null);
+    return {
+      name: String(o.name ?? o.label ?? `窗口 ${i + 1}`),
+      used,
+      total,
+      text: used !== null && total !== null ? null : text,
+      aside: o.aside === true,
+    };
+  });
+}
+
+/** 进度百分比。`used` 可能大于 `total`（超额），夹到 100 免得画出格 */
+function pct(used: number | null, total: number | null): number {
+  if (used === null || total === null || total <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((used / total) * 100)));
+}
+
+async function logout(a: PluginAccountView): Promise<void> {
+  const ok = await confirm({
     title: `登出「${a.name}」？`,
     detail: '只清除这个账号的凭据，其它账号不受影响；账户与别名绑定都会保留，重新登录即可恢复。',
     confirmText: '登出',
@@ -314,9 +496,26 @@ function closeLogin(): void {
             -->
             <AppButton
               :variant="a.loggedIn ? 'subtle' : 'primary'"
-              :disabled="busy"
+              :disabled="busy || actingPk === a.accountPk"
               @click="loginTarget = a"
             >{{ a.loggedIn ? '重新登录' : '登录这个账号' }}</AppButton>
+            <!--
+              额度与签到（D-46）：只有已登录才有意义 ——
+              没有凭据时上游什么都查不到。
+            -->
+            <AppButton
+              v-if="a.loggedIn"
+              variant="subtle"
+              :disabled="busy || actingPk === a.accountPk"
+              :loading="actingPk === a.accountPk && !usageByPk[a.accountPk]"
+              @click="loadUsage(a)"
+            >查额度</AppButton>
+            <AppButton
+              v-if="a.loggedIn"
+              variant="subtle"
+              :disabled="busy || actingPk === a.accountPk"
+              @click="doCheckin(a)"
+            >{{ usageByPk[a.accountPk] ? '重新签到' : '签到' }}</AppButton>
             <AppButton variant="subtle" :disabled="busy" @click="toggle(a)">
               {{ a.status === 'active' ? '停用' : '启用' }}
             </AppButton>
@@ -326,6 +525,41 @@ function closeLogin(): void {
               @click="logout(a)"
             >登出</AppButton>
             <AppButton variant="danger" :disabled="busy" @click="remove(a)">删除</AppButton>
+          </div>
+
+          <!--
+            额度结果原地展开，不用弹窗：查完就想顺手点一下签到，
+            弹窗会挡住那个按钮。失败也留在这里 —— 原因本身就是信息。
+          -->
+          <div v-if="usageByPk[a.accountPk]" class="usage">
+            <template v-if="usageByPk[a.accountPk]!.ok">
+              <dl v-if="usageLines(a).length" class="usage__grid">
+                <template v-for="line in usageLines(a)" :key="line.label">
+                  <dt>{{ line.label }}</dt>
+                  <dd>{{ line.value }}</dd>
+                </template>
+              </dl>
+              <div v-for="w in usageWindows(a)" :key="w.name" :class="['usage__win', { 'usage__win--aside': w.aside }]">
+                <div class="usage__win-head">
+                  <span>{{ w.name }}</span>
+                  <span v-if="w.used !== null && w.total !== null" class="mono">
+                    {{ w.used }} / {{ w.total }}
+                  </span>
+                </div>
+                <div v-if="w.used !== null && w.total !== null" class="usage__bar">
+                  <div class="usage__bar-fill" :style="{ width: `${pct(w.used, w.total)}%` }" />
+                </div>
+                <p v-else-if="w.text" class="usage__win-text">{{ w.text }}</p>
+              </div>
+            </template>
+            <p v-else class="usage__err">
+              {{ usageByPk[a.accountPk]!.message ?? '查不到额度' }}
+              <span class="usage__kind mono">{{ usageByPk[a.accountPk]!.kind }}</span>
+            </p>
+            <p class="usage__meta">
+              {{ usageByPk[a.accountPk]!.latencyMs }} ms
+              <template v-if="usageByPk[a.accountPk]!.refreshed"> · 已自动续期凭据</template>
+            </p>
           </div>
         </div>
 
@@ -437,6 +671,33 @@ function closeLogin(): void {
 .acct__name--editable:disabled { cursor: default; opacity: 0.7; }
 .acct__rename { display: flex; align-items: center; gap: var(--s-2); flex: 1; min-width: 0; }
 .acct__rename-input { flex: 1; min-width: 0; }
+/* 额度结果（D-46）：原地展开在账号行内，不弹窗 */
+.usage {
+  margin-top: var(--s-4); padding-top: var(--s-4);
+  border-top: 1px dashed var(--border);
+}
+.usage__grid {
+  display: grid; grid-template-columns: auto 1fr; gap: var(--s-2) var(--s-4);
+  font-size: var(--t-sm);
+}
+.usage__grid dt { color: var(--fg-4); }
+.usage__grid dd { color: var(--fg); word-break: break-all; }
+.usage__win { margin-top: var(--s-3); }
+.usage__win-head {
+  display: flex; justify-content: space-between; gap: var(--s-3);
+  font-size: var(--t-sm); color: var(--fg-3);
+}
+.usage__bar {
+  margin-top: var(--s-2); height: 4px; border-radius: 999px;
+  background: var(--elevated); overflow: hidden;
+}
+.usage__bar-fill { height: 100%; background: var(--neon); border-radius: 999px; }
+/* aside = 附属信息（签到状态、活动积分）：不抢配额条的注意力 */
+.usage__win--aside .usage__win-head { color: var(--fg-4); }
+.usage__win-text { margin-top: var(--s-1); font-size: var(--t-sm); color: var(--fg-3); line-height: 1.6; }
+.usage__err { font-size: var(--t-sm); color: var(--warn); line-height: 1.7; }
+.usage__kind { color: var(--fg-4); }
+.usage__meta { margin-top: var(--s-2); font-size: var(--t-sm); color: var(--fg-4); }
 .acct__meta { color: var(--fg-4); margin: var(--s-2) 0 var(--s-4); word-break: break-all; }
 .acct__ops { display: flex; flex-wrap: wrap; gap: var(--s-2); }
 .tag {

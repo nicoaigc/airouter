@@ -83,6 +83,34 @@ export interface PluginAccountView {
   keyCount: number;
 }
 
+/**
+ * 账号级动作的结果（D-46：查额度 / 签到）。
+ *
+ * ── 为什么 `data` 是 `Record<string, unknown>` 而不是强类型 ──
+ * 三家插件的额度形状完全不同（minimax 是套餐 + 积分窗口、
+ * autoclaw 是总余额 + 命名钱包、workbuddy 是免费窗口 + 企业额度）。
+ * 套一个统一类型只能做有损映射，而**丢掉的那部分恰好是使用者想看的细节**。
+ *
+ * 前端按"能识别就渲染，识别不了就原样展示"处理：
+ * 认识 `plan` / `balance` / `windows` 就画好看的，不认识的插件至少
+ * 能把 key-value 列出来，而不是显示"不支持"。
+ */
+export interface PluginAccountActionResult {
+  pluginId: string;
+  accountPk: string;
+  provider: string;
+  slot: string;
+  ok: boolean;
+  /** `ok` / `unsupported` / `not_logged_in` / `refresh_failed` / `plugin_not_loaded` / `hook_failed` */
+  kind: string;
+  /** 仅签到有：`claimed` / `already` / `ineligible` / `failed` */
+  outcome?: string | null;
+  data: Record<string, unknown> | null;
+  message: string | null;
+  latencyMs: number;
+  refreshed: boolean;
+}
+
 export interface PluginEnableResult {
   pluginId: string;
   /** 代码是否真的在进程里（运行时插件没能就地加载时为 false） */

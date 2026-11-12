@@ -474,11 +474,12 @@ export type {
 
 /** 登录 / 账号类型同样外置：本文件贴着 800 行门禁（D-37） */
 import type {
-  PluginAuthState, LoginSessionView, PluginAccountView, PluginEnableResult,
+  PluginAuthState, LoginSessionView, PluginAccountView, PluginEnableResult, PluginAccountActionResult,
 } from './plugin-auth-types';
 export type {
   PluginAuthMethod, PluginAuthMethodGroup, PluginCredentialSummary,
   PluginAuthState, LoginState, LoginSessionView, PluginAccountView, PluginEnableResult,
+  PluginAccountActionResult,
 } from './plugin-auth-types';
 
 /** 预检结果（REQ-07：这些事实必须让人看过才能提交） */
@@ -728,6 +729,17 @@ export const api = {
     request<{ deleted: boolean; removedBindings: number; credentialsCleared: number }>(
       `/plugins/${encodeURIComponent(id)}/accounts/${encodeURIComponent(accountPk)}`,
       { method: 'DELETE' },
+    ),
+  /** 查额度（D-46）。只读但会等一次上游请求，别拿它轮询 */
+  pluginAccountUsage: (id: string, accountPk: string) =>
+    request<PluginAccountActionResult>(
+      `/plugins/${encodeURIComponent(id)}/accounts/${encodeURIComponent(accountPk)}/usage`,
+    ),
+  /** 手动签到（D-46）。必须 POST（会改上游状态）；失败不自动重试 */
+  pluginAccountCheckin: (id: string, accountPk: string) =>
+    request<PluginAccountActionResult>(
+      `/plugins/${encodeURIComponent(id)}/accounts/${encodeURIComponent(accountPk)}/checkin`,
+      { method: 'POST', body: {} },
     ),
 
   /* 限流策略 */

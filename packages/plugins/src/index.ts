@@ -26,4 +26,5 @@ export * from './runtime';
 export * from './runtime-adapter';
 export * from './runtime-dispatch';
 export * from './runtime-registry';
+export * from './plugin-account-actions';
 export * from './login-session';
