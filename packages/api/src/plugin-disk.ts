@@ -15,7 +15,7 @@
  * 与 D-30 闸门①（`runtime.ts` 的 `isInsideDir`）同款双保险。
  */
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import type { PluginManifest } from '@airouter/contracts';
 import { assertPluginId, validateManifest } from '@airouter/plugins';
 
@@ -216,6 +216,8 @@ export async function writeStaged(
   id: string,
   source: string,
   manifestJson: string,
+  /** 入口之外的同目录依赖（D-38）；name 只允许裸文件名，绝不含路径 */
+  extraFiles: Array<{ name: string; content: string }> = [],
 ): Promise<{ dir: string }> {
   const safe = assertSafePluginDir(root, id);
   if (!safe.ok) throw new Error(`unsafe plugin dir rejected: ${safe.reason}`);
@@ -225,6 +227,20 @@ export async function writeStaged(
   await mkdir(staging, { recursive: true });
   try {
     await writeFile(join(staging, ENTRY_FILENAME), source, 'utf8');
+    /**
+     * 多文件包：与入口、清单一起写进**同一个临时目录**再整体 rename，
+     * 保证不会出现"入口已换、依赖还是旧的"窗口。
+     * 文件名再做一次结构性校验（正则由调用方做过，这里不重复信任）：
+     * `resolve` 之后父目录必须仍等于 staging。
+     */
+    const stagingRoot = resolve(staging);
+    for (const f of extraFiles) {
+      const target = resolve(staging, f.name);
+      if (dirname(target) !== stagingRoot) {
+        throw new Error(`unsafe plugin dependency name rejected: ${f.name}`);
+      }
+      await writeFile(target, f.content, 'utf8');
+    }
     await writeFile(join(staging, MANIFEST_FILENAME), manifestJson, 'utf8');
     /**
      * 目标已存在时 `rename` 在 Windows 上会 EEXIST/EPERM（POSIX 下则静默替换）。

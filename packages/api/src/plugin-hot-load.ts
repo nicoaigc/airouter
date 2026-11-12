@@ -1,0 +1,283 @@
+/**
+ * 插件热加载（D-38）：把「已授权、但代码还没进进程」的插件补加载进来。
+ *
+ * ── 为什么以前只能重启 ──
+ * `loadRuntimePluginsFromDir` 只在 buildApp 时跑一次。安装落盘之后启动集合
+ * 已经用掉，于是新插件在注册表里只有一份 `plugin: null` 的占位条目：
+ * 列表显示「已启用 · 待重启」，登录端点报 `not enabled`，登录方式列表是空的。
+ * 使用者能建账号、能点登录，但永远 404 —— 这三件事其实是同一个根因。
+ *
+ * ── 为什么现在可以就地加载 ──
+ * 旧注释把「新增」和「替换」混为一谈了。Node 确实无法 unloading 已 import 的
+ * ESM，所以**覆盖安装**（同 id 已有 `plugin` 实例）绝不能换代码；但一个从未
+ * 加载过的新 id 只是往 Map 里 `set` 一条新 entry：
+ *   · `findByProvider` 多一个可选项，已有结果不受影响；
+ *   · 在途请求手里握着的 fetch 是旧实例产出的，不会被替换；
+ *   · `get(id)` 从 null 变成实例，是单调变好，不存在旧引用失效。
+ * 因此 `ensureLoaded` 只在 `entry.plugin === null` 时动手，命中即返回。
+ *
+ * ── 安全边界（这三条一条都不能省）──
+ * ① **DB 授权是唯一凭据**：`plugin_registry.enabled=true` 是使用者在启用端点
+ *    勾过 `acknowledgedCode` 之后写下的。没有这一行，任何 GET 都不得把第三方
+ *    代码 import 进进程 —— 否则「打开插件页」就等于执行了磁盘上任意文件。
+ * ② **指纹钉死**：比对 DB `fingerprint` 与磁盘清单 `runtime.sha256` 前 16 位。
+ *    只验 enabled 会放过「授权了 A 版本、磁盘被换成 B 版本」的偷换；
+ *    `loadRuntimePlugin` 内部还会再校验「文件哈希 == 清单 sha256」，两道合起来
+ *    保证执行的就是当初被确认过的那份字节。
+ * ③ **不扩大授权面**：这里不写库、不改 enabled、不建临时信任，只把已授权代码
+ *    补进内存。GET 请求触发加载不产生新的授权，只是兑现既有决定。
+ *
+ * ── 覆盖安装与卸载 ──
+ * 安装 commit 会把 `enabled` 撤成 false，因此覆盖后不会被这里重新加载；
+ * 已卸载的 entry 带 `uninstalledAt`，一律拒绝。两者仍需重启，界面如实显示。
+ */
+import { join } from 'node:path';
+import { addExternalKey } from '@airouter/admin';
+import {
+  loadRuntimePlugin,
+  pluginProviderType,
+  type RuntimeHost,
+  type RuntimePluginRegistry,
+} from '@airouter/plugins';import {
+  DEFAULT_PLUGIN_SLOT,
+  createAccount,
+  listAccounts,
+  listPluginRegistry,
+  setAccountPluginProvider,
+  setAccountPluginSlot,
+  type Database,
+} from '@airouter/storage';
+import type { PluginManifest } from '@airouter/contracts';
+import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
+
+export type HotLoadStatus =
+  | 'already_loaded'
+  | 'loaded'
+  | 'not_authorized'
+  | 'uninstalled'
+  | 'fingerprint_mismatch'
+  | 'stale_code'
+  | 'missing_on_disk'
+  | 'failed';
+
+export interface HotLoadResult {
+  ok: boolean;
+  status: HotLoadStatus;
+  /** 失败时给界面/日志的原因，成功时省略 */
+  reason?: string;
+  /** 本次顺带补齐的供应商账户数（只在真的执行了 import 时可能 > 0） */
+  accountsCreated?: number;
+}
+
+export interface PluginHotLoader {
+  ensureLoaded(pluginId: string): Promise<HotLoadResult>;
+}
+
+/**
+ * 与启动时 `loadRuntimePluginsFromDir` 的 host 参数逐字同形。
+ * `runtime.ts` 那侧把 auth 声明成带索引签名的 `RuntimeAuth`，两处运行时
+ * 形状一致、静态类型不同；只在调用 `loadRuntimePlugin` 的那一行收窄一次。
+ */
+export interface HotLoaderHost {
+  auth: { set: (provider: string, auth: Record<string, unknown>) => Promise<void> };
+}
+
+export interface HotLoaderOptions {
+  db: Database;
+  runtimeRegistry: RuntimePluginRegistry;
+  pluginDir: string;
+  /** 与启动时 `loadRuntimePluginsFromDir` 用的是**同一个** host 实例 */
+  host: HotLoaderHost;
+  log?: {
+    info: (obj: Record<string, unknown>, msg: string) => void;
+    warn: (obj: Record<string, unknown>, msg: string) => void;
+  };
+}
+
+/**
+ * 供应商记录自愈：已授权的插件若**一个账户都没有**，按声明的 provider
+ * 补建 default 槽位账户。
+ *
+ * 「已启用却零账户」是坏状态：候选展开是「账户 + Key」粒度，没有账户就永远
+ * 进不了选路，界面却显示插件 ready。启用端点本来会建账户，但历史数据可能
+ * 因为误删、清库、早期版本升级而缺行 —— 插件加载成功正是补它的时机。
+ *
+ * 只在**零账户**时补，不逐 provider 补齐：使用者在插件页删掉某个账号是合法
+ * 操作，若每刷新一次就把它加回来，等于把删除按钮做成假的。
+ */
+export async function ensurePluginAccounts(
+  db: Database,
+  pluginId: string,
+  manifest: PluginManifest,
+): Promise<number> {
+  const providerType = pluginProviderType(pluginId);
+  const existing = (await listAccounts(db)).filter((a) => a.providerType === providerType);
+  if (existing.length > 0) return 0;
+
+  const providers = manifest.runtime?.providers ?? [];
+  const channels: Array<string | null> = providers.length > 0 ? providers : [null];
+  const firstHost = manifest.permissions.allowedOutboundHosts[0];
+  const baseUrl = firstHost ? `https://${firstHost}` : 'https://runtime-plugin.invalid';
+
+  let created = 0;
+  for (const channel of channels) {
+    const acc = await createAccount(db, {
+      name: `plugin:${pluginId}`,
+      providerType,
+      openaiBaseUrl: baseUrl,
+    });
+    if (!acc) continue;
+    /** 占位 Key 不能省：没有 active Key 的账户进不了选路（D-31 的旧坑） */
+    await addExternalKey(db, acc.accountPk, '', 'plugin credential');
+    if (channel) await setAccountPluginProvider(db, acc.accountPk, channel);
+    await setAccountPluginSlot(db, acc.accountPk, DEFAULT_PLUGIN_SLOT);
+    created += 1;
+  }
+  return created;
+}
+
+export function createPluginHotLoader(opts: HotLoaderOptions): PluginHotLoader {
+  const { db, runtimeRegistry, pluginDir, host, log } = opts;
+  const root = runtimeRootOf(pluginDir);
+  /** 同一 id 的并发请求只 import 一次；成功失败都释放，不留永久闸门 */
+  const inflight = new Map<string, Promise<HotLoadResult>>();
+
+  async function doLoad(pluginId: string): Promise<HotLoadResult> {
+    const entry = runtimeRegistry.get(pluginId);
+    /* 双检：排队等待期间可能已被另一个请求加载好了 */
+    if (entry?.uninstalledAt) {
+      return { ok: false, status: 'uninstalled', reason: 'plugin was uninstalled; restart required' };
+    }
+
+    /* 闸门①：授权源只看 DB，env 不参与 —— 与启动求解的「DB 覆盖 env」同口径 */
+    const row = (await listPluginRegistry(db)).find((r) => r.pluginId === pluginId) ?? null;
+    if (!row || !row.enabled) {
+      return {
+        ok: false,
+        status: 'not_authorized',
+        reason: 'plugin is not enabled; enable it in the plugin list first',
+      };
+    }
+
+    /**
+     * ── 覆盖安装的谎报防线 ──
+     *
+     * 同 id 已有代码实例时，Node 换不掉它。若 DB 里钉的哈希（commit 写的
+     * **新**文件）与内存 entry 的清单（**旧**文件）不同，此时若回
+     * `already_loaded`，启用接口会显示"已生效"，而实际投递仍走旧代码 ——
+     * 这正是 D-34 用四维状态模型要消灭的那种谎报。必须回 `stale_code`。
+     */
+    if (entry?.plugin) {
+      const memorySha = entry.manifest.runtime?.sha256 ?? '';
+      const stale = Boolean(row.fingerprint && memorySha
+        && row.fingerprint !== memorySha.slice(0, 16));
+      if (stale) {
+        return {
+          ok: false,
+          status: 'stale_code',
+          reason: '插件文件已被覆盖，但进程里仍是旧版代码；Node 无法卸下已载入的模块，必须重启服务',
+        };
+      }
+      /**
+       * ── 入口没变但**声明的 provider 变了** ──
+       *
+       * 典型场景：早期版本把 `MiniMaxCode` 切成 `mini-max-code`，修好推断逻辑后
+       * 清单变成 `minimax-code`，而入口文件一个字节都没动。
+       * 此时若回 `already_loaded`，进程里仍是按旧 provider 实例化的对象：
+       * 插件加载"成功"、`/auth` 的 `loaded=true`，但 `methodsOf` 比对
+       * `auth.provider === provider` 失败后返回空数组 —— 界面说"不支持登录"。
+       *
+       * 内存指纹与磁盘不可能不同（上面已排除 stale），所以要**再读一次磁盘清单**
+       * 比对声明。声明变了就是必须重启才能换的一类，如实说出来，
+       * 而不是让使用者对着一个"已加载但不给登录方式"的插件猜。
+       */
+      const memoryProviders = entry.manifest.runtime?.providers ?? [];
+      const diskNow = await readValidatedManifest(root, pluginId);
+      if (diskNow.ok) {
+        const diskProviders = diskNow.manifest.runtime?.providers ?? [];
+        const sameProviders = memoryProviders.length === diskProviders.length
+          && [...memoryProviders].sort().every((p, i) => p === [...diskProviders].sort()[i]);
+        if (!sameProviders) {
+          return {
+            ok: false,
+            status: 'stale_code',
+            reason: `清单声明的 provider 已改为 ${diskProviders.join(', ') || '（空）'}，`
+              + `但进程里仍是按 ${memoryProviders.join(', ') || '（空）'} 实例化的旧对象；`
+              + 'provider 决定登录方式与选路通道，Node 无法卸下已载入的模块，必须重启服务',
+          };
+        }
+      }
+      return { ok: true, status: 'already_loaded' };
+    }
+
+    /* 闸门②：磁盘清单必须存在且合法（这里已含路径穿越校验） */
+    const disk = await readValidatedManifest(root, pluginId);
+    if (!disk.ok) {
+      return { ok: false, status: 'missing_on_disk', reason: disk.reason };
+    }
+    const pinned = disk.manifest.runtime?.sha256 ?? '';
+    if (!row.fingerprint || !pinned || row.fingerprint !== pinned.slice(0, 16)) {
+      log?.warn(
+        { pluginId, dbFingerprint: row.fingerprint, diskFingerprint: pinned.slice(0, 16) },
+        '[plugins] hot load refused: code fingerprint differs from the authorized one',
+      );
+      return {
+        ok: false,
+        status: 'fingerprint_mismatch',
+        reason: '磁盘上的代码与授权时钉下的哈希不一致；请重新启用或覆盖安装后再试',
+      };
+    }
+
+    const result = await loadRuntimePlugin({
+      dir: join(root, pluginId),
+      manifest: disk.manifest,
+      host: host as RuntimeHost,
+      /** DB 的 enabled=true 即闸门③的知情同意凭据，不是绕过 */
+      acknowledgedCode: true,
+    });
+
+    const providers = [...(disk.manifest.runtime?.providers ?? [])];
+    if (!result.ok) {
+      const reason = `${result.reason}${result.detail ? `: ${result.detail}` : ''}`;
+      runtimeRegistry.set({
+        id: pluginId,
+        manifest: disk.manifest,
+        plugin: null,
+        error: reason,
+        providers,
+        loadOutcome: 'failed',
+        ...(entry?.uninstalledAt ? { uninstalledAt: entry.uninstalledAt } : {}),
+      });
+      return { ok: false, status: 'failed', reason };
+    }
+
+    runtimeRegistry.set({
+      id: pluginId,
+      manifest: disk.manifest,
+      plugin: result.plugin,
+      error: null,
+      providers,
+      loadOutcome: 'loaded',
+      ...(entry?.uninstalledAt ? { uninstalledAt: entry.uninstalledAt } : {}),
+    });
+    log?.info({ pluginId, providers }, '[plugins] 插件已热加载，无需重启即可登录/投递');
+
+    const accountsCreated = await ensurePluginAccounts(db, pluginId, disk.manifest);
+    return { ok: true, status: 'loaded', accountsCreated };
+  }
+
+  return {
+    async ensureLoaded(pluginId: string): Promise<HotLoadResult> {
+      /**
+       * 不能在入口直接 `entry?.plugin → already_loaded` 短路：那条捷径会
+       * 跳过 `stale_code` 判定，让覆盖安装被报成"已生效"。查一次 DB 的
+       * 成本远低于谎报一次运行时状态。
+       */
+      const pending = inflight.get(pluginId);
+      if (pending) return pending;
+      const task = doLoad(pluginId).finally(() => inflight.delete(pluginId));
+      inflight.set(pluginId, task);
+      return task;
+    },
+  };
+}

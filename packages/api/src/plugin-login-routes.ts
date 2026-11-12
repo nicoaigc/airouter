@@ -31,6 +31,7 @@ import {
 } from '@airouter/storage';
 import { traceIdFor } from './trace';
 import { pluginSlotContext } from './plugin-slot-context';
+import type { PluginHotLoader } from './plugin-hot-load';
 
 /** 管理面前缀（与 plugin-routes.ts 保持一致） */
 const P = '/api/v1/admin';
@@ -45,6 +46,12 @@ export interface PluginLoginRoutesOptions {
   runtimeRegistry?: RuntimePluginRegistry;
   /** 登录会话管理器（进程内）；不传则每进程一个 */
   loginSessions?: LoginSessionManager;
+  /**
+   * D-38：打开登录面板/发起登录前，先把**已授权但没进进程**的插件补加载。
+   * 这正是 "装完插件新增账号却登不上" 的自愈点：没有它，methods 恒为空、
+   * auth/start 恒 404，而界面只显示一个灰按钮，看不出差在重启。
+   */
+  hotLoader?: PluginHotLoader;
   /**
    * 统一错误包装器，由 `plugin-routes.ts` 传入。
    *
@@ -80,6 +87,11 @@ export function registerPluginLoginRoutes(
     guard(req, reply, async () => {
       if (!runtime) return noRuntime(req, reply);
       const pluginId = req.params.id;
+      /**
+       * D-38 自愈：只加载「DB 已授权 + 指纹未变 + 代码从未进过进程」的插件。
+       * 失败不改写注册表，原因单独回给前端，避免把"待重启"误标成"加载失败"。
+       */
+      const hot = opts.hotLoader ? await opts.hotLoader.ensureLoaded(pluginId) : null;
       const entry = runtime.get(pluginId);
       if (!entry) {
         return reply.code(404).send(
@@ -88,6 +100,9 @@ export function registerPluginLoginRoutes(
       }
 
       const creds = await listPluginCredentials(db, pluginId);
+      const hotInfo = hot && !hot.ok
+        ? { hotLoad: hot.status, hotLoadReason: hot.reason ?? null }
+        : {};
 
       /**
        * 插件代码没加载成功时，仍然把**声明**的登录方式返回出去 ——
@@ -102,6 +117,7 @@ export function registerPluginLoginRoutes(
           declaredProviders: entry.providers,
           methods: [],
           credentials: creds,
+          ...hotInfo,
         };
       }
 
@@ -123,6 +139,7 @@ export function registerPluginLoginRoutes(
         methods,
         /** 只回摘要，**不含 token**（本文件头注释已说明理由） */
         credentials: creds,
+        ...hotInfo,
       };
     })
   );
@@ -145,6 +162,8 @@ export function registerPluginLoginRoutes(
     guard(req, reply, async () => {
       if (!runtime) return noRuntime(req, reply);
       const pluginId = req.params.id;
+      /** D-38：GET 面板已经自愈过一次，这里再兜底（可能跳过面板直接发起登录） */
+      if (opts.hotLoader) await opts.hotLoader.ensureLoaded(pluginId);
       const entry = runtime.get(pluginId);
       if (!entry || !entry.plugin) {
         return reply.code(404).send(errorBody(

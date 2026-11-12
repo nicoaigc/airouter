@@ -3,9 +3,9 @@
  * 安装插件抽屉（REQ-07 / REQ-17 / REQ-18 / REQ-19）。
  *
  * ── 第 1 步有两个来源，但只有一条安装链路（D-36）──
- * 「插件市场」从 magpie 社区目录挑一个（服务端下载 index.mjs），
+ * 「插件市场」从 magpie 社区目录挑一个（服务端下载 index.mjs **及其依赖闭包**），
  * 「手动上传」用于本地已有的单个 .mjs。两者都把
- * `{ filename, contentBase64 }` 交给**同一个** preview → review → commit，
+ * `{ filename, contentBase64, files? }` 交给**同一个** preview → review → commit，
  * 不存在"从市场装"这条绕过哈希预检的旁路。
  *
  * 完整哈希、字节数、推断出的 provider、出站域名、CDN 排除项、
@@ -27,7 +27,8 @@ import { computed, ref } from 'vue';
 import {
   api, ApiError,
   type MarketplaceEntry, type MarketplaceFetchResult,
-  type PluginInstallPreview, type PluginInstallResult,
+  type PluginInstallPreview, type PluginInstallResult, type PluginEnableResult,
+  type PluginPackageFile,
 } from '../api/client';
 import AppButton from '../components/AppButton.vue';
 import PluginMarketplacePicker from '../components/PluginMarketplacePicker.vue';
@@ -53,6 +54,12 @@ const filename = ref('');
 const contentBase64 = ref('');
 const fileBytes = ref(0);
 const pickError = ref<string | null>(null);
+/**
+ * 入口之外的同目录依赖（D-38）。市场来源会有内容，手动上传恒为空。
+ * 这份 base64 与入口一样留在前端、不落临时目录；commit 时再传一次，
+ * 服务端逐文件重算 sha256 并与预检页展示过的值比对。
+ */
+const packageFiles = ref<PluginPackageFile[]>([]);
 
 /** 第 2 步状态 */
 const preview = ref<PluginInstallPreview | null>(null);
@@ -68,6 +75,39 @@ const acknowledged = ref(false);
 const overwrite = ref(false);
 
 const result = ref<PluginInstallResult | null>(null);
+
+/** D-38：完成态的「立即启用」—— 装完不必再等服务重启 */
+const activating = ref(false);
+const activated = ref<PluginEnableResult | null>(null);
+const activateError = ref<string | null>(null);
+
+/**
+ * 这里的 `acknowledgedCode: true` 不是绕过知情同意：
+ * 上一页已经把完整 sha256、字节数、provider 与出站域名摆出来并要求勾选，
+ * commit 又由服务端重算哈希比对过，落盘的就是被确认过的那份字节。
+ * 启用只是把「同意执行这份代码」记录到授权库，随即由服务端就地加载。
+ */
+async function activateNow(): Promise<void> {
+  const r = result.value;
+  if (!r) return;
+  activating.value = true;
+  activateError.value = null;
+  try {
+    const e = await api.enablePlugin(r.id, [], true);
+    activated.value = e;
+    if (e.enabled) {
+      toast(`已启用 ${r.id}，代码已加载，无需重启`, 'ok');
+    } else {
+      activateError.value = e.note ?? '代码未能就地加载，需要重启服务';
+    }
+    /* 让插件页重新拉列表：状态应从「待重启」变成「已加载」 */
+    emit('installed', r);
+  } catch (e2) {
+    activateError.value = errText(e2);
+  } finally {
+    activating.value = false;
+  }
+}
 
 function errText(e: unknown): string {
   return e instanceof ApiError ? e.display : String(e);
@@ -112,7 +152,7 @@ async function onPick(event: Event): Promise<void> {
    * ② 体积 —— 1 MiB 上限来自 REQ-03，先拦能省掉一次白等的上传
    */
   if (!file.name.toLowerCase().endsWith('.mjs')) {
-    pickError.value = `只支持单文件 .mjs（magpie 插件），你选的是 "${file.name}"`;
+    pickError.value = `插件入口必须是 .mjs（magpie 插件），你选的是 "${file.name}"；多文件包请从插件市场安装`;
     return;
   }
   if (file.size === 0) {
@@ -152,6 +192,8 @@ async function onPickMarket(entry: MarketplaceEntry): Promise<void> {
     contentBase64.value = r.contentBase64;
     filename.value = r.filename;
     fileBytes.value = r.bytes;
+    /** 依赖闭包每个都带本次下载的 sha256，但预检页会再算一遍并以此为准 */
+    packageFiles.value = r.files;
     provenance.value = r.provenance;
     marketPackage.value = r.package;
     versionDraft.value = /^\d/.test(r.version) ? r.version : '1.0.0';
@@ -171,7 +213,16 @@ async function runPreview(): Promise<void> {
     const p = await api.pluginInstallPreview({
       filename: filename.value,
       contentBase64: contentBase64.value,
+      ...(packageFiles.value.length > 0 ? { files: packageFiles.value } : {}),
     });
+    /** 以预检页实际展示的哈希为准，不沿用市场下载响应里的值 */
+    if (packageFiles.value.length > 0) {
+      const byName = new Map(p.files.map((f) => [f.name, f.sha256]));
+      packageFiles.value = packageFiles.value.map((f) => ({
+        ...f,
+        sha256: byName.get(f.name) ?? f.sha256,
+      }));
+    }
     preview.value = p;
     idDraft.value = p.id;
     providersDraft.value = p.providers.join(', ');
@@ -198,6 +249,8 @@ const manualProviders = computed<string[]>(() =>
 const canCommit = computed(() => {
   const p = preview.value;
   if (!p || busy.value) return false;
+  /** 服务端已经算出"缺依赖 / 引用了装不了的路径 / 没有 provider"时不能提交 */
+  if (!p.canCommit) return false;
   if (!acknowledged.value) return false;
   if (idDraft.value.trim() === '') return false;
   if (manualProviders.value.length === 0) return false;
@@ -231,13 +284,14 @@ async function submit(): Promise<void> {
       contentBase64: contentBase64.value,
       id: idDraft.value.trim(),
       sha256: p.sha256,
+      files: packageFiles.value,
       ...(manualProviders.value.length > 0 ? { providers: manualProviders.value } : {}),
       version: versionDraft.value.trim() || '1.0.0',
       ...(p.exists && overwrite.value ? { overwrite: true } : {}),
     });
     result.value = r;
     step.value = 'done';
-    toast(`已安装 ${r.id}，重启后生效`, 'info', 8000);
+    toast(`已安装 ${r.id}，点「立即启用并生效」即可使用`, 'info', 8000);
     emit('installed', r);
   } catch (e) {
     error.value = errText(e);
@@ -255,6 +309,7 @@ function backToPick(): void {
   providersDraft.value = '';
   provenance.value = null;
   marketPackage.value = '';
+  packageFiles.value = [];
   error.value = null;
 }
 
@@ -265,6 +320,7 @@ function switchMode(mode: SourceMode): void {
   contentBase64.value = '';
   filename.value = '';
   fileBytes.value = 0;
+  packageFiles.value = [];
 }
 
 function close(): void {
@@ -282,7 +338,7 @@ function close(): void {
           </h2>
           <p class="drawer__sub">
             {{ sourceMode === 'market'
-              ? '从 magpie 社区插件目录选择安装；代码下载后仍需逐项预检，重启后生效。'
+              ? '从 magpie 社区插件目录选择安装；代码与依赖下载后仍需逐项预检，启用时立即生效。'
               : '手动上传单个 .mjs（上限 1 MiB）；预检后仍需确认安装。' }}
           </p>
         </div>
@@ -369,6 +425,17 @@ function close(): void {
             </dd>
             <dt>sha256</dt>
             <dd class="mono hash">{{ preview.sha256 }}</dd>
+            <template v-if="preview.files.length > 0">
+              <dt>依赖文件</dt>
+              <dd class="files">
+                <div v-for="f in preview.files" :key="f.name" class="files__row">
+                  <span class="path mono">{{ f.name }}</span>
+                  <span class="muted">{{ humanBytes(f.bytes) }}</span>
+                  <span class="mono hash">{{ f.sha256 }}</span>
+                </div>
+                <span class="muted">这些文件与入口同权限执行，且每个都钉了哈希</span>
+              </dd>
+            </template>
             <template v-if="provenance">
               <dt>来源</dt>
               <dd>
@@ -432,6 +499,28 @@ function close(): void {
             <p v-if="preview.blockReasons.includes('install_reserved_id')">
               推断出的 id 是保留名（runtime / readme），请改一个。
             </p>
+            <template v-if="preview.missingDependencies.length > 0">
+              <p>
+                入口或依赖还引用了这些没下载到的文件：
+                <span v-for="d in preview.missingDependencies" :key="d" class="path mono">{{ d }}</span>
+                。只装入口会在加载阶段直接失败；请重新从市场获取完整包。
+              </p>
+            </template>
+            <template v-if="preview.unsupportedDependencies.length > 0">
+              <p>
+                存在本协议装不了的相对引用：
+                <span v-for="d in preview.unsupportedDependencies" :key="d" class="path mono">{{ d }}</span>
+                。只允许同目录下的裸 .mjs / .json 文件。
+              </p>
+            </template>
+          </div>
+
+          <div v-if="preview.unreferencedDependencies.length > 0" class="warn-box warn-box--mild">
+            <p>
+              这些依赖文件没有被入口引用，安装后也会被一并落盘并钉哈希：
+              <span v-for="d in preview.unreferencedDependencies" :key="d" class="path mono">{{ d }}</span>
+              。若不是你预期的文件，请取消安装。
+            </p>
           </div>
 
           <!-- 覆盖态：新旧并列 + 域名差异（REQ-18） -->
@@ -476,10 +565,10 @@ function close(): void {
           </label>
         </template>
 
-        <!-- ── 完成态：不跳转、不谎报（REQ-09 / PRD §5.4） ── -->
+        <!-- ── 完成态：不跳转、不谎报（REQ-09 / PRD §5.4 / D-38） ── -->
         <template v-else-if="step === 'done' && result">
           <div class="done">
-            <p class="done__title">已安装 {{ result.id }}，重启后生效</p>
+            <p class="done__title">已安装 {{ result.id }}</p>
             <dl class="kv kv--tight">
               <dt>落盘</dt>
               <dd class="mono">plugins/runtime/{{ result.id }}/index.mjs</dd>
@@ -490,21 +579,45 @@ function close(): void {
                 <span v-for="pr in result.providers" :key="pr" class="path mono">{{ pr }}</span>
                 <span v-if="result.providersSource === 'manual'" class="muted">（人工填写）</span>
               </dd>
+              <dt>依赖文件</dt>
+              <dd>
+                <span v-if="result.files.length === 0" class="muted">无（单文件插件）</span>
+                <span v-for="f in result.files" :key="f.name" class="path mono">{{ f.name }}</span>
+                <span v-if="result.files.length > 0" class="muted">· 均已钉哈希</span>
+              </dd>
             </dl>
 
-            <div class="warn-box">
-              <p><strong>现在还不能用。</strong>代码只有在服务重启后才会加载。</p>
-              <p class="card__hint">
-                重启后自动生效，无需修改 RUNTIME_PLUGINS（授权已写进数据库）。
-              </p>
-              <p v-if="result.codeStillLoaded" class="card__hint">
-                内存中<strong>仍是旧版代码</strong>，重启后才是新代码；账户已停用，不会再被选路。
-              </p>
-            </div>
+            <template v-if="activated?.enabled">
+              <div class="warn-box warn-box--mild">
+                <p><strong>已生效，无需重启。</strong>代码已加载进进程，供应商记录也已建好；现在可以在本页新增账号并登录。</p>
+              </div>
+              <p class="card__hint">下一步：① 选一个账号登录　② 到「智能路由」把别名绑定到这个账户</p>
+            </template>
 
-            <p class="card__hint">
-              下一步：① 重启服务　② 回到本页「启用」　③ 登录
-            </p>
+            <template v-else>
+              <div class="warn-box">
+                <template v-if="result.codeStillLoaded">
+                  <p><strong>这是覆盖安装，必须重启。</strong>内存中仍是旧版代码，Node 无法卸下已载入的模块；账户已停用，不会再被选路。</p>
+                  <p class="card__hint">重启后自动加载新版本，无需修改 RUNTIME_PLUGINS（授权已写进数据库）。</p>
+                </template>
+                <template v-else>
+                  <p><strong>还差一步：启用。</strong>装完只是落盘，代码不会自动执行。</p>
+                  <p class="card__hint">
+                    点下方按钮立即启用并加载，<strong>无需重启</strong>。沿用上方已核对的哈希与出站域名，
+                    服务端会再比对一次授权指纹后才执行。
+                  </p>
+                </template>
+              </div>
+
+              <p v-if="activateError" class="pick__err" role="alert">{{ activateError }}</p>
+
+              <div v-if="!result.codeStillLoaded" class="done__actions">
+                <AppButton variant="primary" :loading="activating" @click="activateNow">
+                  立即启用并生效
+                </AppButton>
+              </div>
+              <p class="card__hint">也可以稍后在插件列表里点「启用」，效果相同。</p>
+            </template>
           </div>
         </template>
       </div>
@@ -593,6 +706,9 @@ function close(): void {
 .kv dd { margin: 0; color: var(--fg-2); display: flex; flex-wrap: wrap; gap: var(--s-2); }
 .path { padding: 1px var(--s-3); background: var(--elevated); border-radius: var(--r-sm); word-break: break-all; }
 .path--muted { color: var(--fg-4); }
+.files { flex-direction: column; align-items: flex-start; gap: var(--s-2); }
+.files__row { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-2); width: 100%; }
+.files__row .hash { flex: 1 1 240px; min-width: 0; }
 
 .warn-box {
   padding: var(--s-5); margin-bottom: var(--s-5);
@@ -636,6 +752,7 @@ function close(): void {
 .grant--code { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, var(--elevated)); }
 
 .done__title { font-size: var(--t-md); font-weight: 600; color: var(--ok); margin-bottom: var(--s-4); }
+.done__actions { display: flex; gap: var(--s-3); margin-top: var(--s-5); }
 
 .err {
   padding: var(--s-5); margin-bottom: var(--s-5);

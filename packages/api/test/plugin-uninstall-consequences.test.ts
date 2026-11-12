@@ -56,7 +56,7 @@ const sha = (text: string): string =>
 function source(provider = 'Newdemo', host = 'newdemo.example.com'): string {
   return `
 export const ${provider}AuthPlugin = async () => ({});
-fetch('https://${host}/v1');
+void 'https://${host}/v1';
 `;
 }
 
@@ -195,17 +195,23 @@ describe('A. 卸载的四条后果：逐条回表断言（REQ-13）', () => {
     }
   });
 
-  it('卸载未加载的插件：codeStillLoaded=false，但前四个后果照样发生', async () => {
+  it('卸载刚热加载的插件：codeStillLoaded=true，前四个后果照样发生', async () => {
+    /**
+     * D-38 之后「启用」会就地加载代码，所以这里不再是"未加载的插件"：
+     * 覆盖的是**运行期才进内存**的那份代码被卸载，与上一例（启动时加载）
+     * 是两条不同的路径。四条后果与代码何时加载无关，必须照样发生。
+     */
     const { app, loginSessions } = await appWith({ enabledRuntimePlugins: new Set<string>() });
     try {
-      await enablePlugin(app);
+      const en = await enablePlugin(app);
+      expect(en.json().enabled).toBe(true);
       const res = await app.inject({
         method: 'DELETE',
         url: `/api/v1/admin/plugins/${DEMO_PLUGIN_ID}`,
         headers: ADMIN,
       });
       expect(res.statusCode).toBe(200);
-      expect(res.json().codeStillLoaded).toBe(false);
+      expect(res.json().codeStillLoaded).toBe(true);
       /* 授权与凭据已变，仍要求重启才能让内存态与库对齐 */
       expect(res.json().requiresRestart).toBe(true);
       expect((await listPluginRegistry(F.db)).find((x) => x.pluginId === DEMO_PLUGIN_ID))

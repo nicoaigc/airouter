@@ -34,12 +34,23 @@ const addingKey = ref(false);
 
 const columns: Column[] = [
   { key: 'name', label: '名称', width: '1.2fr' },
-  { key: 'providerType', label: '类型', width: '1fr' },
+  { key: 'providerType', label: '类型', width: '1.3fr' },
   { key: 'openaiBaseUrl', label: 'Base URL', width: '2fr' },
   { key: 'keyCount', label: 'KEY', width: '70px', align: 'right' },
   { key: 'status', label: '状态', width: '90px' },
   { key: 'actions', label: '操作', width: '220px', align: 'right' },
 ];
+
+/**
+ * 插件账户由插件管理页托管（D-38）：名单、通道、槽位、占位 Key 都由
+ * 插件清单与登录流程决定，这里只展示，不给任何写入口。
+ * 两个判定取并集：`plugin_provider` 可能为空（老数据/声明式插件账户）。
+ */
+function isPluginManaged(row: AccountRow): boolean {
+  return row.providerType.startsWith('plugin:') || row.pluginProvider != null;
+}
+
+const pluginCount = computed(() => rows.value.filter(isPluginManaged).length);
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -232,6 +243,7 @@ const drawerKeyCount = computed(() => keys.value.filter((k) => k.status === 'act
         <h1 class="page-title">供应商</h1>
         <p class="page-sub">
           {{ rows.length }} 个账户 · {{ activeCount }} 个启用中
+          <template v-if="pluginCount > 0"> · {{ pluginCount }} 个插件托管（只读）</template>
         </p>
       </div>
       <AppButton variant="primary" @click="openCreate">新建账户</AppButton>
@@ -253,12 +265,29 @@ const drawerKeyCount = computed(() => keys.value.filter((k) => k.status === 'act
         </span>
       </template>
 
+      <template #providerType="{ row }">
+        <div class="type-cell">
+          <span class="mono">{{ (row as unknown as AccountRow).providerType }}</span>
+          <span
+            v-if="isPluginManaged(row as unknown as AccountRow)"
+            class="badge badge--plugin"
+          >插件托管 · 只读</span>
+          <span
+            v-if="(row as unknown as AccountRow).pluginProvider"
+            class="type-cell__channel mono"
+          >{{ (row as unknown as AccountRow).pluginProvider }}</span>
+        </div>
+      </template>
+
       <template #openaiBaseUrl="{ row }">
         <span class="mono">{{ (row as unknown as AccountRow).openaiBaseUrl ?? '—' }}</span>
       </template>
 
       <template #actions="{ row }">
-        <div class="row-actions">
+        <div v-if="isPluginManaged(row as unknown as AccountRow)" class="readonly-hint">
+          在「插件管理」中维护
+        </div>
+        <div v-else class="row-actions">
           <AppButton variant="subtle" @click="openKeys(row as unknown as AccountRow)">Keys</AppButton>
           <AppButton variant="subtle" @click="openEdit(row as unknown as AccountRow)">编辑</AppButton>
           <AppButton variant="subtle" @click="toggleStatus(row as unknown as AccountRow)">
@@ -389,6 +418,10 @@ const drawerKeyCount = computed(() => keys.value.filter((k) => k.status === 'act
   background: color-mix(in srgb, var(--ok) 10%, transparent);
 }
 .badge--off { color: var(--fg-3); border-color: var(--border-light); }
+.badge--plugin { color: var(--neon); border-color: var(--neon); white-space: nowrap; }
+.type-cell { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-1); }
+.type-cell__channel { font-size: var(--t-xs); color: var(--fg-4); }
+.readonly-hint { font-size: var(--t-sm); color: var(--fg-4); text-align: right; }
 
 .mono { font-family: var(--font); font-size: var(--t-sm); color: var(--fg-2); }
 

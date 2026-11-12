@@ -359,7 +359,7 @@ graph LR
 
 - magpie 的 Discover 列表来自 `https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json`（`internal/plugin/market.go:44`），本机实测该域名超时；`cdn.jsdelivr.net` / `registry.npmjs.org` / `api.github.com` 均可达。
 - 线上 `registry.json` 有 117 条，其中 44 条是 `@magpie-community` 的 provider 类。
-- 社区包 `exports` 指向 `opencode2.mjs`（导出 `setup`），但 `index.mjs` 导出 `XxxAuthPlugin` 且带 `auth.loader(getAuth)` —— **与 `runtime.ts` 的 `pickPluginExports` / `runtime-adapter.ts` 契约一致**。所以装 `index.mjs` 单文件即可，不需要 Bun、不需要 tarball 解包、不需要适配层。
+- 社区包 `exports` 指向 `opencode2.mjs`（导出 `setup`），但 `index.mjs` 导出 `XxxAuthPlugin` 且带 `auth.loader(getAuth)` —— **与 `runtime.ts` 的 `pickPluginExports` / `runtime-adapter.ts` 契约一致**。不需要 Bun、不需要 tarball 解包、不需要适配层。**但「装 `index.mjs` 单文件即可」这句在 D-39 被证伪**：不少包把工具函数拆进同目录兄弟文件（minimax 的依赖闭包见 §12），只装入口会在 import 阶段炸。
 - 现有 `plugins/runtime/autoclaw/index.mjs` 就是社区 `index.mjs` 的一个版本（109 KB vs 78 KB），这条同源关系让"市场装上就能加载"有了实证，而不是假设。
 
 ### 9.2 新增文件与装配点
@@ -403,13 +403,13 @@ Web Picker   API marketplace     固定源              API install
 | 管理面变 SSRF 代理 | 请求体只认 `package`；`url`/`baseURL` 字段忽略；包名须在当前目录内且匹配 `@magpie-community/<合法字符>`；URL 全由常量前缀拼出 |
 | 目录被篡改注入恶意条目 | 只保留 `kind` 缺省/provider 类、包名白名单、字段截断、最多 200 条；目录**不携带代码**，代码仍单独下载并静态扫描 |
 | 下载到非插件/二进制/超大文件 | 1 MiB、UTF-8 往返、必须有 `XxxAuthPlugin` 导出，任一不过 400 |
-| 供应链完整性被高估 | 单文件无可比对的 npm `dist.integrity`；如实展示本次 sha256 + 来源 URL，文案写明「来源固定不代表代码可信」；commit 重算 |
+| 供应链完整性被高估 | 装的是包内文件集合（D-39 起为入口 + 依赖闭包），没有可比对的 npm `dist.integrity`（针对 tgz）；如实展示**每个文件**的本次 sha256 + 固定源 URL，文案写明「来源固定不代表代码可信」；commit 逐文件重算 |
 | 离线时谎报新鲜度 | 主源 → GitHub contents API → 内置快照，逐级降级并标 `source`/`stale`/`snapshotDate` |
 | 想彻底断网 | `AIROUTER_PLUGIN_MARKETPLACE=off`（fetch 返回 403） |
 
 ### 9.5 不做的事
 
-不做 npm tarball + `dist.integrity` 校验（本版装的是单文件，没有可比对物，见 §9.4）；不做自动更新已安装插件；不做插件运行时的 Bun 兼容层；不加载目录条目里的外链图标；不从 GitHub topic / npm search 扩展目录（只认社区仓 `registry.json`）。
+不做 npm tarball + `dist.integrity` 校验（装的是包内文件集合，没有可比对物，见 §9.4 / §12）；不做自动更新已安装插件；不做插件运行时的 Bun 兼容层；不加载目录条目里的外链图标；不从 GitHub topic / npm search 扩展目录（只认社区仓 `registry.json`）。
 
 ## 10. 一个插件登录多个账号（D-37）
 
@@ -466,3 +466,220 @@ accounts(plugin_provider, plugin_slot)  ──→  plugin_credentials(plugin_id,
 
 **运维注意**：`scripts/dev-fullstack.ts` 在持久化模式（`dev:local`）下只要检测到库里已有表就**跳过全部迁移**（因为 `CREATE TABLE` 没有 `IF NOT EXISTS`）。因此包含 DDL 的升级（本次 `0005`）必须对 `data/pglite` 单独执行该增量 SQL 后再启动，否则新代码会因缺列而 500；内存库与测试库会自动跑全量迁移，不受影响。
 
+---
+
+## 11. 立即生效、供应商只读与登录自愈（D-38）
+
+### 11.1 为什么「新增」可以热加载而「替换」不能
+
+旧实现在 `plugin-routes.ts` 的 enable 分支里写着「不能就地加载代码：`import()` 一个新插件需要热替换注册表里所有引用」，这句话把两件事混为一谈了：
+
+| 情形 | 注册表变化 | 是否安全 |
+|---|---|---|
+| 新 id（从未进过进程） | `Map.set` 一条新 entry | ✅ 单调变好：`findByProvider` 多一个可选项，在途请求手里握着的 fetch 是旧实例产出的，不受影响 |
+| 同 id 覆盖（已有 `plugin` 实例） | 要换掉旧实例 | ❌ Node 无法 unloading 已 import 的 ESM，旧闭包仍持有 token；假装换掉就是谎报 |
+
+因此 `createPluginHotLoader` 只在 `entry.plugin === null` 时动手，命中 `stale_code` 就如实要求重启。
+
+### 11.2 装配与触发点
+
+```
+buildApp
+ ├─ createPluginAuthHost({ db, runtimeRegistry, log })   ← 启动加载与热加载共用同一个 auth.set
+ ├─ loadRuntimePluginsFromDir(..., pluginAuthHost)        ← 原有启动路径
+ ├─ createPluginHotLoader({ ..., host: pluginAuthHost })  ← 新增
+ └─ registerPluginRoutes({ hotLoader })
+      ├─ POST /plugins/:id/enable        写库授权后 → ensureLoaded
+      ├─ GET  /plugins/:id/auth          面板打开前 → ensureLoaded（自愈历史待重启插件）
+      ├─ POST /plugins/:id/auth/start    兜底 → ensureLoaded
+      └─ POST /plugins/:id/accounts     建账号前 → ensureLoaded + 失败原因回给界面
+```
+
+抽 `plugin-auth-host.ts` 不只是为了行数：`client.auth.set` 依赖 D-37 的 `AsyncLocalStorage` 槽位上下文，两处各写一份会让「启动加载的插件续期」与「热加载的插件续期」落到不同口径，而差别只在 token 轮换之后才暴露。`plugin-route-utils.ts` 同理，只放两个无状态工具函数。
+
+### 11.3 四道判定（顺序不能交换）
+
+1. **授权**：`listPluginRegistry(db)` 里该 id 的 `enabled === true`。env 不参与 —— 与启动求解「DB 覆盖 env」同口径。没有这一行，任何 GET 都不得把磁盘代码 import 进进程。
+2. **驻留指纹**：若 `entry.plugin` 已存在，比对 DB `fingerprint` 与**内存清单**的 sha256 前 16 位；不一致 → `stale_code`（覆盖安装的真实形态），不是 `already_loaded`。
+3. **磁盘指纹**：`readValidatedManifest`（含路径穿越校验）→ 比对 DB `fingerprint` 与磁盘清单 sha256 前 16 位；不一致 → `fingerprint_mismatch`。
+4. **文件字节**：`loadRuntimePlugin` 内部再校 `fileSha256(entry) === 清单 sha256`、路径闸门、`acknowledgedCode: true`（由 DB 授权代表）。
+
+成功后 `registry.set` 写 `loadOutcome:'loaded'`，列表的 `awaiting_restart` 自然消失、`meta.restartPending` 归零。并发用 `Map<string, Promise>` 按 id 上锁，成功失败都释放；重复请求返回同一个插件实例引用。
+
+失败**不回滚启用**：授权与账户都是有效状态，界面会如实显示待重启；回滚整次启用反而让使用者看不到「差在哪」。
+
+### 11.4 供应商只读放在 HTTP 层，不进 admin 业务函数
+
+`admin-routes.ts` 的 `requireEditableSupplier` 判定 `providerType.startsWith('plugin:') || pluginProvider !== null`（取并集，兼容老数据），抛 `AdminError.forbidden` → 403 `plugin_managed_readonly`。覆盖 PATCH / enable / disable / DELETE / POST keys，Key 级端点用 `getAccountKey` 反查所属账户；`GET keys` 仍放行。`requireEditableKey` 同理。
+
+**为什么不拦在 `patchSupplier` 里**：`plugin-routes.ts` 的启用/停用流程直接调 `patchSupplier` / `changeSupplierStatus` 刷新自己建的账户，那是合法的内部写。守卫放进业务函数会把自家流程挡死，除非给每个内部调用点加豁免参数 —— 那反而把"哪些写入是合法的"散落到各处。`POST /suppliers` 另加一条：不允许手工新建 `plugin:*` 账户（它没有凭据关联）。
+
+### 11.5 账户补齐
+
+`ensurePluginAccounts(db, id, manifest)` 在热加载成功后调用：该插件**零账户**时按每个声明的 provider 建 default 槽位账户（占位 Key + `plugin_provider` + `plugin_slot = default`）。只在零账户时补：使用者在插件页删掉某个账号是合法操作，每刷新一次就加回来会把删除按钮做成假的。
+
+「已启用却零账户」是坏状态 —— 候选展开按「账户 + Key」粒度，没账户就永远进不了选路，界面却显示插件 ready。历史数据可能因误删、清库、早期版本升级而缺行，加载成功正是补它的时机。
+
+### 11.6 验证要点
+
+- 变异验证：把 `GET /plugins/:id/auth` 里的 `ensureLoaded` 改成常量，`plugin-hot-load.test.ts` 立刻 5 条变红（自愈加载、幂等、指纹拒绝、账户补齐等）。
+- 测试夹具里原本放在**模块顶层**的裸 `fetch('https://…')`（给静态扫描识别域名用）全部改成 `void 'https://…'`：热加载会真的 import 这些文件，裸 fetch 会产生 `ENOTFOUND` 未处理拒绝。改后扫描器仍从同一段文本抓到相同域名，断言不变。
+- 6 处「启用后必须重启」的旧口径断言改写为新行为；`requiresRestart` 分支改由「只改入口文件、不动清单」构造的 `sha256_mismatch` 场景守住。
+
+
+
+---
+
+## 12. 多文件插件包（D-39）
+
+### 12.1 为什么必须改安装协议
+
+D-38 把热加载打通后，minimax 仍 `import_failed: Cannot find module ./connector-tools.mjs`。
+根因不在热加载，而在 D-36 的来源模型：
+
+```text
+index.mjs            → ./connector-tools.mjs  ./web-tools.mjs  ./native.mjs
+native.mjs           → ./connector-tools.mjs
+connector-tools.mjs  → new URL("./matrix-tools.json", import.meta.url)
+```
+
+只下载 `index.mjs` 会装出一个**永远加载不了**的包，而安装响应按旧口径回「已安装」。
+所以修复点是「安装时能带上一组同目录依赖」，且这组依赖必须和入口受**同等**约束。
+
+### 12.2 装配图
+
+```text
+POST /plugins/marketplace/fetch
+  ├─ getBytes(固定源 / index.mjs)
+  ├─ scanRelativeRefs(entry) ──→ downloadClosure(同一 base / 同一版本)
+  │    └─ 每个依赖再 scanRelativeRefs → 传递闭包，逐文件 sha256
+  └─ { contentBase64, files[], provenance.files[] }   ← 不落盘
+
+前端持有 base64 ──→ POST /plugins/install/preview
+  ├─ decodePackageFiles(逐文件形状/名字/体积/UTF-8)
+  ├─ checkDependencyClosure(entry + 所有依赖)
+  └─ { files[{name,bytes,sha256}], missingDependencies, unsupportedDependencies }
+
+POST /plugins/install (commit)
+  ├─ decodePackageFiles(requireDeclaredSha256: true)  ← 重算并比对每个哈希
+  ├─ checkDependencyClosure → 缺依赖 / 装不了的引用一律 400
+  ├─ buildRuntimeManifest({ files }) → manifest.runtime.files[] 钉实测哈希
+  └─ writeStaged(root, id, entry, manifestJson, extraFiles)   ← 同一 staging 一次 rename
+
+loadRuntimePlugin (闸门②)
+  ├─ ②a 入口 sha256
+  ├─ ②b 逐文件复核 rt.files[] 的 sha256 + 同目录结构性校验
+  └─ ②c 从入口源码求传递闭包，凡被 import 却没钉住 → dependency_not_pinned
+```
+
+### 12.3 为什么闸门②c 不能省
+
+②b 复核的是「清单写了哪些文件」。若入口 `import "./helper.mjs"` 而清单
+`runtime.files: []`，②b 一条也查不到 —— helper 就是一份完全没被钉哈希、
+也没在预检页出现过的可执行代码，等于绕过了闸门②。②c 反过来**从代码出发**求闭包：
+清单必须覆盖所有静态可判定的相对引用，否则拒绝加载。这样即使清单是 CLI 装的、
+手工改的、或从旧版本遗留的，也不会悄悄执行未审文件。
+
+`../`、子目录、非 `.mjs`/`.json` 的引用同样在这里拒绝。安装期就报
+`install_unsupported_dependency` 并点名，比等到 `import_failed` 再猜原因清楚得多。
+
+### 12.4 落盘原子性
+
+`writeStaged` 把入口、全部依赖、清单写进**同一个** `.staging-*` 目录，再整体
+`rename` 成目标目录。这样不会出现「入口已换、依赖还是旧的」窗口。两道名字校验：
+`plugin-package.ts` 的正则 + 保留名，`writeStaged` 里 `resolve` 后再比一次父目录
+（`dirname(target) === stagingRoot`）—— 与 D-30 闸门①同款双保险。
+
+`index.mjs` / `manifest.json` 被列为依赖保留名：允许它们就等于让请求体覆盖入口
+或整份权限清单（后者能直接改写 `permissions.allowedOutboundHosts` 与 provider）。
+
+### 12.5 与既有决策的边界
+
+- **不改** D-30 四道闸门、D-34 两阶段（服务端无临时上传目录，base64 仍留在前端）、
+  DB 覆盖 env 的授权求解、卸载四后果、四维状态模型、D-38 热加载。
+- **修订** D-36 的「单文件」假设与 D-38 的 commit 文案（装完不再说「重启后生效」）。
+- **不放宽**供应链：没有 tarball 的 `dist.integrity` 可比对，每个文件钉的是
+  「本次实际下载的 sha256」，保证的是启用后不被替换，不是发布者可信。
+- **残余风险**：静态扫描只认字面量相对引用，运行时拼接的动态 import 既不会出现在
+  预检页也不会被②c 拦住；这仍在 D-30「同权限 + 知情同意」已承认的范围内。
+
+---
+
+## 13. provider id 消歧与「声明变更」（D-40）
+
+### 13.1 故障链：三处都"成功"，只有登录方式是空的
+
+D-39 装完 minimax，`/auth` 返回 `loaded: true`、`loadError: null`，但每个 provider 的
+`methods` 都是空数组。逐层查下去，每一层单独看都"正常"：
+
+| 层 | 看到的事实 | 为什么不够 |
+|---|---|---|
+| 安装 | `scanPluginSource` 推出 `providers: ['mini-max-code', ...]` | 从 `MiniMaxCodeAuthPlugin` 反推，连字符位置是猜的 |
+| 加载 | `pickPluginExports` 宽松匹配 `lower.startsWith(camel.toLowerCase())` 命中导出名 | 名字"足够像"，于是插件实例化成功 |
+| 鉴权 | `LoginSessionManager.methodsOf` 要求 `auth.provider === provider` | 插件自称 `minimax-code`，清单写 `mini-max-code` → 返回 `[]` |
+
+`methodsOf` 那道严格比对是对的：拿一个 provider 的登录方式去登另一个通道，
+凭据会存到错误的名下。**错的是上游把 id 猜错了。**
+
+### 13.2 为什么只能靠字面量
+
+`MiniMaxCode` 是 `minimax-code`、`mini-max-code` 还是 `mini-maxcode`？驼峰本身不携带
+这个信息 —— 归一化（去掉 `-` / `.` / `_` 再小写）之后三者完全相同，所以无法从导出名
+恢复连字符位置。但名字**确实写在源码里**（minimax 的 `SITES` 表里就有 `id: "minimax-code"`）。
+
+```ts
+export function resolveProviderId(exportName: string, literals: readonly string[]): string | null {
+  const naive = providerIdFromExportName(exportName);   // mini-max-code
+  if (naive === null) return null;
+  const target = normalizeProviderShape(exportName.slice(0, -'AuthPlugin'.length));
+  const candidates = [...new Set(literals.filter((l) => normalizeProviderShape(l) === target))];
+  if (candidates.length === 1) return candidates[0]!;    // minimax-code ← 唯一命中
+  if (candidates.includes(naive)) return naive;
+  return naive;                                          // 多候选/无候选：不猜
+}
+```
+
+三条边界：
+
+- **只收小写开头的短字面量**。provider id 必须小写，否则 `{Camel}AuthPlugin` 的
+  往返不唯一（`Autoclaw` 与 `autoclaw` 会撞同一个导出名）；大写开头的一定是别的
+  东西（类型名、UI 文案），收进来只会增加误判。
+- **多候选时不猜**。`mini-max-code` 与 `minimax-code` 同时出现在源码里时保留朴素值，
+  并在 `warnings` 里点名两者 —— 让人去预检页的 provider 输入框改一个字，
+  比让系统猜错、然后表现为"不支持登录"要好。
+- **无候选时同样保留朴素值**。大多数插件（`AutoclawCn` / `GithubCopilot`）的朴素切分
+  本来就是对的，这条路径必须逐字不变，否则会把已经能用的插件改坏。
+
+### 13.3 声明变更 ≠ 已加载
+
+修好推断后有个新坑：入口文件**一个字节都没动**，只有清单的 `providers` 变了。
+热加载器原本只看入口哈希，于是回 `already_loaded` —— 进程里仍是按旧 provider
+实例化的对象，界面继续显示"已加载"、`methods` 继续为空。
+
+这与 D-38 的 `stale_code` 是同一类谎报（"说是新的、跑的是旧的"），只是比对维度不同：
+D-38 比的是入口代码，这里比的是**声明**。所以补一条：
+
+```ts
+if (entry?.plugin) {
+  /* 入口哈希已比对过（不同 → stale_code），这里再比一次声明 */
+  const memoryProviders = entry.manifest.runtime?.providers ?? [];
+  const diskNow = await readValidatedManifest(root, pluginId);
+  if (diskNow.ok && !sameSet(memoryProviders, diskNow.manifest.runtime?.providers ?? [])) {
+    return { ok: false, status: 'stale_code',
+      reason: `清单声明的 provider 已改为 …，但进程里仍是按 … 实例化的旧对象；…必须重启服务` };
+  }
+  return { ok: true, status: 'already_loaded' };
+}
+```
+
+provider 决定登录方式与选路通道，换不掉就是换不掉 —— `stale_code` 与 D-38 共用同一个
+状态值，因为使用者要做的动作完全相同（重启），不需要为"为什么"多造一个状态。
+
+### 13.4 验证
+
+- 纯函数层：minimax 真实形状 → 两个 provider 各自解析为 `minimax-code` /
+  `minimax-code-global`；无候选、多候选、大写字面量三种边界各有断言。
+- 热加载层：改清单 `providers` 后 `stale_code` 且原因含新 provider 名；provider 一致时
+  仍回 `already_loaded`（不误报，否则每次请求都会要求重启）。
+- 真机：`state=loaded_no_credential`、`meta.loadFailed=0`、两个 provider 各 1 个
+  `oauth` 方式、`POST /auth/start` 返回真实设备授权（`user_code` 可见）。

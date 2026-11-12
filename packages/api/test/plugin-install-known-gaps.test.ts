@@ -48,7 +48,7 @@ const sha = (text: string): string =>
 function source(provider = 'Newdemo', host = 'newdemo.example.com'): string {
   return `
 export const ${provider}AuthPlugin = async () => ({});
-fetch('https://${host}/v1');
+void 'https://${host}/v1';
 `;
 }
 
@@ -251,13 +251,14 @@ describe('GAP-03 · 安装成功后新插件在列表里看不见（REQ-09 验�
       const en = await enable(app, 'fresh2');
       expect(en.statusCode, 'nextAction 说 enable，实际却 404').toBe(200);
       /**
-       * 但代码一定没加载 —— 所以必须是"已记录授权 + 待重启"，
-       * 不能是 `nextAction: 'login_required'`（那会打开一个必然 404 的登录面板）。
+       * D-38：启用写完授权就地把这份代码加载进进程，所以登录面板不再是
+       * "必然 404" 的死路 —— 这正是本 GAP 当初最刺眼的后果。
        */
       expect(en.json().acknowledged).toBe(true);
-      expect(en.json().enabled).toBe(false);
-      expect(en.json().requiresRestart).toBe(true);
-      expect(en.json().nextAction).toBe('restart_required');
+      expect(en.json().enabled).toBe(true);
+      expect(en.json().hotLoad).toBe('loaded');
+      expect(en.json().requiresRestart).toBeUndefined();
+      expect(en.json().nextAction).toBe('login_required');
     } finally {
       loginSessions.dispose();
       await app.close();
@@ -351,7 +352,7 @@ describe('GAP-05 · base64 尾随空白：能否通过取决于源文件长度�
     /* 找一个"带 padding"的源码 */
     let src = '';
     for (let n = 0; n < 400; n += 1) {
-      const candidate = `export const PadAuthPlugin = () => ({});\nfetch('https://pad.example.com');\n//${'a'.repeat(n)}`;
+      const candidate = `export const PadAuthPlugin = () => ({});\nvoid 'https://pad.example.com';\n//${'a'.repeat(n)}`;
       if (b64(candidate).endsWith('=')) {
         src = candidate;
         break;

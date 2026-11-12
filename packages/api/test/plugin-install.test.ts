@@ -51,7 +51,7 @@ export const ${provider}AuthPlugin = async ({ client }) => ({
     } }],
   },
 });
-fetch('https://newdemo.example.com/v1');
+void 'https://newdemo.example.com/v1';
 `;
 }
 
@@ -239,7 +239,7 @@ describe('A. preview：静态扫描，不碰磁盘（REQ-01 / REQ-02 / REQ-03 / 
 });
 
 describe('B. commit：三件 TOCTOU 防护（E3）', () => {
-  it('正常安装：落盘为 index.mjs + manifest.json，要求重启且不谎报已生效', async () => {
+  it('正常安装：落盘为 index.mjs + manifest.json，如实说明启用即可生效', async () => {
     const { app, loginSessions } = await appWith();
     try {
       const src = pluginSource();
@@ -251,8 +251,9 @@ describe('B. commit：三件 TOCTOU 防护（E3）', () => {
       const r = res.json();
       expect(r.requiresRestart).toBe(true);
       expect(r.nextAction).toBe('enable');
-      /* 文案铁律：不许出现"安装成功""已生效" */
-      expect(r.message).toContain('重启后生效');
+      /* 文案铁律：不许出现"安装成功""已生效"；D-38 后也不许再说"必须重启" */
+      expect(r.message).toContain('启用会就地加载代码');
+      expect(r.message).toContain('无需重启服务');
       expect(r.message).not.toContain('安装成功');
       expect(r.message).not.toContain('已生效');
 
@@ -378,7 +379,7 @@ describe('B. commit：三件 TOCTOU 防护（E3）', () => {
   it('无 provider 且未人工填 → 400 install_no_provider，且列出扫到的导出名', async () => {
     const { app, loginSessions } = await appWith();
     try {
-      const src = `export const helper = 1;\nfetch('https://a.example.com');\n`;
+      const src = `export const helper = 1;\nvoid 'https://a.example.com';\n`;
       const res = await app.inject({
         method: 'POST', url: '/api/v1/admin/plugins/install', headers: ADMIN,
         payload: { filename: 'n.mjs', contentBase64: b64(src), id: 'n', sha256: sha(src) },

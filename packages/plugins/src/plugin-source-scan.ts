@@ -119,6 +119,136 @@ export function sha256Hex(data: Buffer | string): string {
 }
 
 /**
+ * 去掉分隔符并小写 —— 驼峰与 kebab 之间**唯一无损**的比较方式。
+ *
+ * `MiniMaxCode` 与 `minimax-code`、`mini-max-code` 三种写法的归一形态完全相同，
+ * 所以这个函数能判断"两个名字是同一个词"，但不能区分连字符位置。区分只能靠
+ * 源码里到底写了哪个字面量（见 `resolveProviderId`）。
+ */
+function normalizeProviderShape(s: string): string {
+  return s.replace(/[-_.]/g, '').toLowerCase();
+}
+
+/** provider 字面量的合法形状（与 PROVIDER_ID_RE 同源，去掉长度下限即可） */
+const PROVIDER_LITERAL_RE = /^[a-z][a-z0-9._-]{1,63}$/;
+
+/**
+ * 源码里像 provider id 的**带引号字面量**。
+ *
+ * 用于消解导出名反推的歧义。只取小写开头的短串：provider id 一定是小写
+ * （它要能被 `{Camel}AuthPlugin` 无损往返），所以大写开头的字符串一定是别的东西
+ * （类型名、消息、URL 片段），收进来只会增加误判。
+ */
+export function collectProviderLiterals(source: string): string[] {
+  const out = new Set<string>();
+  for (const m of source.matchAll(/['"`]([a-z][a-z0-9._-]{1,63})['"`]/g)) {
+    const v = m[1];
+    if (v && PROVIDER_LITERAL_RE.test(v)) out.add(v);
+  }
+  return [...out];
+}
+
+/**
+ * 从导出名解析 provider id，**用源码字面量消解驼峰歧义**。
+ *
+ * ── 为什么 `providerIdFromExportName` 还不够 ──
+ * 那个函数把 `MiniMaxCode` 切成 `mini-max-code`，而 minimax 插件自己注册的
+ * 是 `minimax-code`（源码 `id: "minimax-code"`、`auth.provider: "minimax-code"`）。
+ * 连字符位置无法从驼峰还原 —— 这是信息丢失，不是 bug。
+ *
+ * 后果比"名字难看"严重得多：`pickPluginExports` 的宽松匹配
+ * （`lower.startsWith(camel.toLowerCase())`）照样命中导出名，于是插件**加载成功**，
+ * 而 `methodsOf` 比对 `auth.provider === provider` 失败后返回 `[]` ——
+ * 界面表现为"这个 provider 不支持登录"，真实原因是**清单里的 id 和插件注册的 id 不是同一个词**。
+ * 这正是 D-33 记录的那类静默失效。
+ *
+ * ── 解法 ──
+ * 名字实际写在源码里。按"归一形态相同"筛出候选，唯一的那个就是答案；
+ * 有多个候选时保留朴素结果（不猜），没有候选时也保留朴素结果。
+ */
+export function resolveProviderId(exportName: string, literals: readonly string[]): string | null {
+  const naive = providerIdFromExportName(exportName);
+  if (naive === null) return null;
+  const core = exportName.slice(0, -'AuthPlugin'.length);
+  const target = normalizeProviderShape(core);
+  const candidates = [...new Set(literals.filter((l) => normalizeProviderShape(l) === target))];
+  if (candidates.length === 1) return candidates[0]!;
+  /** 多候选：朴素值在其中就用它，否则不猜（猜错等于把登录方式接错通道） */
+  if (candidates.includes(naive)) return naive;
+  return naive;
+}
+
+
+/**
+ * 同目录依赖的**合法裸文件名**（D-38 多文件包）。
+ *
+ * 与 contracts 的 `runtimeConfigSchema.files[].name` 用同一套字符集：
+ * 只允许一层同名目录、只允许 .mjs / .json。含 `..`、路径分隔符、
+ * 绝对路径、URL 一律不接受 —— 清单里的名字会直接参与 `join(dir, name)`。
+ */
+export const SAFE_DEP_NAME_RE = /^[a-z0-9][a-z0-9._-]*\.(?:mjs|json)$/i;
+
+export function isSafeDependencyName(name: string): boolean {
+  return SAFE_DEP_NAME_RE.test(name);
+}
+
+/**
+ * 在「会触发模块解析」的上下文里抓相对说明符。
+ *
+ * 三种写法都要认，缺一种就会装出一个 import 阶段才炸的残包：
+ *   `import { x } from "./a.mjs"` / `import "./a.mjs"` / `import("./a.mjs")`
+ *   `export { x } from "./a.mjs"`
+ *   `new URL("./matrix-tools.json", import.meta.url)`（用 readFileSync 读数据文件）
+ *
+ * 这里刻意**连不合法的也抓回来**（`../`、子目录、非 .mjs/.json），
+ * 交给调用方分别处理：合法的进依赖闭包，不合法的必须**报错拒绝**。
+ * 若只抓合法的、把不合法的悄悄忽略，那就会装出一个「入口引用了
+ * ../helper.mjs，但清单没钉它」的包 —— 一条绕过哈希闸门的旁路。
+ */
+const RELATIVE_SPEC_RE =
+  /(?:from\s*|import\s*(?:\(\s*)?|new\s+URL\s*\(\s*)['"](\.\.?\/[^'"\s]+)['"]/g;
+
+function collectRelativeSpecs(source: string): string[] {
+  const out = new Set<string>();
+  for (const m of source.matchAll(RELATIVE_SPEC_RE)) {
+    if (m[1]) out.add(m[1]);
+  }
+  return [...out];
+}
+
+/**
+ * 同目录相对依赖的文件名（D-38 多文件包）。
+ *
+ * 返回去重排序结果，保证同一份源码给出的文件集合稳定；统一小写，
+ * 因为 Windows 文件系统大小写不敏感，`Foo.mjs` 与 `foo.mjs` 是同一个文件。
+ */
+export function scanRelativeRefs(source: string): string[] {
+  const out = new Set<string>();
+  for (const spec of collectRelativeSpecs(source)) {
+    if (!spec.startsWith('./')) continue;
+    const name = spec.slice(2).toLowerCase();
+    if (isSafeDependencyName(name)) out.add(name);
+  }
+  return [...out].sort();
+}
+
+/**
+ * 本协议**装不了**的相对引用：父目录、子目录、非 .mjs/.json 后缀。
+ *
+ * 静默忽略它们等于放行一个永远不会在预检页出现、也永远不会被钉哈希的
+ * 依赖文件。宁可在安装时明确拒绝并列出清单，也不要让人对着
+ * `import_failed: Cannot find module ...` 猜原因。
+ */
+export function scanUnsupportedRelativeRefs(source: string): string[] {
+  const out = new Set<string>();
+  for (const spec of collectRelativeSpecs(source)) {
+    if (spec.startsWith('./') && isSafeDependencyName(spec.slice(2))) continue;
+    out.add(spec);
+  }
+  return [...out].sort();
+}
+
+/**
  * 静态扫描插件源码：只读文本，不 import、不 eval。
  *
  * 哈希算在 `Buffer.from(source, 'utf8')` 上而不是字符串上 —— 落盘写入的正是
@@ -155,9 +285,14 @@ export function scanPluginSource(source: string): PluginSourceFacts {
   }
 
   /* ── provider 列表 ── */
+  /**
+   * 字面量先收集好，供 provider 消歧使用（见 `resolveProviderId`）。
+   * 这不是"猜测"：provider id 就写在源码里，只是从导出名的驼峰还原会丢连字符位置。
+   */
+  const literals = collectProviderLiterals(source);
   const providers: string[] = [];
   for (const name of exportedNames) {
-    const pid = providerIdFromExportName(name);
+    const pid = resolveProviderId(name, literals);
     if (pid && !providers.includes(pid)) providers.push(pid);
   }
   /**
@@ -193,6 +328,21 @@ export function scanPluginSource(source: string): PluginSourceFacts {
   }
   if (providers.length === 0) {
     warnings.push('没能推断出 provider id —— 必须手工填一个，否则清单不合法、加载会直接失败');
+  }
+  /**
+   * provider 与「源码里写了但没被采用」的候选不一致时如实提示。
+   * 装完登不上最常见的原因就是这个：清单里的 id 和插件注册的 id 不是同一个词，
+   * 加载会"成功"、登录方式恒空（D-33 的静默失效）。
+   */
+  const unused = literals.filter((l) => {
+    if (providers.includes(l)) return false;
+    return providers.some((p) => normalizeProviderShape(p) === normalizeProviderShape(l));
+  });
+  if (unused.length > 0) {
+    warnings.push(
+      `provider 名字有歧义：清单取 ${providers.join(', ')}，源码里还出现了 ${unused.join(', ')}`
+      + ' —— 若登录方式为空，请把这里改成插件实际注册的那个 id',
+    );
   }
 
   return {
@@ -241,6 +391,11 @@ export function buildRuntimeManifest(input: {
   description?: string;
   /** 落盘字节数。与 facts.bytes 不一致说明把 A 文件的哈希配到了 B 文件的体积上 */
   bytes?: number;
+  /**
+   * 入口之外的同目录依赖（D-38 多文件包）。每个都必须带服务端**实测**的
+   * sha256 —— 用客户端声明值等于让人给一份没审过的代码背书。
+   */
+  files?: Array<{ name: string; sha256: string }>;
 }): PluginManifest {
   const { id, version, facts } = input;
   if (input.bytes !== undefined && input.bytes !== facts.bytes) {
@@ -270,6 +425,8 @@ export function buildRuntimeManifest(input: {
       sha256: facts.sha256,
       providers: [...facts.providers],
       loginHints: [],
+      /** 老的单文件插件传空数组，schema 逐字兼容 */
+      files: [...(input.files ?? [])],
     },
   };
 }

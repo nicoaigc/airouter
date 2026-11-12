@@ -468,10 +468,11 @@ describe('E. 停用/启用与库的一致性（REQ-11）', () => {
     }
   });
 
-  it('requiredEnv 明确标为可选（授权源迁库后它不再是必需步骤）', async () => {
+  it('立即生效后不再给出任何重启/环境变量指引', async () => {
     /**
-     * 原先给出 `RUNTIME_PLUGINS=<id>` 作为"必须做"的一步。REQ-10 之后
-     * 数据库才是权威 —— 改环境变量对加载决策毫无作用，照着做是纯无用功。
+     * 原先启用后要重启，所以响应里带 `RUNTIME_PLUGINS=<id>` 并标注"可选"。
+     * D-38 之后主路径是热加载成功：既然已生效还让人去改环境变量，
+     * 就是纯误导。重启指引只在热加载失败时出现（见 plugin-enable.test.ts）。
      */
     const { app, loginSessions } = await appWith({ enabledRuntimePlugins: new Set<string>() });
     try {
@@ -480,10 +481,12 @@ describe('E. 停用/启用与库的一致性（REQ-11）', () => {
         payload: { acknowledgedPaths: [], acknowledgedCode: true },
       });
       const body = res.json();
-      expect(body.requiredEnvOptional).toBe(true);
-      expect(body.note).toContain('可选');
-      /* 主语必须是"重启后自动加载"，而不是"去改环境变量" */
-      expect(body.note).toContain('重启');
+      expect(body.enabled).toBe(true);
+      expect(body.hotLoad).toBe('loaded');
+      expect(body.requiredEnvOptional).toBeUndefined();
+      expect(body.requiredEnv).toBeUndefined();
+      expect(body.requiresRestart).toBeUndefined();
+      expect(body.note).toBeUndefined();
     } finally {
       loginSessions.dispose();
       await app.close();

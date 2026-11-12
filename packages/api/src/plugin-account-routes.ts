@@ -33,6 +33,7 @@ import {
 import { pluginProviderType, type RuntimePluginRegistry } from '@airouter/plugins';
 import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
 import { traceIdFor } from './trace';
+import type { PluginHotLoader } from './plugin-hot-load';
 
 const P = '/api/v1/admin';
 
@@ -40,6 +41,8 @@ export interface PluginAccountRoutesOptions {
   database: Database;
   runtimeRegistry?: RuntimePluginRegistry;
   pluginDir: string;
+  /** D-38：建账号前先把已授权的插件补加载，避免造出"能建、登不了"的账号 */
+  hotLoader?: PluginHotLoader;
   guard: <T>(req: FastifyRequest, reply: FastifyReply, run: () => Promise<T>) => Promise<T | void>;
 }
 
@@ -134,6 +137,12 @@ export function registerPluginAccountRoutes(
   }>(`${P}/plugins/:id/accounts`, (req, reply) =>
     guard(req, reply, async () => {
       const pluginId = req.params.id;
+      /**
+       * D-38：账号与凭据都要等插件代码在进程里才有用。这里先自愈加载，
+       * 失败时**不拒绝建账号**（账户是配置，先备好是合法的），但把原因
+       * 原样回给界面 —— 否则使用者只会看到"账号建好了、登录按钮没反应"。
+       */
+      const hot = opts.hotLoader ? await opts.hotLoader.ensureLoaded(pluginId) : null;
       const info = await declared(pluginId);
       if (!info) {
         return reply.code(404).send(errorBody(
@@ -181,6 +190,9 @@ export function registerPluginAccountRoutes(
         data: list.find((v) => v.accountPk === created.accountPk) ?? null,
         slot,
         message: '账号已创建，请在登录抽屉里对这个账号发起登录',
+        ...(hot && !hot.ok
+          ? { warning: `插件代码尚未加载（${hot.status}：${hot.reason ?? '未知原因'}），登录会失败` }
+          : {}),
       };
     })
   );

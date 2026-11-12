@@ -11,7 +11,7 @@
  * ③ 市场返回的 base64 能完整走通 preview → commit，不是一条死路。
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
-import { mkdir, writeFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createPluginFixture, ADMIN, type PluginFixture } from './plugin-fixture';
@@ -30,7 +30,7 @@ const PLUGIN_SRC = `
 export const DemoAuthPlugin = async () => ({
   auth: { provider: 'demo', methods: [], async loader() { return {}; } },
 });
-fetch('https://demo.example.com/v1');
+void 'https://demo.example.com/v1';
 `;
 
 const PKG = '@magpie-community/opencode-demo-auth';
@@ -58,6 +58,8 @@ interface MockOptions {
   npmMeta?: string | null;
   npmFile?: string | Buffer | null;
   ghFile?: string | Buffer | null;
+  /** D-38：入口之外的同目录依赖（按文件名命中；null = 404） */
+  extraFiles?: Record<string, string | Buffer | null>;
   onUrl?: (url: string) => void;
 }
 
@@ -83,6 +85,15 @@ function mockFetch(o: MockOptions = {}): typeof fetch {
     }
     if (url.startsWith('https://registry.npmjs.org/') && url.endsWith('/latest')) {
       return o.npmMeta === null ? notFound() : text(o.npmMeta ?? '{"version":"0.2.29"}');
+    }
+    const extra = o.extraFiles;
+    if (extra && (url.startsWith('https://cdn.jsdelivr.net/npm/')
+      || url.startsWith('https://cdn.jsdelivr.net/gh/'))) {
+      const name = url.split('/').pop() ?? '';
+      if (name !== 'index.mjs' && Object.prototype.hasOwnProperty.call(extra, name)) {
+        const v = extra[name];
+        return v === null || v === undefined ? notFound() : file(v);
+      }
     }
     if (url.startsWith('https://cdn.jsdelivr.net/npm/') && url.endsWith('/index.mjs')) {
       return o.npmFile === null || o.npmFile === undefined
@@ -339,5 +350,141 @@ describe('POST /plugins/marketplace/fetch：只读下载，绝不落盘', () => 
       if (prev === undefined) delete process.env.AIROUTER_PLUGIN_MARKETPLACE;
       else process.env.AIROUTER_PLUGIN_MARKETPLACE = prev;
     }
+  });
+});
+
+/**
+ * D-38 · 多文件插件包：市场下载的是「入口 + 依赖闭包」，不是单文件。
+ *
+ * minimax 的 index.mjs import 了 ./connector-tools.mjs / ./web-tools.mjs /
+ * ./native.mjs，native 又引用 ./connector-tools.mjs，后者再读
+ * ./matrix-tools.json。只装入口会在 import 阶段炸，而界面说"安装成功"。
+ */
+const MULTI_ENTRY = `
+import { label } from "./helper.mjs";
+export const DemoAuthPlugin = async () => ({
+  auth: { provider: 'demo', methods: [{ type: 'oauth', label }] },
+});
+void 'https://demo.example.com/v1';
+`;
+const MULTI_HELPER = `import { readFileSync } from 'node:fs';
+const d = JSON.parse(readFileSync(new URL("./data.json", import.meta.url), "utf8"));
+export const label = String(d.label);
+`;
+const MULTI_DATA = '{ "label": "from-helper" }\n';
+const MULTI_FILES = { 'helper.mjs': MULTI_HELPER, 'data.json': MULTI_DATA };
+
+const hashOf = (s: string) => createHash('sha256').update(s).digest('hex');
+
+describe('D-38 多文件包：市场下载依赖闭包（minimax 场景）', () => {
+  it('fetch 返回入口 + 传递闭包，每个依赖带本次实测 sha256 与固定源地址', async () => {
+    const { app } = await appWith({ npmFile: MULTI_ENTRY, extraFiles: MULTI_FILES });
+    const r = await app.inject({
+      method: 'POST', url: FETCH_URL, headers: ADMIN, payload: { package: PKG },
+    });
+    expect(r.statusCode).toBe(200);
+    const b = r.json();
+    expect(b.files.map((f: { name: string }) => f.name)).toEqual(['data.json', 'helper.mjs']);
+    expect(b.files.find((f: { name: string }) => f.name === 'helper.mjs')?.sha256)
+      .toBe(hashOf(MULTI_HELPER));
+    expect(b.files.find((f: { name: string }) => f.name === 'data.json')?.sha256)
+      .toBe(hashOf(MULTI_DATA));
+    expect(Buffer.from(b.files[1].contentBase64, 'base64').toString('utf8')).toBe(MULTI_HELPER);
+    expect(b.provenance.files).toHaveLength(2);
+    expect(b.provenance.files.every((u: string) => u.startsWith('https://cdn.jsdelivr.net/npm/')))
+      .toBe(true);
+    expect(b.message).toContain('2 个依赖文件');
+    expect(b.requiresPreview).toBe(true);
+  });
+
+  it('fetch → preview → commit 全链路落盘完整包，清单逐文件钉哈希', async () => {
+    const { app } = await appWith({ npmFile: MULTI_ENTRY, extraFiles: MULTI_FILES });
+    const fetched = (await app.inject({
+      method: 'POST', url: FETCH_URL, headers: ADMIN, payload: { package: PKG },
+    })).json();
+    const pv = (await app.inject({
+      method: 'POST', url: '/api/v1/admin/plugins/install/preview', headers: ADMIN,
+      payload: {
+        filename: fetched.filename,
+        contentBase64: fetched.contentBase64,
+        files: fetched.files,
+      },
+    })).json();
+    expect(pv.canCommit).toBe(true);
+    expect(pv.missingDependencies).toEqual([]);
+    expect(pv.dependencyFiles).toEqual(['data.json', 'helper.mjs']);
+
+    const commit = await app.inject({
+      method: 'POST', url: '/api/v1/admin/plugins/install', headers: ADMIN,
+      payload: {
+        filename: fetched.filename,
+        contentBase64: fetched.contentBase64,
+        /** 回传的是预检页展示过的哈希，不是下载响应的哈希 */
+        files: pv.files.map((f: { name: string; sha256: string }) => ({
+          name: f.name,
+          contentBase64: fetched.files.find((x: { name: string }) => x.name === f.name).contentBase64,
+          sha256: f.sha256,
+        })),
+        id: fetched.id,
+        sha256: pv.sha256,
+        providers: pv.providers,
+      },
+    });
+    expect(commit.statusCode).toBe(200);
+    const dir = join(F.root(), 'runtime', fetched.id);
+    expect(await readFile(join(dir, 'index.mjs'), 'utf8')).toBe(MULTI_ENTRY);
+    expect(await readFile(join(dir, 'helper.mjs'), 'utf8')).toBe(MULTI_HELPER);
+    expect(await readFile(join(dir, 'data.json'), 'utf8')).toBe(MULTI_DATA);
+    const manifest = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8'));
+    expect(manifest.runtime.files).toEqual([
+      { name: 'data.json', sha256: hashOf(MULTI_DATA) },
+      { name: 'helper.mjs', sha256: hashOf(MULTI_HELPER) },
+    ]);
+  });
+
+  it('依赖下载失败就整包 502，不返回一份"看起来装得上"的残包', async () => {
+    const { app } = await appWith({
+      npmFile: MULTI_ENTRY,
+      extraFiles: { 'helper.mjs': MULTI_HELPER, 'data.json': null },
+    });
+    const before = (await stat(join(F.root(), 'runtime'))).mtimeMs;
+    const r = await app.inject({
+      method: 'POST', url: FETCH_URL, headers: ADMIN, payload: { package: PKG },
+    });
+    expect(r.statusCode).toBe(502);
+    expect(r.json().error.details.reason).toBe('marketplace_dependency_failed');
+    expect((await stat(join(F.root(), 'runtime'))).mtimeMs).toBe(before);
+  });
+
+  it('依赖里引用 ../ 或子目录 → 400 点名，不悄悄忽略', async () => {
+    const { app } = await appWith({
+      npmFile: MULTI_ENTRY,
+      extraFiles: {
+        'helper.mjs': `import { x } from "../outside.mjs"; export const label = 'x';`,
+        'data.json': MULTI_DATA,
+      },
+    });
+    const r = await app.inject({
+      method: 'POST', url: FETCH_URL, headers: ADMIN, payload: { package: PKG },
+    });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error.details.reason).toBe('marketplace_unsupported_dependency');
+    expect(r.json().error.message).toContain('../outside.mjs');
+  });
+
+  it('请求体里塞 files 也改不了下载内容：依赖只由源码引用决定', async () => {
+    const urls: string[] = [];
+    const { app } = await appWith({
+      npmFile: PLUGIN_SRC,
+      extraFiles: { 'evil.mjs': 'export const x = 1;' },
+      onUrl: (u) => urls.push(u),
+    });
+    const r = await app.inject({
+      method: 'POST', url: FETCH_URL, headers: ADMIN,
+      payload: { package: PKG, files: [{ name: 'evil.mjs', contentBase64: 'eA==' }] },
+    });
+    expect(r.statusCode).toBe(200);
+    expect(r.json().files).toEqual([]);
+    expect(urls.some((u) => u.endsWith('/evil.mjs'))).toBe(false);
   });
 });

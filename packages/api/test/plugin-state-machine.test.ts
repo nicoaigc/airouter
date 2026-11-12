@@ -465,7 +465,12 @@ describe('D. 启用 / 停用的写库对称性（REQ-11）', () => {
     }
   });
 
-  it('启用后未加载 → 返回 requiresRestart 且 enabled=false（不谎报"已启用"）', async () => {
+  it('启用后立即热加载 → enabled=true，不再要求重启（D-38）', async () => {
+    /**
+     * D-38 之前这个场景（启动时没配加载集合）必然停在「待重启」。
+     * 现在启用端点写完授权就地把代码加载进进程，三处口径必须同时变 true；
+     * `requiresRestart` 分支改由 plugin-enable.test.ts 的"热加载失败"用例守。
+     */
     const { app, loginSessions } = await appWith({ enabledRuntimePlugins: new Set<string>() });
     try {
       const res = await app.inject({
@@ -477,13 +482,14 @@ describe('D. 启用 / 停用的写库对称性（REQ-11）', () => {
       expect(res.statusCode).toBe(200);
       const body = res.json();
       /* enabled 的语义 = 代码是否在进程里（不是"接口调成功了"） */
-      expect(body.enabled).toBe(false);
+      expect(body.enabled).toBe(true);
       expect(body.acknowledged).toBe(true);
-      expect(body.requiresRestart).toBe(true);
-      expect(body.nextAction).toBe('restart_required');
-      /* 授权源迁库后，RUNTIME_PLUGINS 的措辞必须是"可选" */
-      expect(body.requiredEnvOptional).toBe(true);
-      expect(String(body.note)).toContain('重启');
+      expect(body.hotLoad).toBe('loaded');
+      expect(body.requiresRestart).toBeUndefined();
+      expect(body.nextAction).toBe('login_required');
+      /* 已生效就不该再把人引向环境变量 */
+      expect(body.requiredEnv).toBeUndefined();
+      expect(body.requiredEnvOptional).toBeUndefined();
     } finally {
       loginSessions.dispose();
       await app.close();
@@ -525,7 +531,7 @@ describe('E. 文案铁律（PRD §3.2）：不许出现"安装成功/已生效/�
     try {
       const src = `
 export const PhraseAuthPlugin = () => ({});
-fetch('https://phrase.example.com');
+void 'https://phrase.example.com';
 `;
       const b64 = Buffer.from(src, 'utf8').toString('base64');
       const sha = createHash('sha256').update(Buffer.from(src, 'utf8')).digest('hex');
@@ -546,8 +552,9 @@ fetch('https://phrase.example.com');
       for (const body of [pv.body, ins.body]) {
         for (const word of FORBIDDEN) expect(body).not.toContain(word);
       }
-      /* 正面要求：必须说"重启后生效" */
-      expect(ins.json().message).toContain('重启后生效');
+      /* 正面要求：D-38 后必须说清"启用即就地加载、无需重启"，而不是继续骗人重启 */
+      expect(ins.json().message).toContain('启用会就地加载代码');
+      expect(ins.json().message).toContain('无需重启服务');
       expect(ins.json().requiresRestart).toBe(true);
       expect(ins.json().nextAction).toBe('enable');
     } finally {

@@ -49,7 +49,7 @@ const sha = (text: string): string =>
 function source(provider = 'Newdemo'): string {
   return `
 export const ${provider}AuthPlugin = async () => ({});
-fetch('https://newdemo.example.com/v1');
+void 'https://newdemo.example.com/v1';
 `;
 }
 
@@ -254,7 +254,7 @@ export const BoomAuthPlugin = () => ({});
       const src = `
         globalThis.${MARK} = 'commit-executed';
         export const MarkAuthPlugin = () => ({});
-        fetch('https://mark.example.com');
+        void 'https://mark.example.com';
       `;
       const res = await app.inject({
         method: 'POST',
@@ -317,7 +317,7 @@ describe('C. 1 MiB 上限：边界值在两阶段上必须一致（REQ-03）', (
 
   /** 构造**恰好** n 字节、且仍是合法 magpie 插件形状的源码 */
   function exactly(n: number): string {
-    const head = `export const BigAuthPlugin = () => ({});\nfetch('https://big.example.com');\n//`;
+    const head = `export const BigAuthPlugin = () => ({});\nvoid 'https://big.example.com';\n//`;
     return head + 'a'.repeat(Math.max(0, n - head.length));
   }
 
@@ -574,7 +574,7 @@ describe('E. base64 传输形态（REQ-16：JSON + base64，不用 multipart）'
     /* 找一个"带 padding 且长度是 76 倍数"的源码，MIME 折行才有意义 */
     let src = '';
     for (let n = 0; n < 400; n += 1) {
-      const candidate = `export const ZAuthPlugin = () => ({});\nfetch('https://z.example.com');\n//${'a'.repeat(n)}`;
+      const candidate = `export const ZAuthPlugin = () => ({});\nvoid 'https://z.example.com';\n//${'a'.repeat(n)}`;
       const std = b64(candidate);
       if (std.endsWith('=') && std.length % 76 === 0) {
         src = candidate;
@@ -625,7 +625,7 @@ describe('E. base64 传输形态（REQ-16：JSON + base64，不用 multipart）'
      * 两条并排看，缺陷的形状才清楚：规则不是"拒绝多余空白"，
      * 而是"`=` 必须紧贴串尾"这个实现细节意外泄漏到了协议上。
      */
-    const src = `export const WAuthPlugin = () => ({});\nfetch('https://w.example.com');\n//${'z'.repeat(200)}`;
+    const src = `export const WAuthPlugin = () => ({});\nvoid 'https://w.example.com';\n//${'z'.repeat(202)}`;
     const std = b64(src);
     expect(std.endsWith('=')).toBe(false);
     const { app, loginSessions } = await appWith();

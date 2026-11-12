@@ -79,6 +79,25 @@ export const runtimeConfigSchema = z.object({
    * 它会要求什么（手机号？浏览器授权？），而不是点了启用才被弹窗吓到。
    */
   loginHints: z.array(z.string().min(1)).default([]),
+  /**
+   * 入口之外的**同目录依赖文件**（D-38 多文件包）。
+   *
+   * 社区插件常把工具函数拆进兄弟文件：`index.mjs` 里
+   * `import ... from "./connector-tools.mjs"`、代码里再
+   * `new URL("./matrix-tools.json", import.meta.url)`。
+   * 只装 index.mjs 会在 import 阶段直接炸，而界面还显示"安装成功"。
+   *
+   * 每个依赖都必须钉 sha256，加载器会在 import 之前逐一复核磁盘字节：
+   * 否则"授权时审的是入口、运行时偷偷换掉依赖"就是一条绕过闸门的旁路。
+   * 文件名严格限定为**同目录**的 .mjs / .json —— 不允许 `..`、不允许子目录，
+   * 因为清单里的路径会直接参与 `join(dir, name)`。
+   *
+   * `default([])` 保证老清单（单文件插件）逐字兼容。
+   */
+  files: z.array(z.object({
+    name: z.string().regex(/^[a-z0-9][a-z0-9._-]*\.(?:mjs|json)$/i),
+    sha256: z.string().min(16),
+  })).max(12).default([]),
 });
 
 export const pluginManifestSchema = z.object({

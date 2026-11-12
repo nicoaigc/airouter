@@ -1,19 +1,21 @@
 /**
- * 启用语义与管理面可见性（D-31 / D-32 / D-33）。
+ * 启用语义与管理面可见性（D-31 / D-32 / D-33 / D-38）。
  *
  * ── 这组测试守的是"启用"这两个字的两种含义 ──
  * 运行时插件的启用分两层：
  *   ① `acknowledgedCode` —— 声明同意在本进程执行第三方代码，接口能做到
- *   ② 代码加载           —— 只能靠 `RUNTIME_PLUGINS` + 重启
+ *   ② 代码加载           —— D-38 起由 `hotLoader` 在授权写库后就地完成
  *
- * 把两者混成一个 `enabled: true` 会制造一种最难自查的状态：
- * 接口说成功、列表说未启用、登录说 not loaded —— 三处说法不一致，
- * 使用者只会在页面之间反复刷新。
+ * 原先 ② 只能重启，于是出现"接口说成功、列表说未启用、登录说 not loaded"
+ * 三处互相矛盾的状态。现在三者必须一致：热加载成功就都 true，失败就如实
+ * 回 `requiresRestart`，绝不谎报。
  *
  * 另外守"可见性"：运行时插件曾经因为 `/plugins` 只查声明式注册表而
  * **在页面上完全不存在**，而端点全都是好用的（D-32）。
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { appendFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { buildApp } from '@airouter/api';
 import { PluginRegistry } from '@airouter/plugins';
 import { getPluginCredential } from '@airouter/storage';
@@ -87,64 +89,90 @@ describe('E. 启用流程：运行时插件不读本机凭据', () => {
 
 describe('E3. 启用返回值必须反映"代码是否真在进程里"', () => {
   /**
-   * ── 这一组针对一个会把人卡死的误导 ──
-   * 运行时插件的启用分两层：
-   *   ① `acknowledgedCode` —— 接口能做到
-   *   ② 代码加载 —— 只能靠 `RUNTIME_PLUGINS` + 重启
-   *
-   * 原先 enable 恒定返回 `enabled: true`。而没配 `RUNTIME_PLUGINS` 时
-   * `rtEntry.plugin` 仍是 null，实测：
-   *   POST /plugins/autoclaw/enable → {"enabled": true}
-   *   GET  /plugins                 → enabled: false
-   *   POST /auth/start              → 404 runtime plugin not loaded
-   * 使用者看到"启用成功"、接着登录失败，而真正要做的事（改配置 + 重启）
-   * 在界面上一次都没出现过。
+   * D-38 之前这一组测的是"没配 RUNTIME_PLUGINS 就得重启"。现在同一个场景
+   * （启动时没加载）在启用后会**就地热加载**，因此断言整个反过来：
+   * 三处口径必须同时变 true，且登录端点当场可用 —— 这正是"装完插件
+   * 新增账号却登不上"那条真实缺陷的回归护栏。
    */
-  it('代码未加载时：enabled=false + requiresRestart + 可照抄的 RUNTIME_PLUGINS', async () => {
-    /* 传空集合 = 声明了启用但代码从未 import（模拟没配 RUNTIME_PLUGINS） */
+  it('启动时未加载：启用后立即热加载成功，无需重启，登录当场可用', async () => {
     const { app, loginSessions } = await F.appWithPlugin({
       enabledRuntimePlugins: new Set<string>(),
     });
     try {
+      /* 启用前：DB 没有授权行，GET 面板不得擅自 import 第三方代码 */
+      const before = await app.inject({
+        method: 'GET', url: '/api/v1/admin/plugins/demo-runtime/auth', headers: ADMIN,
+      });
+      expect(before.json().loaded).toBe(false);
+
       const res = await app.inject({
         method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/enable', headers: ADMIN,
         payload: { acknowledgedPaths: [], acknowledgedCode: true },
       });
-      /* 账户与授权仍然成立 —— 这部分确实成功了 */
       expect(res.statusCode).toBe(200);
       const body = res.json();
-
-      /**
-       * 但 `enabled` 必须是 false：与列表口径一致。
-       * 两处返回不一致时，使用者只会在两个页面之间反复刷新。
-       */
-      expect(body.enabled).toBe(false);
+      expect(body.enabled).toBe(true);
       expect(body.acknowledged).toBe(true);
-      expect(body.requiresRestart).toBe(true);
-      expect(body.nextAction).toBe('restart_required');
-      /* 必须给出可照抄的完整变量值，而不是只说"去配一下" */
-      expect(body.requiredEnv).toMatch(/^RUNTIME_PLUGINS=.*demo-runtime/);
-      /**
-       * `note` 已改成中文（面向使用者的文案必须是中文），且不再把
-       * `RUNTIME_PLUGINS` 说成"必须做"——授权源迁到数据库后（REQ-10），
-       * 改环境变量对加载决策毫无作用。所以这里断言的是"说清了现在登录会失败"
-       * 与"重启才加载"，而不是某句具体英文。
-       */
-      expect(body.note).toContain('登录会失败');
-      expect(body.note).toContain('重启');
-      expect(body.requiredEnvOptional).toBe(true);
+      expect(body.hotLoad).toBe('loaded');
+      expect(body.requiresRestart).toBeUndefined();
+      expect(body.nextAction).toBe('login_required');
 
       /* 列表口径与 enable 口径必须一致 */
       const list = await app.inject({ method: 'GET', url: '/api/v1/admin/plugins', headers: ADMIN });
       const rt = (list.json().data as Array<Record<string, unknown>>)
         .find((p) => p.id === 'demo-runtime');
-      expect(rt!.enabled).toBe(false);
+      expect(rt!.enabled).toBe(true);
 
-      /* 此时登录确实不可用，且报错说的是"未加载"而非"登录失败" */
+      /* 关键：登录方式不再是空数组，auth/start 不再 404 */
       const auth = await app.inject({
         method: 'GET', url: '/api/v1/admin/plugins/demo-runtime/auth', headers: ADMIN,
       });
-      expect(auth.json().loaded).toBe(false);
+      expect(auth.json().loaded).toBe(true);
+      expect(auth.json().methods[0].methods.length).toBeGreaterThan(0);
+      const start = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/auth/start', headers: ADMIN,
+        payload: { provider: 'demo', methodIndex: 0, inputs: { phone: '13800138000' } },
+      });
+      expect(start.statusCode).toBe(200);
+      expect(start.json().sessionId).toBeTruthy();
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('热加载失败时如实要求重启，不把旧状态谎报成"已生效"', async () => {
+    /**
+     * 构造一个真的会失败的热加载：只改入口文件、不动清单。
+     * 于是 DB 指纹与清单仍一致（闸门②第一道过），但 `loadRuntimePlugin`
+     * 的 sha256 闸门会发现文件字节与钉死的值不符 —— 覆盖安装/文件被换的
+     * 同类故障。此时必须回 requiresRestart，而不是 enabled:true。
+     */
+    const { app, loginSessions } = await F.appWithPlugin({
+      enabledRuntimePlugins: new Set<string>(),
+    });
+    try {
+      await appendFile(
+        join(F.root(), 'runtime', 'demo-runtime', 'index.mjs'),
+        '\n// tampered after pinning\n',
+      );
+      const res = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/enable', headers: ADMIN,
+        payload: { acknowledgedPaths: [], acknowledgedCode: true },
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.enabled).toBe(false);
+      expect(body.acknowledged).toBe(true);
+      expect(body.requiresRestart).toBe(true);
+      expect(body.hotLoad).toBe('failed');
+      expect(body.nextAction).toBe('restart_required');
+      expect(body.note).toContain('登录会失败');
+      expect(body.note).toContain('重启');
+      expect(body.note).toContain('sha256_mismatch');
+      /* 待办指引仍要可照抄 */
+      expect(body.requiredEnv).toMatch(/^RUNTIME_PLUGINS=.*demo-runtime/);
+      expect(body.requiredEnvOptional).toBe(true);
     } finally {
       loginSessions.dispose();
       await app.close();

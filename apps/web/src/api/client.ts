@@ -130,6 +130,10 @@ export interface AccountRow {
   anthropicBaseUrl: string | null;
   anthropicAuthStyle: string | null;
   anthropicStreamProtocol: string | null;
+  /** 运行时插件 provider id（D-31）；非插件账户为 null */
+  pluginProvider: string | null;
+  /** 该账户用的插件凭据槽位（D-37）；null 等价 default */
+  pluginSlot: string | null;
   status: string;
   keyCount: number;
 }
@@ -455,9 +459,11 @@ export interface PluginListResponse {
 /** 在线市场类型放在独立文件里：本文件已贴着 800 行门禁（D-36） */
 import type {
   MarketplaceList, MarketplaceFetchResult,
+  PluginPackageFile, PluginPackageFileFact,
 } from './marketplace-types';
 export type {
   MarketplaceEntry, MarketplaceList, MarketplaceFetchResult,
+  PluginPackageFile, PluginPackageFileFact,
 } from './marketplace-types';
 
 /** 登录 / 账号类型同样外置：本文件贴着 800 行门禁（D-37） */
@@ -482,6 +488,12 @@ export interface PluginInstallPreview {
   cdnHosts: string[];
   exportedNames: string[];
   warnings: string[];
+  /** 多文件包：逐文件展示过的名字、体积与实测 sha256（D-38） */
+  files: PluginPackageFileFact[];
+  dependencyFiles: string[];
+  missingDependencies: string[];
+  unsupportedDependencies: string[];
+  unreferencedDependencies: string[];
   exists: boolean;
   /** 目录在但清单坏了：仍可覆盖修复（REQ-22） */
   existingCorrupted: boolean;
@@ -503,7 +515,12 @@ export interface PluginInstallResult {
   bytes: number;
   originalFilename: string;
   version: string;
-  /** 恒 true：代码进进程只有"启动时 import()"一条路 */
+  /** 本次一并落盘并钉进清单的依赖文件 */
+  files: PluginPackageFileFact[];
+  /**
+   * 装完尚未启用。D-38 起「启用」会就地加载代码，无需重启；
+   * 只有覆盖安装（codeStillLoaded=true）才真的只能靠重启换代码。
+   */
   requiresRestart: true;
   nextAction: 'enable';
   overwritten: boolean;
@@ -536,11 +553,13 @@ export interface PluginUninstallResult {
 /** 单个 provider 的登录方式（`GET /plugins/:id/auth`） */
 export interface PluginEnableResult {
   pluginId: string;
-  /** 代码是否真的在进程里（运行时插件没配 RUNTIME_PLUGINS 时为 false） */
+  /** 代码是否真的在进程里（运行时插件没能就地加载时为 false） */
   enabled: boolean;
   /** 本次授权是否已记录（运行时插件专用） */
   acknowledged?: boolean;
-  /** 代码未加载，需改 RUNTIME_PLUGINS 并重启 */
+  /** D-38：热加载结果（loaded / already_loaded / stale_code / …） */
+  hotLoad?: string;
+  /** 代码未加载（多为覆盖安装后旧代码驻留），需重启 */
   requiresRestart?: boolean;
   nextAction?: 'login_required' | 'restart_required';
   /** 可直接照抄的环境变量值，如 `RUNTIME_PLUGINS=autoclaw,foo` */
@@ -746,8 +765,12 @@ export const api = {
       body: { package: pkg },
     }),
 
-  pluginInstallPreview: (body: { filename: string; contentBase64: string }) =>
-    request<PluginInstallPreview>('/plugins/install/preview', { method: 'POST', body }),
+  pluginInstallPreview: (body: {
+    filename: string;
+    contentBase64: string;
+    /** 入口之外的同目录依赖（市场来源时由 fetch 带回） */
+    files?: PluginPackageFile[];
+  }) => request<PluginInstallPreview>('/plugins/install/preview', { method: 'POST', body }),
 
   pluginInstall: (body: {
     filename: string;
@@ -755,6 +778,8 @@ export const api = {
     id: string;
     /** 预检时算出的完整哈希；服务端会重算并比对，不一致即 400 且不写盘 */
     sha256: string;
+    /** 依赖必须回传预检页展示过的 sha256，服务端逐文件重算比对 */
+    files?: PluginPackageFile[];
     /** 人工纠正的 provider（逗号分隔也行，服务端会归一化） */
     providers?: string[];
     version?: string;

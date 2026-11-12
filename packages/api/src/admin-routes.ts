@@ -44,6 +44,7 @@ import {
   AdminError,
 } from '@airouter/admin';
 import type { Database } from '@airouter/storage';
+import { getAccountKey } from '@airouter/storage';
 import { traceIdFor } from './trace';
 
 /** 路径参数 id 的宽松校验：不合规直接 404，不进入业务层。 */
@@ -73,6 +74,35 @@ function requireUuid(id: string | undefined): string {
   return id;
 }
 
+/**
+ * ── 插件账户只读守卫（D-38）──
+ *
+ * 插件账户的 providerType / base_url / plugin_provider / plugin_slot / Key
+ * 全部由插件清单与登录流程决定。在供应商页手改其中任意一项，都会让
+ * 「库里的账户」与「插件运行时」对不上：轻则取不到凭据、重则把带 token 的
+ * 请求打到一个插件根本不认的地址。这类账户只能在插件管理页增删改。
+ *
+ * 判定用 `providerType` 前缀 **或** `pluginProvider` 非空，取并集：
+ * 老数据可能只有其中一列（D-31 之前建的账户、或手工修过库）。
+ *
+ * 只拦 HTTP 入口，不进 admin 包业务函数 —— 插件启用/停用流程会直接调
+ * `patchSupplier` / `changeSupplierStatus` 刷新自己的账户，那是合法的内部写。
+ */
+async function requireEditableSupplier(db: Database, accountPk: string): Promise<void> {
+  const row = await getSupplier(db, accountPk);
+  if (row.providerType.startsWith('plugin:') || row.pluginProvider !== null) {
+    throw AdminError.forbidden(
+      '该账户由插件托管，供应商页只读；请到「插件管理」中启用/停用、新增账号或卸载插件',
+      { reason: 'plugin_managed_readonly', providerType: row.providerType },
+    );
+  }
+}
+
+async function requireEditableKey(db: Database, keyPk: string): Promise<void> {
+  const found = await getAccountKey(db, keyPk);
+  if (found) await requireEditableSupplier(db, found.accountPk);
+}
+
 export function registerAdminRoutes(app: FastifyInstance, db: Database): void {
   const P = '/api/v1/admin';
 
@@ -86,67 +116,105 @@ export function registerAdminRoutes(app: FastifyInstance, db: Database): void {
 
   app.post(`${P}/suppliers`, (req, reply) =>
     guard(req, reply, async () => {
+      /* 不能从供应商页手工造一个 plugin:* 账户：它不会有任何凭据关联 */
+      const b = req.body as Record<string, unknown> | null;
+      if (b && typeof b.providerType === 'string' && b.providerType.startsWith('plugin:')) {
+        throw AdminError.forbidden(
+          '插件账户由插件管理页创建，供应商页不可手工新建',
+          { reason: 'plugin_managed_readonly', providerType: b.providerType },
+        );
+      }
       const row = await createSupplier(db, req.body);
       return reply.code(201).send(row);
     })
   );
 
   app.patch<{ Params: { id: string } }>(`${P}/suppliers/:id`, (req, reply) =>
-    guard(req, reply, () => patchSupplier(db, requireUuid(req.params.id), req.body))
+    guard(req, reply, async () => {
+      const id = requireUuid(req.params.id);
+      await requireEditableSupplier(db, id);
+      return patchSupplier(db, id, req.body);
+    })
   );
 
   /**
    * 启停与更新分开：POST 语义是「执行一个动作」而非「改一个字段」。
    * 用 PATCH /suppliers/:id { status } 也能实现，但那样前端两个按钮
    * 会共用同一个错误处理路径，失败时无法区分是"改名失败"还是"停用失败"。
+   *
+   * 插件账户的启停同样收敛到插件管理页：两边都能改状态会让「插件已停用、
+   * 账户却 active」这种组合悄悄出现，而选路只看账户状态。
    */
   app.post<{ Params: { id: string } }>(`${P}/suppliers/:id/enable`, (req, reply) =>
-    guard(req, reply, () =>
-      changeSupplierStatus(db, requireUuid(req.params.id), { ...(req.body as object), status: 'active' })
-    )
+    guard(req, reply, async () => {
+      const id = requireUuid(req.params.id);
+      await requireEditableSupplier(db, id);
+      return changeSupplierStatus(db, id, { ...(req.body as object), status: 'active' });
+    })
   );
 
   app.post<{ Params: { id: string } }>(`${P}/suppliers/:id/disable`, (req, reply) =>
-    guard(req, reply, () =>
-      changeSupplierStatus(db, requireUuid(req.params.id), { ...(req.body as object), status: 'disabled' })
-    )
+    guard(req, reply, async () => {
+      const id = requireUuid(req.params.id);
+      await requireEditableSupplier(db, id);
+      return changeSupplierStatus(db, id, { ...(req.body as object), status: 'disabled' });
+    })
   );
 
   app.delete<{ Params: { id: string } }>(`${P}/suppliers/:id`, (req, reply) =>
-    guard(req, reply, () => removeSupplier(db, requireUuid(req.params.id)))
+    guard(req, reply, async () => {
+      const id = requireUuid(req.params.id);
+      await requireEditableSupplier(db, id);
+      return removeSupplier(db, id);
+    })
   );
 
   /* ── 账户下的上游 Key ───────────────────────────────────── */
 
+  /* 查看仍放行：只读不会破坏插件与账户的对应关系 */
   app.get<{ Params: { id: string } }>(`${P}/suppliers/:id/keys`, (req, reply) =>
     guard(req, reply, () => listKeys(db, requireUuid(req.params.id)))
   );
 
   app.post<{ Params: { id: string } }>(`${P}/suppliers/:id/keys`, (req, reply) =>
     guard(req, reply, async () => {
-      const row = await addKey(db, requireUuid(req.params.id), req.body);
+      const id = requireUuid(req.params.id);
+      await requireEditableSupplier(db, id);
+      const row = await addKey(db, id, req.body);
       return reply.code(201).send(row);
     })
   );
 
   app.patch<{ Params: { id: string } }>(`${P}/keys/:id`, (req, reply) =>
-    guard(req, reply, () => patchKey(db, requireUuid(req.params.id), req.body))
+    guard(req, reply, async () => {
+      const id = requireUuid(req.params.id);
+      await requireEditableKey(db, id);
+      return patchKey(db, id, req.body);
+    })
   );
 
   app.post<{ Params: { id: string } }>(`${P}/keys/:id/enable`, (req, reply) =>
-    guard(req, reply, () =>
-      changeKeyStatus(db, requireUuid(req.params.id), { ...(req.body as object), status: 'active' })
-    )
+    guard(req, reply, async () => {
+      const id = requireUuid(req.params.id);
+      await requireEditableKey(db, id);
+      return changeKeyStatus(db, id, { ...(req.body as object), status: 'active' });
+    })
   );
 
   app.post<{ Params: { id: string } }>(`${P}/keys/:id/disable`, (req, reply) =>
-    guard(req, reply, () =>
-      changeKeyStatus(db, requireUuid(req.params.id), { ...(req.body as object), status: 'disabled' })
-    )
+    guard(req, reply, async () => {
+      const id = requireUuid(req.params.id);
+      await requireEditableKey(db, id);
+      return changeKeyStatus(db, id, { ...(req.body as object), status: 'disabled' });
+    })
   );
 
   app.delete<{ Params: { id: string } }>(`${P}/keys/:id`, (req, reply) =>
-    guard(req, reply, () => removeKey(db, requireUuid(req.params.id)))
+    guard(req, reply, async () => {
+      const id = requireUuid(req.params.id);
+      await requireEditableKey(db, id);
+      return removeKey(db, id);
+    })
   );
 
   /* ── 模型别名与绑定 ─────────────────────────────────────── */

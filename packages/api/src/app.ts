@@ -11,12 +11,10 @@ import {
   type RuntimePluginRegistry,
 } from '@airouter/plugins';
 import {
-  DEFAULT_PLUGIN_SLOT,
   backfillPluginRegistry,
   listPluginRegistry,
   loadRateLimitStrategies,
   resolveEnabledPluginIds,
-  setPluginCredential,
   type Database,
   type EnabledResolution,
   type RetentionPolicy,
@@ -33,8 +31,9 @@ import { registerCircuitRoutes } from './circuit-routes';
 import { registerPortabilityRoutes } from './portability-routes';
 import { registerCatalogRoutes } from './catalog-routes';
 import { registerPluginRoutes } from './plugin-routes';
+import { createPluginHotLoader, type PluginHotLoader } from './plugin-hot-load';
+import { createPluginAuthHost } from './plugin-auth-host';
 import { traceIdFor, markRequestStart } from './trace';
-import { pluginSlotContext } from './plugin-slot-context';
 import { createLegacyMarker } from './legacy-paths';
 import { hasBodyMethod, logPayloadTooLarge, payloadTooLargeBody } from './body-limit';
 
@@ -280,6 +279,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    */
   const runtimeRegistry = options.runtimePlugins ?? createRuntimePluginRegistry();
   const loginSessions = options.loginSessions ?? new LoginSessionManager();
+  /** D-38：热加载器与启动加载共用同一个 host，因此装配在下方 database 分支里 */
+  let hotLoader: PluginHotLoader | undefined;
   if (options.database) {
     /**
      * ── 授权源求解：DB 覆盖 env，绝不并集（REQ-10 / §3.3）──
@@ -318,42 +319,30 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       );
     }
 
+    /**
+     * 宿主回调只构造一次：启动加载与 D-38 热加载必须用**同一个** host。
+     * 构造过程见 plugin-auth-host.ts（含 D-37 的槽位上下文）。
+     */
+    const pluginAuthHost = createPluginAuthHost({
+      db: options.database,
+      runtimeRegistry,
+      log: app.log,
+    });
+
     const rtLoad = await loadRuntimePluginsFromDir(
       runtimeRegistry,
       pluginDir,
       enabledIds,
-      {
-        auth: {
-          set: async (provider, auth) => {
-            /**
-             * 通过 provider 反查插件 id：插件的 `auth.set` 只知道自己叫什么 provider。
-             * 查不到时**静默丢弃**是错的 —— 那会让"续期成功了但没存下来"
-             * 变成一件无声无息的事，下次过期才发现。记 warn。
-             */
-            const found = runtimeRegistry.findByProvider(provider);
-            if (!found) {
-              app.log.warn({ provider }, '[plugins] runtime plugin called auth.set for unknown provider');
-              return;
-            }
-            const a = auth as Record<string, unknown>;
-            await setPluginCredential(options.database!, {
-              pluginId: found.entry.id,
-              provider,
-              /**
-               * D-37：取"当前正在执行的是哪个账号"的异步上下文。
-               * 没有上下文（例如插件在启动阶段自己回写）才回落到 default。
-               */
-              slot: pluginSlotContext.getStore() ?? DEFAULT_PLUGIN_SLOT,
-              accessToken: String(a.access ?? ''),
-              refreshToken: (a.refresh as string | undefined) ?? null,
-              expiresAt: typeof a.expires === 'number' ? a.expires : null,
-              accountId: (a.accountId as string | undefined) ?? null,
-              meta: null,
-            });
-          },
-        },
-      },
+      pluginAuthHost,
     );
+
+    hotLoader = createPluginHotLoader({
+      db: options.database,
+      runtimeRegistry,
+      pluginDir,
+      host: pluginAuthHost,
+      log: app.log,
+    });
     if (rtLoad.loaded.length > 0) {
       app.log.info({ loaded: rtLoad.loaded }, '[plugins] 运行时插件已加载');
     }
@@ -773,6 +762,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       runtimeRegistry,
       loginSessions,
       pluginDir,
+      ...(hotLoader ? { hotLoader } : {}),
       ...(options.pluginHomeDir ? { homeDir: options.pluginHomeDir } : {}),
       ...(options.marketplaceFetchImpl
         ? { marketplaceFetchImpl: options.marketplaceFetchImpl }

@@ -22,7 +22,9 @@ import {
   buildRuntimeManifest,
   PLUGIN_ID_RE,
   RESERVED_PLUGIN_IDS,
+  collectProviderLiterals,
   providerIdFromExportName,
+  resolveProviderId,
   scanPluginFile,
   scanPluginSource,
 } from '@airouter/plugins';
@@ -215,5 +217,63 @@ describe('F. 警告文案指向真因', () => {
     expect(f.providers).toEqual([]);
     /* 文案要能让人知道后果：清单不合法 → 加载直接失败 */
     expect(f.warnings.join()).toContain('加载');
+  });
+});
+
+/**
+ * D-40 · 驼峰歧义：`MiniMaxCode` 该切成 `minimax-code` 还是 `mini-max-code`？
+ *
+ * 连字符位置无法从驼峰还原 —— 这是信息丢失，不是 bug。但名字**写在源码里**，
+ * 所以可以从字面量消歧。这一点必须钉住，因为错判的代价不是"名字难看"：
+ * 加载器的宽松匹配照样命中导出名 → 插件加载"成功"，
+ * 而 `methodsOf` 比对 `auth.provider === provider` 失败 → 登录方式恒空。
+ * 界面说"这个 provider 不支持登录"，真实原因是两个 id 不是同一个词。
+ */
+describe('E. provider 消歧：驼峰切分有歧义时以源码字面量为准', () => {
+  it('minimax 的真实形状：两个导出各自反推成插件自己注册的 id', () => {
+    const SRC = `
+      const SITES = {
+        "minimax-code": { id: "minimax-code", name: "MiniMax Code" },
+        "minimax-code-global": { id: "minimax-code-global", name: "MiniMax Code (Global)" },
+      }
+      export const MiniMaxCodeAuthPlugin = makePlugin(SITES["minimax-code"])
+      export const MiniMaxCodeGlobalAuthPlugin = makePlugin(SITES["minimax-code-global"])
+    `;
+    const f = scanPluginSource(SRC);
+    /* 朴素切分会得到 mini-max-code / mini-max-code-global —— 两个都登不上 */
+    expect(providerIdFromExportName('MiniMaxCodeAuthPlugin')).toBe('mini-max-code');
+    expect(f.providers).toEqual(['minimax-code', 'minimax-code-global']);
+  });
+
+  it('字面量里没有同形候选时保留朴素结果，不凭空造名字', () => {
+    const f = scanPluginSource(`
+      export const AutoclawCnAuthPlugin = () => ({});
+      const url = 'https://autoclaw.example.com';
+    `);
+    expect(f.providers).toEqual(['autoclaw-cn']);
+  });
+
+  it('多个同形候选时取朴素值（不猜），并在 warnings 里点出歧义', () => {
+    const f = scanPluginSource(`
+      const a = "mini-max-code";
+      const b = "minimax-code";
+      export const MiniMaxCodeAuthPlugin = () => ({});
+    `);
+    expect(f.providers).toEqual(['mini-max-code']);
+    expect(f.warnings.join(' ')).toContain('歧义');
+    expect(f.warnings.join(' ')).toContain('minimax-code');
+  });
+
+  it('大写开头的字符串不算 provider 候选（类型名/消息不该被误收）', () => {
+    const lits = collectProviderLiterals(`
+      const t = "MiniMaxCode"; const u = "UPPER"; const ok = "minimax-code";
+    `);
+    expect(lits).toEqual(['minimax-code']);
+  });
+
+  it('resolveProviderId 对非 AuthPlugin 导出返回 null（不把辅助函数当 provider）', () => {
+    expect(resolveProviderId('makePlugin', [])).toBeNull();
+    expect(resolveProviderId('AuthPlugin', [])).toBeNull();
+    expect(resolveProviderId('_internal', [])).toBeNull();
   });
 });

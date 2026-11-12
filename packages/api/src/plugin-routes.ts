@@ -22,7 +22,7 @@
  * 不需要重启。这是"伪装成账户"这个设计的另一个好处。
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { errorBody, ERROR_CODES, type PluginManifest } from '@airouter/contracts';
+import { errorBody, ERROR_CODES } from '@airouter/contracts';
 import {
   materializePlugin,
   pluginIdFromProviderType,
@@ -53,7 +53,9 @@ import { registerPluginAccountRoutes } from './plugin-account-routes';
 import { registerPluginInstallRoutes } from './plugin-install-routes';
 import { registerPluginMarketplaceRoutes } from './plugin-marketplace-routes';
 import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
+import { firstDeclaredHost, runtimeEnvWith } from './plugin-route-utils';
 import { buildPluginListView, type PluginState } from './plugin-summary';
+import type { HotLoadResult, PluginHotLoader } from './plugin-hot-load';
 import { traceIdFor } from './trace';
 
 const P = '/api/v1/admin';
@@ -88,6 +90,11 @@ export interface PluginRoutesOptions {
   pluginDir?: string;
   /** 测试注入：在线市场不真联网（D-36） */
   marketplaceFetchImpl?: typeof fetch;
+  /**
+   * D-38 热加载器。不传时退回旧行为（启用后需重启），仅供未装配 database
+   * 的极简 buildApp 调用；正常服务一定带它。
+   */
+  hotLoader?: PluginHotLoader;
 }
 
 export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOptions): void {
@@ -213,11 +220,11 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
         /**
          * 磁盘上有、注册表里没有 → 启动之后才装的插件（GAP-03）。
          *
-         * 用磁盘清单现补一个 entry。**不能就地加载代码**：`import()` 一个新插件
-         * 需要热替换注册表里所有引用（`findByProvider`、在途请求持有的 fetch），
-         * 风险远大于收益，那也是本需求明确不做的事。所以这里补的 entry 是
-         * `plugin: null`，`loadOutcome: 'skipped_not_enabled'` —— 语义正是
-         * "还没进过启动加载"，状态会如实变成 `awaiting_restart`。
+         * 用磁盘清单现补一个 entry。**这里不 import 代码**：加载发生在授权
+         * 写库之后的 `hotLoader.ensureLoaded`（D-38），它要核对 DB 授权与
+         * 代码指纹，不能在一个"读-判断"动作里顺手执行第三方代码。
+         * 补的 entry 是 `plugin: null` / `skipped_not_enabled`，语义正是
+         * "还没进过启动加载"；热加载成功后会被替换成 `loaded`。
          *
          * `!rtEntry` 这个条件是必须的：entry 已存在时**绝不能覆盖**。
          * 覆盖会把 `plugin` 从已加载的实例改成 null —— 于是"启用一个正在运行的
@@ -265,12 +272,11 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
 
       /**
        * 运行时插件的"启用"有两层含义：
-       *   ① 声明同意执行代码（`acknowledgedCode`）—— 这是闸门③
-       *   ② 代码已加载（`enabledRuntimePlugins` 在启动时传入）
+       *   ① 声明同意执行代码（`acknowledgedCode`）—— 闸门③，本次请求完成
+       *   ② 代码已加载 —— D-38 起由 `hotLoader` 在授权写库后就地完成
        *
-       * 当前实现里 ② 只能通过重启完成：动态 import 一个新插件
-       * 需要热替换注册表里所有引用，风险远大于收益。所以这里如实
-       * 告诉使用者"要重启"，而不是假装启用了。
+       * 只有「同 id 已有代码实例」的覆盖安装无法就地替换（Node 不能 unloading
+       * ESM），那时才如实回 `requiresRestart`。不再一律要求重启。
        */
       if (summary.executionModel === 'runtime' && !rtEntryAfter) {
         return reply.code(404).send(errorBody(
@@ -513,27 +519,39 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
       }
 
       /**
+       * ── D-38：授权写库之后，立刻把代码补加载进进程 ──
+       *
+       * 顺序不能反：热加载器只认 `plugin_registry.enabled=true`，先加载会
+       * 因为"未授权"拒绝。这里失败不回滚启用 —— 授权与账户都是有效状态，
+       * 只是代码暂缺，界面会如实显示待重启；把整次启用回滚掉反而让使用者
+       * 连"为什么没生效"都看不到。
+       */
+      let hot: HotLoadResult | null = null;
+      if (summary.executionModel === 'runtime' && opts.hotLoader) {
+        hot = await opts.hotLoader.ensureLoaded(pluginId);
+        if (!hot.ok) {
+          req.log.warn(
+            { pluginId, status: hot.status, reason: hot.reason },
+            '[plugins] 启用后热加载未成功，插件保持待重启状态',
+          );
+        }
+      }
+      /** 热加载可能刚改过注册表，必须重取，不能用 239 行那份快照 */
+      const rtNow = opts.runtimeRegistry?.get(pluginId) ?? rtEntryAfter;
+
+      /**
        * ── `enabled` 必须反映**代码是否真的在进程里**，不是"接口调成功了" ──
        *
-       * 运行时插件的启用分两层（见上方注释）：
-       *   ① `acknowledgedCode` —— 本次请求能做到
-       *   ② 代码加载 —— 只能靠 `RUNTIME_PLUGINS` + 重启
+       * 原先这里恒定返回 `enabled: true`，而代码没加载时 `rtEntry.plugin` 仍是
+       * `null`。实测后果：POST /enable → {"enabled": true}，随后 GET /plugins
+       * 说 enabled:false、POST /auth/start 直接 404 —— 使用者看到"启用成功"
+       * 然后登录失败，且不知道差在哪。
        *
-       * 原先这里恒定返回 `enabled: true`，而没配 `RUNTIME_PLUGINS` 时
-       * `rtEntry.plugin` 仍是 `null`。实测后果：
-       *   POST /plugins/autoclaw/enable → {"enabled": true}
-       *   GET  /plugins                 → enabled: false
-       *   POST /auth/start              → 404 runtime plugin not loaded
-       * 使用者看到"启用成功"，然后登录失败，且不知道差在哪 ——
-       * 而真正要做的事（改配置 + 重启）在界面上一次都没提过。
-       *
-       * 所以这里拆成两个字段：
-       *   `enabled`       = 代码已加载（与列表口径一致，避免两处互相矛盾）
-       *   `acknowledged`  = 本次授权已记录（账户已建好，等代码加载）
-       * 再加 `requiresRestart` 与 `RUNTIME_PLUGINS=<id>` 的具体指引。
+       * D-38 之后主路径是热加载成功，`codeLoaded` 当场为真；只有覆盖安装
+       * （同 id 已有代码实例）、磁盘清单损坏或指纹不符时才落到 requiresRestart。
        */
       const codeLoaded = summary.executionModel === 'runtime'
-        ? rtEntryAfter?.plugin !== null && rtEntryAfter?.plugin !== undefined
+        ? rtNow?.plugin !== null && rtNow?.plugin !== undefined && (hot ? hot.ok : true)
         : true;
 
       return {
@@ -542,10 +560,7 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
         ...(summary.executionModel === 'runtime'
           ? {
               acknowledged: true,
-              /**
-               * 没加载时必须把"下一步动作"写成可照抄的形式。
-               * 只说"需要重启"仍会让人去猜变量名和格式。
-               */
+              ...(hot ? { hotLoad: hot.status } : {}),
               ...(codeLoaded
                 ? {}
                 : {
@@ -565,8 +580,13 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
                     requiredEnvOptional: true,
                     note:
                       '已记录执行授权并建好账户，但插件代码**还没有加载** —— 现在登录会失败。'
-                      + '重启服务后会自动加载（授权已写进数据库，无需修改 RUNTIME_PLUGINS）。'
+                      + (hot?.ok === false
+                        ? ` 本次即时加载未成功（${hot.status}：${hot.reason ?? '未知原因'}）。`
+                        : '')
+                      + ' 常见原因是覆盖安装了已驻留的旧代码（Node 无法卸下已载入的模块）；'
+                      + ' 重启服务后会自动加载新版本（授权已写进数据库，无需修改 RUNTIME_PLUGINS）。'
                       + ` \`RUNTIME_PLUGINS=${runtimeEnvWith(pluginId)}\` 仅在你不使用界面时需要，属可选兼容层。`,
+                    ...(hot?.ok === false ? { hotLoadReason: hot.reason ?? null } : {}),
                   }),
               ...(codeLoaded
                 ? {
@@ -708,6 +728,7 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
     database: db,
     ...(opts.runtimeRegistry ? { runtimeRegistry: opts.runtimeRegistry } : {}),
     ...(opts.loginSessions ? { loginSessions: opts.loginSessions } : {}),
+    ...(opts.hotLoader ? { hotLoader: opts.hotLoader } : {}),
     guard,
   });
 
@@ -716,6 +737,7 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
     database: db,
     pluginDir,
     ...(opts.runtimeRegistry ? { runtimeRegistry: opts.runtimeRegistry } : {}),
+    ...(opts.hotLoader ? { hotLoader: opts.hotLoader } : {}),
     guard,
   });
 
@@ -749,33 +771,4 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
       ...(opts.marketplaceFetchImpl ? { fetchImpl: opts.marketplaceFetchImpl } : {}),
     });
   }
-}
-
-/**
- * 把 `id` 加进当前 `RUNTIME_PLUGINS`，返回可直接照抄的完整值。
- *
- * 为什么返回整个变量值而不是只返回 id：使用者要改的是**环境变量**，
- * 而它可能是逗号分隔的一串。只给 id 的话得自己拼、自己判断要不要加逗号，
- * 而这正是最容易出现 `autoclaw,,workbuddy` 或漏掉旧值的地方。
- *
- * 顺序保留已有项（人写的顺序通常有意义），新 id 追加到末尾。
- */
-function runtimeEnvWith(id: string): string {
-  const raw = process.env.RUNTIME_PLUGINS ?? '';
-  const ids = raw.split(',').map((s) => s.trim()).filter(Boolean);
-  if (!ids.includes(id)) ids.push(id);
-  return ids.join(',');
-}
-
-/**
- * 取运行时插件声明的第一个出站域名，拼成一个合法 URL。
- *
- * 账户行的 `openai_base_url` 是 NOT NULL 语义上的必需字段（候选展开会用
- * `if (!baseUrl) continue` 跳过空值账户），所以必须给一个**合法**占位。
- * 用插件自己声明的域名而不是编一个：万一某条路径真的用了它，
- * 请求仍落在插件声明过的范围内，不会意外打到一个无关的站点。
- */
-function firstDeclaredHost(manifest: PluginManifest): string | null {
-  const host = manifest.permissions.allowedOutboundHosts[0];
-  return host ? `https://${host}` : null;
 }

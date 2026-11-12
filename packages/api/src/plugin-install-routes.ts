@@ -24,7 +24,14 @@
  *
  * ── 文案铁律（PRD §3.2）──
  * 任何 `message` 都不许出现「安装成功」「已生效」「点击即可使用」。
- * 安装只产出「已安装，重启后生效」—— 代码进进程只有"启动时 import()"一条路。
+ * 装完只是落盘：D-38 起由「启用」就地 `import()` 代码，不必重启服务；
+ * 但**覆盖安装**时旧 ESM 已驻留内存，Node 卸不掉，那一支仍必须如实说要重启。
+ *
+ * ── 多文件包（D-38）──
+ * `files` 是入口之外的一组同目录依赖，每个都钉 sha256 写进清单。
+ * 只钉入口是不够的：`import "./helper.mjs"` 会在运行时把 helper 拉进进程，
+ * 而它从没在预检页上出现过。所以这里还要算**传递闭包**，缺一个依赖就拒绝
+ * 落盘，而不是装出一个 import 阶段才炸的残包。
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { errorBody, ERROR_CODES } from '@airouter/contracts';
@@ -55,6 +62,13 @@ import {
   runtimeRootOf,
   writeStaged,
 } from './plugin-disk';
+import {
+  checkDependencyClosure,
+  decodePackageFiles,
+  MAX_PLUGIN_FILE_BYTES,
+  packageFileFacts,
+  type PackageFileIssue,
+} from './plugin-package';
 import { traceIdFor } from './trace';
 
 const P = '/api/v1/admin';
@@ -67,7 +81,7 @@ const P = '/api/v1/admin';
  * 所以超限不做截断 —— 截断后的代码永不会等于源文件哈希，加载必然
  * `sha256_mismatch`，那才是真正查不出来的坑。
  */
-export const MAX_PLUGIN_BYTES = 1024 * 1024;
+export const MAX_PLUGIN_BYTES = MAX_PLUGIN_FILE_BYTES;
 
 const BASE64_RE = /^[A-Za-z0-9+/\r\n\t ]+={0,2}$/;
 
@@ -137,8 +151,8 @@ function decodeUpload(raw: unknown): Decoded {
   if (!filename.toLowerCase().endsWith('.mjs')) {
     return {
       ok: false, status: 400, reason: 'install_not_mjs',
-      message: `只支持单文件 .mjs（magpie 插件），收到的是 "${filename}"。`
-        + '不支持从 URL 下载，也不支持多文件或含 node_modules 的包',
+      message: `插件入口必须是 .mjs（magpie 插件），收到的是 "${filename}"。`
+        + '同目录依赖请放进 files 数组；不接受 URL，也不接受含 node_modules 的包',
     };
   }
   if (!BASE64_RE.test(contentBase64)) {
@@ -219,6 +233,20 @@ function normalizeProviders(input: unknown): {
   return { providers, invalid };
 }
 
+/** 依赖文件的统一错误出口（preview / commit 共用同一套文案与 reason） */
+function filesError(
+  reply: FastifyReply,
+  req: FastifyRequest,
+  issue: PackageFileIssue,
+): unknown {
+  return reply.code(issue.status).send(errorBody(
+    ERROR_CODES.INVALID_REQUEST,
+    issue.message,
+    traceIdFor(req),
+    { reason: issue.reason, ...(issue.details ?? {}) },
+  ));
+}
+
 export function registerPluginInstallRoutes(
   app: FastifyInstance,
   opts: PluginInstallRoutesOptions,
@@ -251,6 +279,18 @@ export function registerPluginInstallRoutes(
       const existing = await readExistingManifest(root, id);
 
       /**
+       * 依赖文件在预检阶段就**完整解码 + 重算哈希**（不落盘）。
+       * 预览页必须把每个依赖的名字、字节数、sha256 摆出来让人看过，
+       * 否则"同权限执行"的知情同意只覆盖了入口那一个文件。
+       */
+      const decodedFiles = decodePackageFiles(
+        (req.body as Record<string, unknown> | null)?.files,
+        decoded.bytes,
+      );
+      if (!decodedFiles.ok) return filesError(reply, req, decodedFiles.issue);
+      const closure = checkDependencyClosure(decoded.source, decodedFiles.files);
+
+      /**
        * id 非法时**不返回 400**，而是如实给出 `canCommit: false` + `blockReason`。
        *
        * REQ-04 明确要求"允许用户在预览页改 id，改动后重新校验" —— 用 400
@@ -260,6 +300,8 @@ export function registerPluginInstallRoutes(
       const blockReasons: string[] = [];
       if (!idCheck.ok) blockReasons.push(idCheck.reason);
       if (facts.providers.length === 0) blockReasons.push('install_no_provider');
+      if (closure.unsupported.length > 0) blockReasons.push('install_unsupported_dependency');
+      if (closure.missing.length > 0) blockReasons.push('install_missing_dependency');
 
       const corrupted = existing !== null && 'corrupted' in existing;
       const exists = existing !== null;
@@ -278,6 +320,12 @@ export function registerPluginInstallRoutes(
         cdnHosts: facts.cdnHosts,
         exportedNames: facts.exportedNames,
         warnings: facts.warnings,
+        /** 多文件包：预检页要逐个展示的依赖摘要（含服务端实测 sha256） */
+        files: packageFileFacts(decodedFiles.files),
+        dependencyFiles: closure.required,
+        missingDependencies: closure.missing,
+        unsupportedDependencies: closure.unsupported,
+        unreferencedDependencies: closure.unreferenced,
         exists,
         /** 目录在、清单坏了：允许以覆盖方式修复（REQ-22），故仍可 commit */
         existingCorrupted: corrupted,
@@ -308,6 +356,35 @@ export function registerPluginInstallRoutes(
           traceIdFor(req),
           { reason: decoded.reason, ...(decoded.details ?? {}) },
         ));
+      }
+
+      /**
+       * 依赖文件：commit 阶段要求回传预检页展示过的 sha256，并逐文件重算比对。
+       * 之后再做传递闭包检查 —— 少了这个，客户端可以只提交部分依赖，
+       * 让入口去 import 一份从未被钉住、也没被任何人审过的文件。
+       */
+      const decodedFiles = decodePackageFiles(body.files, decoded.bytes, {
+        requireDeclaredSha256: true,
+      });
+      if (!decodedFiles.ok) return filesError(reply, req, decodedFiles.issue);
+      const closure = checkDependencyClosure(decoded.source, decodedFiles.files);
+      if (closure.missing.length > 0) {
+        return filesError(reply, req, {
+          status: 400,
+          reason: 'install_missing_dependency',
+          details: { missing: closure.missing, declared: decodedFiles.files.map((f) => f.name) },
+          message: `入口或依赖引用了未提供的同目录文件（${closure.missing.join(', ')}）—— `
+            + '只装入口会在 import 阶段直接失败，未写入任何文件',
+        });
+      }
+      if (closure.unsupported.length > 0) {
+        return filesError(reply, req, {
+          status: 400,
+          reason: 'install_unsupported_dependency',
+          details: { unsupported: closure.unsupported },
+          message: `存在本协议无法安装的相对引用（${closure.unsupported.join(', ')}）—— `
+            + '只允许同目录下的裸 .mjs / .json 文件，未写入任何文件',
+        });
       }
 
       /* ── ③ id 以 commit 请求为准重新校验（preview 允许改 id，缓存会指错目标）── */
@@ -412,6 +489,8 @@ export function registerPluginInstallRoutes(
         version,
         facts: manifestFacts,
         bytes: facts.bytes,
+        /** 每个依赖的 sha256 都是本次请求体解码后的实测值，不取客户端声明 */
+        files: decodedFiles.files.map((f) => ({ name: f.name, sha256: f.sha256 })),
       });
       const manifestJson = JSON.stringify(
         /**
@@ -423,9 +502,15 @@ export function registerPluginInstallRoutes(
         2,
       ) + '\n';
 
-      /* ── 落盘：临时目录 → rename，避免"入口已换、清单还是旧的"窗口 ── */
+      /* ── 落盘：入口 + 依赖 + 清单同处临时目录 → 一次 rename，避免半装窗口 ── */
       try {
-        await writeStaged(root, id, decoded.source, manifestJson);
+        await writeStaged(
+          root,
+          id,
+          decoded.source,
+          manifestJson,
+          decodedFiles.files.map((f) => ({ name: f.name, content: f.content })),
+        );
       } catch (err) {
         req.log.error({ error: (err as Error).message }, '[plugins] install write failed');
         return reply.code(500).send(errorBody(
@@ -505,7 +590,13 @@ export function registerPluginInstallRoutes(
         bytes: facts.bytes,
         originalFilename: decoded.filename,
         version,
-        /** 唯一允许的说法：已安装，重启后生效 */
+        /** 本次一并落盘并钉哈希的依赖文件 */
+        files: packageFileFacts(decodedFiles.files),
+        /**
+         * 装完尚未启用 —— 但 D-38 起「启用」会就地加载代码，
+         * 所以这里的 true 只表示"此刻代码还不在进程里"，不是"必须重启服务"。
+         * 覆盖安装（codeStillLoaded=true）才是真正只能靠重启换代码的一支。
+         */
         requiresRestart: true as const,
         /**
          * ── `nextAction` 为什么仍然是 `'enable'` ──
@@ -518,9 +609,10 @@ export function registerPluginInstallRoutes(
          * 列表补上"磁盘有、注册表无"的条目，enable 从磁盘清单现补 entry
          * 再走授权流程（见 `plugin-routes.ts` 里那段）。
          *
-         * 所以这两个字段现在都是真的：
+         * D-38 后这两个字段的含义：
          *   · 现在就出现在列表里，现在就能启用（授权立刻记进库）
-         *   · 代码要重启后才加载（`requiresRestart`，不可协商）
+         *   · 启用会由热加载器就地 `import()`，无需重启
+         *   · 只有覆盖安装时旧 ESM 驻留内存，才真的需要重启
          */
         nextAction: 'enable' as const,
         overwritten: overwrite && exists,
@@ -533,8 +625,8 @@ export function registerPluginInstallRoutes(
         providersSource,
         hosts: facts.hosts,
         message: overwrite && exists
-          ? `已安装 ${id}，重启后生效。覆盖安装撤销了此前的执行授权，需重新启用`
-          : `已安装 ${id}，重启后生效。现在就可以在列表里启用（授权立即记下），代码要重启后才加载`,
+          ? `已安装 ${id}。覆盖安装撤销了此前的执行授权；内存中仍是旧版代码，必须重启服务才能换成新代码`
+          : `已安装 ${id}。现在就可以在列表里启用：启用会就地加载代码，无需重启服务`,
       };
     }),
   );

@@ -43,6 +43,10 @@ import { readFile, stat } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { PluginManifest } from '@airouter/contracts';
+import {
+  scanRelativeRefs,
+  scanUnsupportedRelativeRefs,
+} from './plugin-source-scan';
 
 /** 加载成功后的插件实例（形状对齐 magpie / OpenCode 的 V1 插件契约） */
 export interface LoadedRuntimePlugin {
@@ -211,6 +215,80 @@ export async function loadRuntimePlugin(
       ok: false,
       reason: 'sha256_mismatch',
       detail: `pinned ${pinned.slice(0, 16)}… but file is ${actual.slice(0, 16)}…`,
+    };
+  }
+
+  /**
+   * ── 闸门②b：同目录依赖文件逐一复核（D-38 多文件包）──
+   *
+   * 只钉入口哈希是不够的：Node 会把 `import "./helper.mjs"` 解析到同目录的
+   * 兄弟文件，而那份文件从未在预检页上出现过。若加载时不复核，就能在
+   * 「授权后、执行前」把依赖换成任意代码 —— 一条绕过闸门②的旁路。
+   * 清单里的 `files` 由安装器在落盘时生成，每个文件都钉了 sha256。
+   */
+  const pluginRoot = resolve(dir);
+  for (const f of rt.files ?? []) {
+    const depPath = resolve(dir, f.name);
+    if (dirname(depPath) !== pluginRoot || !isInsideDir(depPath, dir)) {
+      return { ok: false, reason: 'dependency_escapes_plugin_dir', detail: f.name };
+    }
+    let depSha: string;
+    try {
+      depSha = await fileSha256(depPath);
+    } catch {
+      return { ok: false, reason: 'dependency_not_found', detail: f.name };
+    }
+    const pinnedDep = f.sha256.toLowerCase();
+    if (!depSha.startsWith(pinnedDep)) {
+      return {
+        ok: false,
+        reason: 'dependency_sha256_mismatch',
+        detail: `${f.name}: pinned ${pinnedDep.slice(0, 16)}… but file is ${depSha.slice(0, 16)}…`,
+      };
+    }
+  }
+
+  /**
+   * ── 闸门②c：所有**实际会被 import** 的相对依赖都必须在清单里（D-38）──
+   *
+   * ②b 只复核「清单写了的那些文件」。若入口 `import "./helper.mjs"`
+   * 而清单 `files: []`，②b 一条也查不到，helper 就是完全未钉哈希的任意代码
+   * —— 一条绕过闸门②的旁路。这里反过来从代码出发求传递闭包：
+   * 凡是被引用却没钉住的，一律拒绝加载，而不是等到 import 时再说找不到模块。
+   *
+   * 同理，`../`、子目录、非 .mjs/.json 的引用也在这里拒绝。装不了就是装不了，
+   * 静默放行会让人以为"清单里没写 = 不需要管"。
+   */
+  const pinnedNames = new Set((rt.files ?? []).map((f) => f.name.toLowerCase()));
+  const entryText = await readFile(entryPath, 'utf8');
+  const unsupported = new Set(scanUnsupportedRelativeRefs(entryText));
+  const pending = scanRelativeRefs(entryText);
+  const visited = new Set<string>();
+  while (pending.length > 0) {
+    const name = pending.shift()!;
+    if (visited.has(name)) continue;
+    visited.add(name);
+    if (!pinnedNames.has(name)) {
+      return {
+        ok: false,
+        reason: 'dependency_not_pinned',
+        detail: `${name}: 入口或依赖引用了它，但清单 runtime.files 没有钉它的 sha256`,
+      };
+    }
+    let depText: string;
+    try {
+      depText = await readFile(resolve(dir, name), 'utf8');
+    } catch {
+      return { ok: false, reason: 'dependency_not_found', detail: name };
+    }
+    for (const u of scanUnsupportedRelativeRefs(depText)) unsupported.add(u);
+    pending.push(...scanRelativeRefs(depText));
+  }
+  if (unsupported.size > 0) {
+    return {
+      ok: false,
+      reason: 'dependency_not_supported',
+      detail: [...unsupported].sort().join(', '),
     };
   }
 
@@ -420,6 +498,3 @@ export const RUNTIME_PLUGIN_DIRNAME = 'runtime';
 export function runtimeDirOf(pluginRoot: string, id: string): string {
   return join(pluginRoot, RUNTIME_PLUGIN_DIRNAME, id);
 }
-
-/** 仅供测试：确认 dirname 引用不会因未使用而报错 */
-void dirname;
