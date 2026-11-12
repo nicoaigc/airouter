@@ -1278,3 +1278,94 @@ autoclaw  { balance: "6,337 积分", windows: [
 - 真机：autoclaw 余额 **6,337 积分**、今日已签 ✓ +200、活动积分剩 5,000；
   签到返回 `outcome=done`；签完重查额度数据一致。
 - 变异验证：把 `getAuth` 改成返回 `undefined` → 3 条变红。
+
+---
+
+## 20. 抽屉层级：为什么"点登录没反应"（D-47）
+
+### 20.1 现象与排查顺序
+
+在账号抽屉里点「登录这个账号」，界面毫无变化。排查按"从外到内"走：
+
+| 检查项 | 结果 |
+|---|---|
+| 事件有没有绑上 | ✓ 编译产物里有 `onClick: ($event) => $setup.loginTarget = a` |
+| `v-if="loginTarget"` 会不会不成立 | ✓ 赋值后成立 |
+| 后端 `/plugins/:id/auth` | ✓ 返回两个 provider、各 1 个 oauth 方式 |
+| 后端 `/auth/start` | ✓ 真机返回设备授权 `user_code=LUQD-S4A5` |
+| 前端是否最新 | ✓ dev server 提供的就是新代码 |
+
+事件链、数据、后端都正常，那问题只可能在**渲染结果**上。
+
+### 20.2 真因：层叠上下文把子元素锁在父级里面
+
+```html
+<!-- 修复前 -->
+<div class="overlay">              <!-- position:fixed; z-index:40 -->
+  <aside class="drawer">…账号列表…</aside>
+  <PluginLoginDrawer />            <!-- 内部根是 .overlay; z-index:150 -->
+</div>
+```
+
+`z-index` **不是全局排序**。一个元素一旦建立层叠上下文
+（`position: fixed/absolute` + 非 `auto` 的 `z-index` 就会建立），
+它的所有子孙都只在这个上下文**内部**比较层级。
+
+所以登录抽屉的 `150` 与账号遮罩的 `40` 根本不在同一层比较 ——
+`150` 是"父级内部的 150"，而对外的整体层级仍是父级的 `40`。
+整片被盖住，视觉上什么都没发生。
+
+### 20.3 第二层问题：scoped CSS 会命中子组件的根元素
+
+两个组件的样式里都有裸 `.overlay` 与 `.drawer`：
+
+```css
+/* PluginAccountList */
+.overlay { position: fixed; inset: 0; z-index: 40; }
+.drawer  { position: fixed; width: min(620px, 100%); }
+
+/* PluginLoginDrawer */
+.overlay { position: fixed; inset: 0; z-index: 150; }
+.drawer  { position: fixed; width: min(560px, 100%); }
+```
+
+`scoped` 的语义是"这段样式只作用于当前组件的模板"，但**已挂载的子组件
+根元素同时带父组件的 `data-v-*` 标记**。于是两组规则互相命中，
+宽度（620 vs 560）与层级（40 vs 150）在悄悄污染。
+
+这类冲突极难排查：代码看起来完全正常，只有层叠顺序在改变行为。
+
+### 20.4 修法
+
+**结构上**：抽屉改同级。
+
+```html
+<div class="acct-overlay">…账号列表…</div>
+<PluginLoginDrawer v-if="loginTarget" />   <!-- 同级 -->
+```
+
+**命名上**：各自加前缀，让两组规则彻底不相交。
+
+| 组件 | 根遮罩 | 面板 | 内部结构 |
+|---|---|---|---|
+| 账号抽屉 | `.acct-overlay` | `.drawer` | `.drawer__*` |
+| 登录抽屉 | `.login-overlay` | `.login-drawer` | `.login-drawer__*` |
+
+前缀后仍保留 `.drawer` / `.drawer__*` 在账号抽屉里 —— 它不再有同名兄弟，
+就不必跟着改。关键是**两个组件的类名集合不重叠**。
+
+### 20.5 静态检查
+
+`check:traps` 新增一条：`PluginLoginDrawer` 不能出现在根 overlay 的
+闭合标签之前。判据是它在模板里出现的位置是否早于最后一个 `</div>`。
+
+这条能静态判定，因为"同级还是嵌套"完全体现在模板结构上，不必靠跑浏览器。
+变异验证：把登录抽屉挪回嵌套位置，检查立刻变红并给出
+"点登录看起来没反应"的原因说明。
+
+### 20.6 教训
+
+`position: fixed` 常被当成"相对视口定位，所以放哪都行"。它确实相对视口，
+但 **`z-index` 的比较范围由最近的层叠上下文决定** ——
+嵌套会把 `z-index` 变成"局部的"。叠加抽屉（账号 → 登录、列表 → 详情）
+都必须同级摆放。
