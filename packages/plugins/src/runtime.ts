@@ -71,6 +71,26 @@ export interface LoadedRuntimePlugin {
    * 这类失效最难查：插件加载成功、日志说 OK，只有那一个 provider 用不了。
    */
   perProvider: Map<string, RuntimePluginInstance>;
+  /**
+   * 清单声明的 provider 与插件实际自称的 provider **对不上**的那些（D-51）。
+   *
+   * ── 为什么需要这个字段 ──
+   * `pickPluginExports` 为了让不规则的导出名也能用，有一条**宽松匹配**
+   * （`lower.startsWith(camel.toLowerCase()) && /plugin$/i.test(k)`）。
+   * 它救了很多正常的包，但也把"清单写错一个连字符"变成了一件安静的事：
+   *
+   *   清单写 `work-buddy` → 驼峰 `WorkBuddy` → 宽松命中导出
+   *   `WorkBuddyAuthPlugin` → 实例化成功 → 插件加载"成功"
+   *
+   * 而插件自己 `auth.provider` 是 `"workbuddy"`（源码 `SITES` 里的字面量）。
+   * `LoginSessionManager.methodsOf` 用**严格相等**核这个名字，于是返回 `[]` ——
+   * 界面表现为"这个 provider 不支持登录"，真实原因是**两个名字不是同一个词**。
+   *
+   * 这正是 D-40 记录过的静默失效，只是那次修的是「从导出名反推时丢连字符」，
+   * 这次是「清单被写成了另一种拼法」。修法不同但症状一模一样，所以要在
+   * 加载时把它显式记下来，而不是留给使用者去猜为什么登录抽屉是空的。
+   */
+  providerMismatch: Array<{ declared: string; actual: string[] }>;
 }
 
 /** magpie/OpenCode V1 插件的返回形状（只声明我们实际要用到的部分） */
@@ -358,6 +378,16 @@ export async function loadRuntimePlugin(
 
   const perProvider = new Map<string, RuntimePluginInstance>();
   const initErrors: string[] = [];
+  /**
+   * 收集"清单说要这个 provider，插件却自称别的名字"的情况（D-51）。
+   *
+   * 检测点放在**实例化之后**，因为只有拿到实例才读得到 `auth.provider`。
+   * 名字比对用严格相等 —— 与 `LoginSessionManager.methodsOf` 同一判据，
+   * 两处必须一致：这里若用宽松比对把 `work-buddy` 认成 `workbuddy`，
+   * 就会放过一个"加载成功但登录抽屉是空的"的插件，而本字段的存在意义
+   * 恰恰是提前把这件事说出来。
+   */
+  const providerMismatch: Array<{ declared: string; actual: string[] }> = [];
 
   for (const [provider, fn] of picked) {
     try {
@@ -373,6 +403,13 @@ export async function loadRuntimePlugin(
         continue;
       }
       perProvider.set(provider, produced as RuntimePluginInstance);
+
+      /* 自查：这个实例到底自称什么 provider */
+      const declared = (produced as RuntimePluginInstance).auth?.provider;
+      const actual = Array.isArray(declared) ? declared : declared ? [declared] : [];
+      if (actual.length > 0 && !actual.includes(provider)) {
+        providerMismatch.push({ declared: provider, actual });
+      }
     } catch (err) {
       initErrors.push(`${provider}: ${(err as Error).message}`);
     }
@@ -396,6 +433,7 @@ export async function loadRuntimePlugin(
       sha256: actual,
       instance,
       perProvider,
+      providerMismatch,
       ...(initErrors.length > 0 ? { partialErrors: initErrors } : {}),
     },
   };
@@ -426,16 +464,51 @@ export function pickPluginExports(
       .map((x) => (x ? x[0]!.toUpperCase() + x.slice(1) : ''))
       .join('');
     const guess = `${camel}AuthPlugin`;
-    const hit = named.find(([k]) => k === guess);
+    /**
+     * ── 精确匹配必须**忽略大小写**（D-51）──
+     *
+     * `provider.split` 只把每段首字母大写，于是 `workbuddy` → `Workbuddy`，
+     * 而真实导出是 `WorkBuddyAuthPlugin`（B 也大写 —— `WorkBuddy` 是个
+     * 复合词，作者按词界大写了）。严格 `k === guess` 因此落空，
+     * 代码掉进下面的宽松匹配，而宽松匹配在**多 provider 包**里会挑错人：
+     *
+     *   清单 ['workbuddy', 'workbuddy-ai']
+     *   `workbuddy` 精确失败 → 宽松遍历，`WorkBuddyAIAuthPlugin` 排在前面
+     *   （模块导出的键顺序），`lower.startsWith('workbuddy')` 也成立
+     *   → 错挑成 AI 版 → 两个 provider 拿到**同一个工厂**
+     *
+     * 后果是 `workbuddy`（国内版）的 `auth.provider` 实际是 `workbuddy-ai`，
+     * `methodsOf` 严格比对返回空 → 界面显示"这个通道不能登录"，
+     * 而代码、清单、账号全都是对的。
+     *
+     * 大小写不敏感地比较是安全的：provider id 本身只允许小写
+     * （见 `PROVIDER_ID_RE`），不存在"两个只差大小写的 provider"。
+     */
+    const hit = named.find(([k]) => k.toLowerCase() === guess.toLowerCase());
     if (hit) {
       out.set(provider, hit[1] as never);
       continue;
     }
-    /** 名字对不上时，看是否有同名去掉 Auth 后缀的变体（`AutoclawCn` / `autoclawCnPlugin`） */
-    const loose = named.find(([k]) => {
-      const lower = k.toLowerCase();
-      return lower.startsWith(camel.toLowerCase()) && /plugin$/i.test(k);
-    });
+    /**
+     * 名字对不上时，看是否有以 provider 名开头的变体
+     * （`AutoclawCn` / `autoclawCnPlugin`）。
+     *
+     * ── 两个约束，缺一个就会挑错人 ──
+     * ① **排除已被占用的工厂**：一个工厂只能服务一个 provider。少了这条，
+     *    `WorkBuddyAIAuthPlugin` 会被先处理的那个 provider 拿走，后一个
+     *    拿到同一个工厂，于是两个通道共用一套登录方式（D-51 的真实现象）。
+     * ② **取名字最短的候选**：`workbuddy` 同时前缀匹配 `WorkBuddyAuthPlugin`
+     *    与 `WorkBuddyAIAuthPlugin`，短的那个才是它（多出来的 `AI` 是另一个通道的）。
+     *    依赖对象键顺序等于把结果交给模块的导出顺序 —— 那是不受本仓库控制的。
+     */
+    const taken = new Set(out.values());
+    const loose = named
+      .filter(([k, v]) => {
+        if (taken.has(v as never)) return false;
+        const lower = k.toLowerCase();
+        return lower.startsWith(camel.toLowerCase()) && /plugin$/i.test(k);
+      })
+      .sort(([a], [b]) => a.length - b.length || a.localeCompare(b))[0];
     if (loose) {
       out.set(provider, loose[1] as never);
     }

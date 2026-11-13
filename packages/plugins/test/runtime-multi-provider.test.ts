@@ -99,6 +99,107 @@ describe('A. pickPluginExports：按 provider 各挑一个', () => {
     const picked = pickPluginExports({ foo: 1, bar: 'x' }, ['demo']);
     expect(picked.size).toBe(0);
   });
+
+  /**
+   * ── D-51：复合词大小写 + 前缀包含，会让两个 provider 抢同一个工厂 ──
+   *
+   * workbuddy 的真实形状：导出 `WorkBuddyAuthPlugin` / `WorkBuddyAIAuthPlugin`
+   * （`WorkBuddy` 按词界大写了 B），而 provider id 是 `workbuddy` /
+   * `workbuddy-ai`（全小写）。
+   *
+   * `provider.split` 只把每段首字母大写 → `Workbuddy`，与实际导出
+   * 差一个 B 的大小写，严格比较失败 → 掉进宽松匹配。
+   *
+   * 宽松匹配当时的两个缺陷，这里各钉一条：
+   * ① 没有排除"已被别的 provider 拿走"的工厂
+   * ② 没有在多候选中选最短的（`WorkBuddy` 前缀也是 `WorkBuddyAI` 的前缀）
+   *
+   * 两者叠加的后果极隐蔽：`workbuddy` 拿到 `WorkBuddyAIAuthPlugin`，
+   * 该实例自称 `workbuddy-ai`，`methodsOf` 严格比对返回空 →
+   * 界面显示"这个通道不能登录"，而代码、清单、账号全都是对的。
+   */
+  it('复合词大小写不同时精确匹配必须忽略大小写（workbuddy 的真实形状）', () => {
+    const cn = async () => ({ auth: { provider: 'workbuddy', methods: [{ label: 'cn' }] } });
+    const ai = async () => ({ auth: { provider: 'workbuddy-ai', methods: [{ label: 'ai' }] } });
+    /** 注意键顺序：AI 版在前 —— 这正是真实模块的导出顺序 */
+    const mod = { WorkBuddyAIAuthPlugin: ai, WorkBuddyAuthPlugin: cn };
+
+    const picked = pickPluginExports(mod, ['workbuddy', 'workbuddy-ai']);
+    expect(picked.get('workbuddy')).toBe(cn);
+    expect(picked.get('workbuddy-ai')).toBe(ai);
+  });
+
+  /**
+   * ── D-51：前缀包含 + 键顺序，会让两个 provider 抢同一个工厂 ──
+   *
+   * 两个独立缺陷叠在一起才是真实现象：
+   * ① **精确匹配大小写敏感**：provider `workbuddy` 驼峰化成 `Workbuddy`，
+   *    而真实导出是 `WorkBuddyAuthPlugin`（B 也大写，作者按词界写的），
+   *    严格相等落空 → 掉进宽松匹配。
+   * ② **宽松匹配不排除已占用的工厂**：`WorkBuddy` 是 `WorkBuddyAI` 的前缀，
+   *    于是 `workbuddy` 先抢走了 `WorkBuddyAIAuthPlugin`（模块导出顺序里它在前面），
+   *    后一个 provider 拿到同一个工厂。
+   *
+   * 结果：两个通道各自加载了**同一个** AI 版实例，国内版 `auth.provider`
+   * 实际是 `workbuddy-ai`，`methodsOf` 严格比对返回空 —— 界面显示
+   * "这个通道不能登录"，而代码、清单、账号全都是对的。
+   */
+  it('复合词大小写不同时，精确匹配必须忽略大小写（workbuddy 的真实形状）', () => {
+    const cn = async () => ({ auth: { provider: 'workbuddy', methods: [{ label: 'cn' }] } });
+    const ai = async () => ({ auth: { provider: 'workbuddy-ai', methods: [{ label: 'ai' }] } });
+    /** 键顺序照抄真实模块：AI 版在前，这正是当年挑错的触发条件 */
+    const mod = { WorkBuddyAIAuthPlugin: ai, WorkBuddyAuthPlugin: cn };
+
+    const picked = pickPluginExports(mod, ['workbuddy', 'workbuddy-ai']);
+    expect(picked.get('workbuddy')).toBe(cn);
+    expect(picked.get('workbuddy-ai')).toBe(ai);
+  });
+
+  it('宽松匹配不会把同一个工厂分给两个 provider', () => {
+    /**
+     * 强制走宽松匹配（没有 `FooAuthPlugin` 这种精确名），且两个候选
+     * 互为前缀包含 —— `foo` 的 camel `Foo` 同时匹配 `FooPlugin` 与 `FoobarPlugin`。
+     * 无论清单顺序如何，两个 key 都不能指向同一个函数。
+     */
+    const foo = async () => ({ auth: { provider: 'foo' } });
+    const foobar = async () => ({ auth: { provider: 'foobar' } });
+    const mod = { FooPlugin: foo, FoobarPlugin: foobar };
+
+    for (const order of [['foo', 'foobar'], ['foobar', 'foo']] as const) {
+      const picked = pickPluginExports(mod, [...order]);
+      expect(picked.get('foo')).toBeDefined();
+      expect(picked.get('foobar')).toBeDefined();
+      expect(picked.get('foo')).not.toBe(picked.get('foobar'));
+    }
+  });
+
+  /**
+   * "排除已占用"这一道防线的**唯一**不可替代场景。
+   *
+   * 前一条测试其实被"取最短"一并救活了（`foo` 取短的那个就对了），
+   * 所以删掉排除逻辑它照样绿。真正需要排除的是：两个 provider 的候选
+   * **长度相同**、且都只因同一个导出名而命中。
+   *
+   *   provider `a`  → camel `A`  → 命中 AbPlugin / AxPlugin（同长，取 AbPlugin）
+   *   provider `ab` → camel `Ab` → 只命中 AbPlugin
+   *   → 两个都拿 AbPlugin：`ab` 通道实际跑的是 `a` 的实例
+   *
+   * 排除之后 `ab` 拿不到候选（另一个 AxPlugin 不匹配它的前缀），
+   * 于是它干脆不出现 —— 这比"悄悄用错实例"好得多：调用方会报
+   * `no_plugin_export`，使用者立刻知道清单里的 provider 名有问题。
+   */
+  it('长度相同的候选被别的 provider 抢占后，宁可不分配也不复用', () => {
+    const ab = async () => ({ auth: { provider: 'a' } });
+    const ax = async () => ({ auth: { provider: 'x' } });
+    const mod = { AbPlugin: ab, AxPlugin: ax };
+
+    const picked = pickPluginExports(mod, ['a', 'ab']);
+    /** `a` 正常拿到 AbPlugin */
+    expect(picked.get('a')).toBe(ab);
+    /** `ab` 不能拿到同一个实例 */
+    expect(picked.get('ab')).not.toBe(ab);
+    expect(picked.get('ab')).not.toBe(ax);
+  });
 });
 
 describe('B. methodsOf：每个 provider 看到自己的登录方式', () => {
@@ -126,6 +227,7 @@ describe('B. methodsOf：每个 provider 看到自己的登录方式', () => {
         ['autoclaw', global],
         ['autoclaw-cn', cn],
       ]),
+      providerMismatch: [],
     };
   }
 
@@ -159,6 +261,8 @@ describe('B. methodsOf：每个 provider 看到自己的登录方式', () => {
     const p: LoadedRuntimePlugin = {
       id: 'p', providers: ['demo'], sha256: '', instance: wrong,
       perProvider: new Map([['demo', wrong]]),
+    /** D-51：夹具里默认"名字对得上"，需要测不一致时用例自己传 */
+    providerMismatch: [],
     };
     expect(LoginSessionManager.methodsOf(p, 'demo')).toEqual([]);
   });

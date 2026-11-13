@@ -45,6 +45,8 @@ function pluginWithLoader(opts: {
     sha256: 'a'.repeat(64),
     instance: inst,
     perProvider: new Map([['demo', inst]]),
+    /** D-51：夹具里默认"名字对得上"，需要测不一致时用例自己传 */
+    providerMismatch: [],
   };
 }
 
@@ -289,6 +291,8 @@ describe('D. 插件侧失败', () => {
   it('插件没有 auth.loader → loader_failed（不是静默成功）', async () => {
     const p: LoadedRuntimePlugin = {
       id: 'demo', providers: ['demo'], sha256: '', instance: { auth: { provider: 'demo' } }, perProvider: new Map(),
+    /** D-51：夹具里默认"名字对得上"，需要测不一致时用例自己传 */
+    providerMismatch: [],
     };
     const r = await preparePluginDispatch({
       store: store({

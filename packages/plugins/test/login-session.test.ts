@@ -34,6 +34,7 @@ function fakePlugin(auth: Record<string, unknown>, providers: string[] = ['demo'
     /* instance 是"第一个"的便捷引用；逐 provider 逻辑一律看 perProvider */
     instance: perProvider.values().next().value!,
     perProvider,
+    providerMismatch: [],
   };
 }
 
@@ -66,6 +67,8 @@ describe('A. methodsOf：按 provider 精确匹配', () => {
   it('插件没有 auth 时返回空而不是抛错', () => {
     const p: LoadedRuntimePlugin = {
       id: 'x', providers: ['demo'], sha256: '', instance: {}, perProvider: new Map(),
+    /** D-51：夹具里默认"名字对得上"，需要测不一致时用例自己传 */
+    providerMismatch: [],
     };
     expect(LoginSessionManager.methodsOf(p, 'demo')).toEqual([]);
   });

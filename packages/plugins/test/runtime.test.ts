@@ -322,3 +322,86 @@ describe('F. 凭据续期', () => {
     expect(await refreshRuntimeAuth(plugin as never, { type: 'api', access: 'k' })).toBeUndefined();
   });
 });
+
+/**
+ * ── F. 清单 provider 与插件自称不一致（D-51）──
+ *
+ * 这一组锁的是**静默失效**：`pickPluginExports` 有一条宽松匹配
+ * （`lower.startsWith(camel.toLowerCase()) && /plugin$/i.test(k)`），
+ * 本意是让导出名不规范的包也能用。副作用是「清单写错一个连字符」
+ * 变成了一件安静的事：
+ *
+ *   清单 `work-buddy` → 驼峰 `WorkBuddy` → 宽松命中 `WorkBuddyAuthPlugin`
+ *   → 实例化成功 → 加载"成功" → 但插件 `auth.provider` 是 `"workbuddy"`
+ *   → `methodsOf` 严格比较不通过 → 登录抽屉是空的
+ *
+ * 使用者的观测只有"这个插件启用着、加载没报错、账号也在，但登不了"。
+ * 所以加载时就要把这个不一致记进 `providerMismatch`，让界面能说出原因。
+ */
+describe('F. provider 名字对不上时如实记录，不静默放过', () => {
+  /** 插件自称 `workbuddy`，但清单声明 `work-buddy` */
+  const MISMATCH_SRC = `
+export const WorkBuddyAuthPlugin = async () => ({
+  auth: {
+    provider: "workbuddy",
+    methods: [{ label: "网页登录", type: "oauth" }],
+  },
+});
+`;
+
+  it('宽松匹配让插件加载成功，但 providerMismatch 记下真实名字', async () => {
+    const dir = await makePlugin('mismatch', MISMATCH_SRC);
+    const m = manifest({ runtime: {
+      kind: 'esm', entry: 'index.mjs', sha256: sha(MISMATCH_SRC),
+      /* 关键：清单写带连字符的形式，而插件自称不带 */
+      providers: ['work-buddy'], loginHints: [],
+    } } as never);
+
+    const r = await loadRuntimePlugin({ dir, manifest: m, host: host(), acknowledgedCode: true });
+    /**
+     * 必须是 ok:true —— 这里**不**把它变成加载失败。
+     * 理由：`providerMismatch` 是可修的配置错误（重装或改清单），
+     * 而把它报成 load_failed 会让使用者去查代码，方向全错。
+     * 而且宽松匹配确实命中了一个真插件，代码是真的能跑的。
+     */
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.plugin.providerMismatch).toEqual([{ declared: 'work-buddy', actual: ['workbuddy'] }]);
+  });
+
+  it('名字一致时不产生假警报', async () => {
+    const good = MISMATCH_SRC.replace('provider: "workbuddy"', 'provider: "work-buddy"');
+    const dir = await makePlugin('nomismatch', good);
+    const m = manifest({ runtime: {
+      kind: 'esm', entry: 'index.mjs', sha256: sha(good),
+      providers: ['work-buddy'], loginHints: [],
+    } } as never);
+
+    const r = await loadRuntimePlugin({ dir, manifest: m, host: host(), acknowledgedCode: true });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.plugin.providerMismatch).toEqual([]);
+  });
+
+  it('插件自称数组时，只要包含声明的那个就不算不一致', async () => {
+    /**
+     * 有些包一个工厂注册多个 provider（`provider: ["a", "b"]`）。
+     * 这种情况下 declared 出现在数组里就是对的，不该报。
+     */
+    const multi = `
+export const MultiAuthPlugin = async () => ({
+  auth: { provider: ["multi", "multi-cn"], methods: [{ label: "m", type: "oauth" }] },
+});
+`;
+    const dir = await makePlugin('multiarr', multi);
+    const m = manifest({ runtime: {
+      kind: 'esm', entry: 'index.mjs', sha256: sha(multi),
+      providers: ['multi', 'multi-cn'], loginHints: [],
+    } } as never);
+
+    const r = await loadRuntimePlugin({ dir, manifest: m, host: host(), acknowledgedCode: true });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.plugin.providerMismatch).toEqual([]);
+  });
+});

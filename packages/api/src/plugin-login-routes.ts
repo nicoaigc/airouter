@@ -131,12 +131,38 @@ export function registerPluginLoginRoutes(
         })),
       }));
 
+      /**
+       * ── 名字对不上：必须说出来，否则界面只是一片空（D-51）──
+       *
+       * `methods` 全空有两种完全不同的原因：插件真的没提供登录方式，
+       * 或者**清单里的 provider 名和插件自己注册的不是同一个词**
+       * （`work-buddy` vs `workbuddy`）。后者会被 `pickPluginExports` 的
+       * 宽松匹配救活 —— 插件"加载成功"，只有登录抽屉是空的。
+       *
+       * 不把这件事标出来，使用者只能看到"没有可用的登录方式"然后无从下手：
+       * 插件是启用状态、加载没有报错、账号也在，凭什么不能登录？
+       * 真实修法是改清单（或重装一份 providers 正确的），这句话必须由服务端给出。
+       */
+      const mismatch = entry.plugin.providerMismatch.length > 0
+        ? {
+            providerMismatch: entry.plugin.providerMismatch,
+            providerMismatchHint:
+              '清单声明的 provider 与插件实际注册的不一致（'
+              + entry.plugin.providerMismatch
+                .map((m) => `清单是 ${m.declared}，插件注册的是 ${m.actual.join('/')}`)
+                .join('；')
+              + '）。插件能加载，但登录方式按严格相等匹配，所以这里是空的。'
+              + '修法：用「在线市场」重装这个插件（清单会按源码重新推断），或手工改 manifest 的 runtime.providers 后重启服务。',
+          }
+        : {};
+
       return {
         pluginId,
         loaded: true,
         loadError: null,
         declaredProviders: entry.providers,
         methods,
+        ...mismatch,
         /** 只回摘要，**不含 token**（本文件头注释已说明理由） */
         credentials: creds,
         ...hotInfo,
