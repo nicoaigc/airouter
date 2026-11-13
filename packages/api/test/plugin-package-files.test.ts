@@ -120,6 +120,48 @@ const c = new URL("./image.png", import.meta.url);
     expect(c.unreferenced).toEqual([]);
   });
 
+  it('依赖文件里的出站域名也要收进闭包（入口常只是壳）', () => {
+    /**
+     * ── 真实形状，来自 doubao-work（D-55）──
+     *
+     * 入口 `index.mjs` 里唯一的 URL 是占位 BASE `doubao-work.invalid`，
+     * 而它真正驱动的 `www.doubao.com` 写在 `doubao.mjs` 里。
+     *
+     * 只扫入口就把清单白名单填成占位域名，后果是**装完一个请求都发不出去**：
+     * 出站守卫拦掉所有投递，而报错是"域名不在白名单"——
+     * 使用者会去怀疑插件或网络，真因是安装侧漏扫了依赖。
+     */
+    const files = [
+      {
+        name: 'doubao.mjs',
+        content: 'const HOME = "https://www.doubao.com"; export const x = HOME;',
+        bytes: 0,
+        sha256: '',
+      },
+    ];
+    const c = checkDependencyClosure('import { x } from "./doubao.mjs"; export const y = x;', files);
+    expect(c.required).toEqual(['doubao.mjs']);
+    expect(c.hosts).toEqual(['www.doubao.com']);
+  });
+
+  it('依赖里的回环 / CDN 域名不进 hosts（与入口同一套过滤）', () => {
+    /**
+     * 过滤规则必须与入口完全一致，否则依赖里一个 `http://127.0.0.1:8080`
+     * （插件起本地 OAuth 回环是正常行为）就会进白名单，
+     * 而那等于给插件开了访问本机服务的口子。
+     */
+    const files = [
+      {
+        name: 'dep.mjs',
+        content: 'const a = "http://127.0.0.1:8080/cb"; const b = "https://unpkg.com/x"; const c = "https://api.example.com";',
+        bytes: 0,
+        sha256: '',
+      },
+    ];
+    const c = checkDependencyClosure('import "./dep.mjs";', files);
+    expect(c.hosts).toEqual(['api.example.com']);
+  });
+
   it('少一个依赖就如实报 missing，而不是装出残包', () => {
     const files = [{ name: 'helper.mjs', content: HELPER, bytes: 0, sha256: '' }];
     const c = checkDependencyClosure(ENTRY, files);
@@ -208,6 +250,61 @@ describe('B. HTTP：preview / commit 的多文件协议', () => {
       expect(b.dependencyFiles).toEqual(['data.json', 'helper.mjs']);
       expect(b.missingDependencies).toEqual([]);
       expect((await stat(join(F.root(), 'runtime'))).mtimeMs).toBe(before);
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
+  it('落盘清单的白名单必须包含**依赖里**的域名，不只是入口的（D-55）', async () => {
+    /**
+     * ── 这条钉的是一个极易漏的三处不一致 ──
+     *
+     * fetch / preview / commit 的**响应体**都改成用合并后的 hosts 了，
+     * 界面上看起来完全正确（白名单里有 doubao.com）。但落盘的清单
+     * 是由 `buildRuntimeManifest({ facts })` 生成的，而那里我最初只覆盖了
+     * `providers`、漏了 `hosts` —— 于是：
+     *
+     *   界面：白名单包含 www.doubao.com ✓
+     *   清单：只有 doubao-work.invalid ✗
+     *   结果：装好了、启用了、请求全被出站守卫拦掉
+     *
+     * 这类"响应体对了、持久化没对"的缺陷看不出来，只能断言磁盘上的文件。
+     */
+    const depWithHost = `export const home = "https://dep-only.example.com/api";\n`;
+    const { app, loginSessions } = await appWith();
+    try {
+      const entry = `
+import { home } from "./dep.mjs";
+export const HostmultiAuthPlugin = async () => ({
+  auth: { provider: 'hostmulti', methods: [{ type: 'oauth', label: home }] },
+});
+void 'https://entry-only.example.com/v1';
+`;
+      const body = {
+        filename: 'index.mjs',
+        contentBase64: b64(entry),
+        id: 'hostmulti',
+        sha256: sha(entry),
+        version: '1.0.0',
+        files: filesOf(['dep.mjs', depWithHost]),
+      };
+
+      const pv = await app.inject({
+        method: 'POST', url: `${P}/plugins/install/preview`, headers: ADMIN, payload: body,
+      });
+      expect(pv.statusCode).toBe(200);
+      expect(pv.json().hosts.sort()).toEqual(['dep-only.example.com', 'entry-only.example.com']);
+
+      const c = await app.inject({
+        method: 'POST', url: `${P}/plugins/install`, headers: ADMIN, payload: body,
+      });
+      expect(c.statusCode).toBe(200);
+
+      /** 真正的判据：磁盘上的清单，而不是响应体 */
+      const m = JSON.parse(await readFile(join(F.root(), 'runtime/hostmulti/manifest.json'), 'utf8'));
+      expect([...m.permissions.allowedOutboundHosts].sort())
+        .toEqual(['dep-only.example.com', 'entry-only.example.com']);
     } finally {
       loginSessions.dispose();
       await app.close();

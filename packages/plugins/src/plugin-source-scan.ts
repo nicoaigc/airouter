@@ -36,6 +36,14 @@ export interface PluginSourceFacts {
   exportedNames: string[];
   /** 静态扫描到的 `providerId` 字面量，供交叉核对 */
   declaredProviderIds: string[];
+  /**
+   * 是否存在 `export default` 函数（D-55）。
+   *
+   * 加载器 `pickPluginExports` 的**第一优先级**就是 `mod['default']`，
+   * 所以这个字段是"运行时能否加载"的直接判据，比导出名是否叫
+   * `XxxAuthPlugin` 更接近事实。
+   */
+  hasDefaultExport: boolean;
   warnings: string[];
 }
 
@@ -146,6 +154,55 @@ export function collectProviderLiterals(source: string): string[] {
     if (v && PROVIDER_LITERAL_RE.test(v)) out.add(v);
   }
   return [...out];
+}
+
+/**
+ * 从源码里读 `auth.provider` 声明的 provider id（D-55）。
+ *
+ * ── 为什么需要它 ──
+ * 一批社区包（doubao-work 等）用 opencode 的 provider 插件格式：
+ *
+ *     export default async function DoubaoWorkProvider() {
+ *       return { config, provider, auth: { provider: "doubao-work", methods, usage, loader } }
+ *     }
+ *
+ * 它们**没有** `XxxAuthPlugin` 命名导出，但运行时完全可用 ——
+ * 加载器第一优先级就是 `mod['default']`。而扫描器原先只按导出名反推，
+ * 于是这类包被市场判成"不满足运行时契约"。
+ *
+ * ── 为什么取 `auth.provider` 而不是 `providerId` ──
+ * `auth.provider` 是插件**向运行时注册**的那个 id，`methodsOf` 用它做
+ * 严格比对（`declared === provider`）。取错这个词的后果是"装上了、
+ * 加载成功、登录方式恒空"（D-33/D-51 的静默失效）。
+ * `providerId` 只是源码里随手写的另一个字段，未必参与注册。
+ *
+ * ── 只认紧邻 `auth: {` 的那一个 ──
+ * 一个包里 `provider:` 可能出现多次（`provider: { ... }` 是 opencode 的
+ * 模型声明块，`auth: { provider: ... }` 才是注册）。用 `auth\s*:\s*{`
+ * 定位到对象开头，再在其后一小段里找 `provider`，避免把模型声明块的键
+ * 当成 provider id。窗口取 400 字符 —— 足够覆盖 `maxConcurrency`、
+ * `usage` 之间那几行，又不会跑到别的对象里去。
+ */
+export function collectAuthProviderLiteral(source: string): string | null {
+  for (const m of source.matchAll(/auth\s*:\s*\{/g)) {
+    const start = (m.index ?? 0) + m[0].length;
+    const window = source.slice(start, start + 400);
+    /**
+     * provider 可能写成字符串，也可能是 `provider: ID` 这种常量引用。
+     * 字符串直接取；标识符则回源码里找 `const ID = "..."`。
+     */
+    const direct = /\bprovider\s*:\s*['"`]([^'"`]+)['"`]/.exec(window);
+    if (direct?.[1]) return direct[1];
+    const viaConst = /\bprovider\s*:\s*([A-Za-z_$][\w$]*)\s*[,}]/.exec(window);
+    if (viaConst?.[1]) {
+      const name = viaConst[1];
+      const decl = new RegExp(
+        `(?:const|let|var)\\s+${name}\\s*=\\s*['"\`]([^'"\`]+)['"\`]`,
+      ).exec(source);
+      if (decl?.[1]) return decl[1];
+    }
+  }
+  return null;
 }
 
 /**
@@ -314,8 +371,42 @@ export function scanPluginSource(source: string): PluginSourceFacts {
     const pid = resolveProviderId(name, literals);
     if (pid && !providers.includes(pid)) providers.push(pid);
   }
+
   /**
-   * 导出名推不出来时，退到显式 providerId。
+   * ── `export default` 是加载器的**第一优先级**，这里必须同样对待（D-55）──
+   *
+   * `pickPluginExports`（加载器）的第 556 行是：
+   *
+   *     if (isFactory(mod['default'])) return mod['default']
+   *
+   * 也就是说**只要包里有一个 `export default` 函数，运行时就一定能加载它**，
+   * 与名字叫什么都不相干。而市场端原先只认 `XxxAuthPlugin` 这个命名惯例，
+   * 于是两边口径分叉：
+   *
+   *   · doubao-work 包：`export default async function DoubaoWorkProvider()`
+   *     返回完整的 `{ config, provider, auth: { provider, methods, usage, loader } }`
+   *     —— 运行时跑得通，市场却报"不满足运行时契约"
+   *
+   * 这已经是**同一类缺陷的第二个实例**（D-48 是正则漏认 `async`，
+   * 这次是判据只认命名不认能力）。两次的报错文案都把人引向"包不兼容"，
+   * 与真因"市场端判据比加载器窄"毫无关系。
+   *
+   * 所以判据改成和加载器同源：**导出名推不出时，看有没有 default 函数**。
+   * provider id 仍然优先取源码里的 `auth.provider` 字面量 —— 那是插件
+   * 自己注册的 id，比按文件名猜准得多。
+   */
+  if (providers.length === 0) {
+    const authProvider = collectAuthProviderLiteral(source);
+    if (authProvider) {
+      providers.push(authProvider);
+      warnings.push(
+        `未从导出名推断 provider，改用源码里 \`auth.provider\` 声明的 \`${authProvider}\``
+        + '（该包用 `export default` 而非 `XxxAuthPlugin` 命名导出，加载器同样能识别）',
+      );
+    }
+  }
+  /**
+   * 再退一步：显式 `providerId` 字面量。
    * **只取前几个**：一个包里 providerId 出现多次通常是同一批 provider 的
    * 重复书写，全部收下会把 `_test` 之类误当成正式 provider。
    */
@@ -325,6 +416,12 @@ export function scanPluginSource(source: string): PluginSourceFacts {
       '未能从导出名推断 provider，改用源码里的 `providerId` 字面量；请确认它和清单一致',
     );
   }
+  /**
+   * 最后才判"不兼容"。注意判据里包含 `hasDefaultExport`：
+   * 有 default 函数就说明加载器能挑到它，此时**不该**因为名字不规则拒装 ——
+   * 那正是这次要修的东西。
+   */
+  const hasDefaultExport = exportedNames.includes('default') || /^\s*export\s+default\s/m.test(source);
 
   /* ── 出站域名 ── */
   const hostCount = new Map<string, number>();
@@ -372,6 +469,7 @@ export function scanPluginSource(source: string): PluginSourceFacts {
     cdnHosts,
     exportedNames,
     declaredProviderIds,
+    hasDefaultExport,
     warnings,
   };
 }

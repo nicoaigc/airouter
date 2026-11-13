@@ -21,6 +21,7 @@
  */
 import {
   isSafeDependencyName,
+  scanPluginSource,
   scanRelativeRefs,
   scanUnsupportedRelativeRefs,
   sha256Hex,
@@ -242,6 +243,18 @@ export interface DependencyClosure {
   missing: string[];
   /** 本协议装不了的相对引用 —— 必须拒绝，不能悄悄忽略 */
   unsupported: string[];
+  /**
+   * 依赖文件里的出站域名（D-55）。
+   *
+   * 入口常常只是个壳，真正要连的 host 写在依赖里：`doubao-work` 的
+   * `index.mjs` 里唯一的 URL 是占位 BASE `doubao-work.invalid`，
+   * 而它实际驱动的 `www.doubao.com` 在 `doubao.mjs`。
+   *
+   * 只扫入口就把清单白名单填成占位域名，结果是**装完一个请求都发不出去** ——
+   * 现象是"插件装好了、启用了、但什么都干不了"，报错却是出站域名不在白名单。
+   * 使用者会去怀疑插件或网络，真因是安装侧漏扫了依赖。
+   */
+  hosts: string[];
 }
 
 /**
@@ -260,6 +273,9 @@ export function checkDependencyClosure(
   const unsupported = new Set(scanUnsupportedRelativeRefs(entrySource));
   const queue = scanRelativeRefs(entrySource);
 
+  /** 依赖文件里扫到的出站域名（入口的由调用方自己扫，这里只管依赖） */
+  const hosts = new Set<string>();
+
   while (queue.length > 0) {
     const name = queue.shift()!;
     if (required.has(name)) continue;
@@ -267,6 +283,8 @@ export function checkDependencyClosure(
     const body = byName.get(name);
     if (body === undefined) continue;
     for (const u of scanUnsupportedRelativeRefs(body)) unsupported.add(u);
+    /** 每个依赖都要扫域名 —— 真实 host 往往只在这里出现 */
+    for (const h of scanPluginSource(body).hosts) hosts.add(h);
     queue.push(...scanRelativeRefs(body));
   }
 
@@ -276,5 +294,6 @@ export function checkDependencyClosure(
     unreferenced: [...byName.keys()].filter((n) => !required.has(n)).sort(),
     missing: list.filter((n) => !byName.has(n)),
     unsupported: [...unsupported].sort(),
+    hosts: [...hosts].sort(),
   };
 }

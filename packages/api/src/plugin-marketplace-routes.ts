@@ -221,7 +221,22 @@ export interface MarketplacePackageFile {
 }
 
 type ClosureResult =
-  | { ok: true; files: MarketplacePackageFile[] }
+  | {
+      ok: true;
+      files: MarketplacePackageFile[];
+      /**
+       * 依赖文件里扫到的出站域名（D-55）。
+       *
+       * 入口文件常常只是个壳：`doubao-work` 的 `index.mjs` 里唯一的 URL 是
+       * `https://doubao-work.invalid`（占位 BASE），真正要连的
+       * `https://www.doubao.com` 写在依赖 `doubao.mjs` 里。
+       *
+       * 只看入口就把清单的 `allowedOutboundHosts` 填成占位域名，
+       * 结果是**装完一个请求都发不出去**，而报错会是"出站域名不在白名单"——
+       * 使用者会去怀疑插件或网络，真因是安装时漏扫了依赖。
+       */
+      hosts: string[];
+    }
   | { ok: false; status: number; reason: string; message: string };
 
 /**
@@ -242,6 +257,8 @@ async function downloadClosure(
 ): Promise<ClosureResult> {
   const files: MarketplacePackageFile[] = [];
   const seen = new Set<string>();
+  /** 依赖文件里出现的出站域名，与入口的合并后一起进清单（D-55） */
+  const depHosts = new Set<string>();
   const unsupported = new Set(scanUnsupportedRelativeRefs(entrySource));
   const pending = scanRelativeRefs(entrySource);
   let total = entryBuf.length;
@@ -284,6 +301,7 @@ async function downloadClosure(
       };
     }
     for (const u of scanUnsupportedRelativeRefs(text)) unsupported.add(u);
+    for (const h of scanPluginSource(text).hosts) depHosts.add(h);
     pending.push(...scanRelativeRefs(text));
     files.push({
       name,
@@ -302,7 +320,7 @@ async function downloadClosure(
   }
 
   files.sort((a, b) => a.name.localeCompare(b.name));
-  return { ok: true, files };
+  return { ok: true, files, hosts: [...depHosts].sort() };
 }
 
 /** 拉目录：主源 → 备用源（base64）→ 调用方回落缓存/快照 */
@@ -491,9 +509,32 @@ export function registerPluginMarketplaceRoutes(
       }
       const facts = scanPluginSource(source);
       if (facts.providers.length === 0) {
+        /**
+         * ── 报错要分清"不能加载"与"推不出名字"（D-55）──
+         *
+         * 原先这里只有一句话："源码里没有 XxxAuthPlugin 命名导出"。
+         * 但加载器判据是 `mod['default']` 优先，与命名无关 ——
+         * 于是 doubao-work 这类 `export default async function XxxProvider()`
+         * 的包（运行时完全可用）被这句话劝退，而文案把使用者引向
+         * "这个包不兼容"，与真因"市场端判据比加载器窄"毫无关系。
+         *
+         * 现在分三种：
+         *   · 有 default 函数但推不出 provider → 真的是"名字要人手填"，
+         *     属于可修，文案指向怎么修
+         *   · 既无 default 也无 AuthPlugin 命名导出 → 确实不兼容
+         *   · 其它 → 列出扫到的导出名，供人工判断
+         */
+        const saw = facts.exportedNames.slice(0, 6).join(', ') || '无导出';
+        if (facts.hasDefaultExport) {
+          return badRequest(reply, req,
+            '这个包有 `export default` 函数（运行时可以加载），但没能从源码里读出它注册的 '
+            + `provider id（扫到 ${saw}）。请在预检页手工填一个 provider，或确认插件里写了 `
+            + '`auth: { provider: "..." }`。未落盘任何文件',
+            'marketplace_provider_unknown');
+        }
         return badRequest(reply, req,
-          `这个包不满足 AIRouter 的运行时契约：源码里没有 XxxAuthPlugin 命名导出`
-          + `（扫到 ${facts.exportedNames.slice(0, 6).join(', ') || '无导出'}）。未落盘任何文件`,
+          `这个包不满足 AIRouter 的运行时契约：既没有 \`export default\` 函数，`
+          + `也没有 XxxAuthPlugin 命名导出（扫到 ${saw}）。未落盘任何文件`,
           'marketplace_incompatible');
       }
 
@@ -523,7 +564,15 @@ export function registerPluginMarketplaceRoutes(
         /** 入口之外的同目录依赖闭包，每个都带本次实测 sha256 */
         files: closure.files,
         providers: facts.providers,
-        hosts: facts.hosts,
+        /**
+         * 入口 + **全部依赖**的出站域名（D-55）。
+         *
+         * 只看入口会漏掉真正要连的 host：doubao-work 的入口里只有
+         * 占位 BASE `doubao-work.invalid`，`www.doubao.com` 在 doubao.mjs。
+         * 漏了它，清单白名单就是错的，装完请求一律被出站守卫拦掉，
+         * 而现象是"插件装好了但什么都干不了"。
+         */
+        hosts: [...new Set([...facts.hosts, ...closure.hosts])].sort(),
         exportedNames: facts.exportedNames,
         warnings: facts.warnings,
         provenance: {

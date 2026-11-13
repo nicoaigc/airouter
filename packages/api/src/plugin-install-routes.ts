@@ -307,7 +307,16 @@ export function registerPluginInstallRoutes(
       const exists = existing !== null;
       const oldHosts = existing && !('corrupted' in existing) ? existing.hosts : [];
       const oldProviders = existing && !('corrupted' in existing) ? existing.providers : [];
-      const diff = diffHosts(oldHosts, facts.hosts);
+      /**
+       * 入口 + **依赖**的出站域名（D-55）。
+       *
+       * 入口常常只是个壳：`doubao-work` 的 `index.mjs` 只有占位 BASE
+       * `doubao-work.invalid`，真正要连的 `www.doubao.com` 在 `doubao.mjs`。
+       * 只取 `facts.hosts` 会把白名单填成占位域名，装完请求一律被出站守卫拦掉 ——
+       * 现象是"装好了、启用了、但什么都干不了"，而报错是域名不在白名单。
+       */
+      const hosts = [...new Set([...facts.hosts, ...closure.hosts])].sort();
+      const diff = diffHosts(oldHosts, hosts);
 
       return {
         id,
@@ -316,7 +325,7 @@ export function registerPluginInstallRoutes(
         bytes: facts.bytes,
         sha256: facts.sha256,
         providers: facts.providers,
-        hosts: facts.hosts,
+        hosts,
         cdnHosts: facts.cdnHosts,
         exportedNames: facts.exportedNames,
         warnings: facts.warnings,
@@ -483,7 +492,20 @@ export function registerPluginInstallRoutes(
        * 清单里 `providers` / 白名单域名都取**本次重算**的结果，绝不取 preview 回传值。
        * 那份值可以被人改（客户端持有 base64 也就能改 JSON），而清单决定闸门④的白名单。
        */
-      const manifestFacts: PluginSourceFacts = { ...facts, providers };
+      /**
+       * ── 白名单必须用"入口 + 依赖"的合并结果（D-55）──
+       *
+       * 只覆盖 `providers` 而漏掉 `hosts`，清单里的
+       * `allowedOutboundHosts` 就还是只有入口的占位域名
+       * （doubao-work 是 `doubao-work.invalid`），
+       * 而它真正要连的 `www.doubao.com` 在依赖里。
+       *
+       * 这一处特别容易漏：preview 和 commit 的**响应体**都已经用合并后的
+       * hosts 了（界面上看起来完全正确），只有落盘的清单不是 —— 于是
+       * "装好了、启用了、界面显示白名单包含 doubao.com、但请求全被拦"。
+       */
+      const mergedHosts = [...new Set([...facts.hosts, ...closure.hosts])].sort();
+      const manifestFacts: PluginSourceFacts = { ...facts, providers, hosts: mergedHosts };
       const manifest = buildRuntimeManifest({
         id,
         version,
@@ -623,7 +645,8 @@ export function registerPluginInstallRoutes(
         accountDisabled,
         providers,
         providersSource,
-        hosts: facts.hosts,
+        /* 入口 + 依赖的域名（D-55），与预检页展示的必须是同一份 */
+        hosts: [...new Set([...facts.hosts, ...closure.hosts])].sort(),
         message: overwrite && exists
           ? `已安装 ${id}。覆盖安装撤销了此前的执行授权；内存中仍是旧版代码，必须重启服务才能换成新代码`
           : `已安装 ${id}。现在就可以在列表里启用：启用会就地加载代码，无需重启服务`,

@@ -228,6 +228,107 @@ export const _private = () => ({});
     expect(facts.exportedNames).toEqual(['RealAuthPlugin']);
     expect(facts.providers).toEqual(['real']);
   });
+
+  /**
+   * ── `export default` 是加载器的第一优先级，扫描器必须同样对待（D-55）──
+   *
+   * `pickPluginExports` 第 556 行就是 `if (isFactory(mod['default'])) return ...`，
+   * 所以**只要包里有一个 default 函数，运行时一定能加载它**。
+   *
+   * 而市场端原先只认 `XxxAuthPlugin` 命名惯例，于是 doubao-work 这种
+   * opencode 格式的包（`export default async function DoubaoWorkProvider()`，
+   * 返回完整的 auth/provider/config）被报"不满足运行时契约"——
+   * 报错把人引向"包不兼容"，真因是市场判据比加载器窄。
+   *
+   * 这已经是同一类缺陷的第二个实例（D-48 是正则漏认 `async`）。
+   */
+  it('只靠 `export default` 的包也能推出 provider（读 `auth.provider`）', () => {
+    /**
+     * 形状照抄 doubao-work 的真实结构：default 是个包装函数，
+     * provider 写在 `auth: { provider: "..." }` 里。
+     */
+    const facts = scanPluginSource(`
+      export function createPlugin() {
+        return {
+          config: async (cfg) => { cfg.provider ??= {} },
+          auth: {
+            provider: "doubao-work",
+            maxConcurrency: 1,
+            usage: async () => ({}),
+            methods: [{ label: "登录", type: "oauth" }],
+            loader: async () => ({ baseURL: "https://x.invalid" }),
+          },
+        }
+      }
+      export default async function DoubaoWorkProvider() {
+        return createPlugin()
+      }
+    `);
+    expect(facts.hasDefaultExport).toBe(true);
+    expect(facts.providers).toEqual(['doubao-work']);
+    /** 用的是 auth.provider 而不是猜出来的名字，所以要提示一句来源 */
+    expect(facts.warnings.join()).toContain('auth.provider');
+  });
+
+  it('`auth.provider` 是常量引用时也能回源码找到值', () => {
+    /**
+     * 真实包常写 `const ID = "doubao-work"` 再 `provider: ID`。
+     * 只认字符串字面量会漏掉这种，而它恰恰是最常见写法。
+     */
+    const facts = scanPluginSource(`
+      const ID = "my-provider"
+      export default async function Make() {
+        return { auth: { provider: ID, methods: [] } }
+      }
+    `);
+    expect(facts.providers).toEqual(['my-provider']);
+  });
+
+  it('不把 `provider: { ... }` 模型声明块当成 auth.provider', () => {
+    /**
+     * ── 这条专门测"必须锁定 auth 块" ──
+     *
+     * 初版用例里 `provider:` 的字符串形态只出现一次，于是"不锁定 auth 块、
+     * 全局乱找"的变异也能通过 —— 它碰巧第一个就撞对了。
+     *
+     * 真实 opencode 包里 `provider` 至少出现两次，而且**模型声明那块在前**：
+     *
+     *   provider: {
+     *     "opencode-models": { ... }     ← 这里是模型名，不是 provider id
+     *   },
+     *   ...
+     *   auth: { provider: "real-id" }
+     *
+     * 所以这里刻意让前一个块里也有一个"像 provider id"的字符串字面量，
+     * 且它在源码里**先出现**。不锁定 auth 块就会取到它。
+     */
+    const facts = scanPluginSource(`
+      export default async function Make() {
+        return {
+          provider: {
+            npm: "@ai-sdk/openai-compatible",
+            api: "https://x.invalid/v1",
+            provider: "wrong-one",
+          },
+          auth: { provider: "real-id", methods: [] },
+        }
+      }
+    `);
+    expect(facts.providers).toEqual(['real-id']);
+  });
+
+  it('既无 default 也无命名导出时，providers 为空且 hasDefaultExport 为 false', () => {
+    /**
+     * 反向守：不能因为放宽了判据，就把"真的不兼容"的包也放行。
+     * 市场端点靠这两个字段区分"名字要手填"与"确实不能加载"。
+     */
+    const facts = scanPluginSource(`
+      export const helper = () => 42;
+      export const CONFIG = { a: 1 };
+    `);
+    expect(facts.providers).toEqual([]);
+    expect(facts.hasDefaultExport).toBe(false);
+  });
 });
 
 describe('C. 出站域名提取的边界', () => {
