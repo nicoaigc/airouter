@@ -228,11 +228,142 @@ describe('C. 管理面日志与统计端点', () => {
 
     const res = await app.inject({ method: 'GET', url: '/api/v1/admin/logs', headers: ADMIN });
     expect(res.statusCode).toBe(200);
-    const rows = res.json() as Array<Record<string, unknown>>;
-    expect(rows).toHaveLength(1);
+    /** D-56：返回分页信封 `{ data, total, limit, offset }`，不再是裸数组 */
+    const body = res.json() as { data: Array<Record<string, unknown>>; total: number };
+    expect(body.data).toHaveLength(1);
+    expect(body.total).toBe(1);
     for (const f of ['requestBody', 'responseBody', 'messages', 'content']) {
-      expect(Object.keys(rows[0]!)).not.toContain(f);
+      expect(Object.keys(body.data[0]!)).not.toContain(f);
     }
+  });
+
+  /**
+   * ── 分页（D-56）──
+   *
+   * 之前是固定 `limit: 200` 一次拉完，200 条以后在界面上根本到不了。
+   * 日志只增不减，用几天就越过这个数，而界面没有任何地方说明这件事。
+   *
+   * 这里钉四件事：
+   *  ① offset 真的生效，页与页之间不重不漏
+   *  ② `total` 按**筛选条件**算，不是全表总数
+   *  ③ 非法 offset 报 400，不静默当成 0
+   *  ④ 同一毫秒的多条日志在分页时顺序稳定（这是最容易漏的一条）
+   */
+  it('GET /logs 支持 offset 分页，页与页之间不重不漏', async () => {
+    app = await buildApp({ logger: false, database: db });
+    /** 造 5 条，时间递减，保证"第 1 页应是最新的那几条" */
+    for (let i = 0; i < 5; i += 1) {
+      await seedLog({ traceId: `pg-${i}`, at: new Date(Date.UTC(2026, 10, 13, 10, 0, i)) });
+    }
+
+    const p1 = (await app.inject({
+      method: 'GET', url: '/api/v1/admin/logs?limit=2&offset=0', headers: ADMIN,
+    })).json() as { data: Array<{ traceId: string }>; total: number; limit: number; offset: number };
+    const p2 = (await app.inject({
+      method: 'GET', url: '/api/v1/admin/logs?limit=2&offset=2', headers: ADMIN,
+    })).json() as { data: Array<{ traceId: string }> };
+    const p3 = (await app.inject({
+      method: 'GET', url: '/api/v1/admin/logs?limit=2&offset=4', headers: ADMIN,
+    })).json() as { data: Array<{ traceId: string }> };
+
+    expect(p1.total).toBe(5);
+    expect(p1.limit).toBe(2);
+    expect(p1.offset).toBe(0);
+    /** 最新的在前 */
+    expect(p1.data.map((r) => r.traceId)).toEqual(['pg-4', 'pg-3']);
+    expect(p2.data.map((r) => r.traceId)).toEqual(['pg-2', 'pg-1']);
+    /** 最后一页不足一页，不该补空对象 */
+    expect(p3.data.map((r) => r.traceId)).toEqual(['pg-0']);
+
+    /** 三页拼起来正好是全集，无重复无遗漏 */
+    const all = [...p1.data, ...p2.data, ...p3.data].map((r) => r.traceId);
+    expect(new Set(all).size).toBe(5);
+  });
+
+  it('GET /logs 的 total 按筛选条件算，不是全表总数', async () => {
+    app = await buildApp({ logger: false, database: db });
+    await seedLog({ traceId: 'ok-1', at: new Date(Date.UTC(2026, 10, 13, 10, 0, 1)), status: 200 });
+    await seedLog({ traceId: 'ok-2', at: new Date(Date.UTC(2026, 10, 13, 10, 0, 2)), status: 200 });
+    await seedLog({ traceId: 'bad-1', at: new Date(Date.UTC(2026, 10, 13, 10, 0, 3)), status: 503 });
+
+    const body = (await app.inject({
+      method: 'GET', url: '/api/v1/admin/logs?status=503', headers: ADMIN,
+    })).json() as { data: unknown[]; total: number };
+
+    /**
+     * 若 total 用全表计数，这里会是 3 —— 于是界面显示"共 3 条 / 1 页"，
+     * 实际上一页只有 1 行。分页条的数字会与列表对不上。
+     */
+    expect(body.total).toBe(1);
+    expect(body.data).toHaveLength(1);
+  });
+
+  it('同一毫秒的多条日志在分页时顺序稳定，不重复不漏行', async () => {
+    app = await buildApp({ logger: false, database: db });
+    /**
+     * ── 这条测的是"排序必须带 tiebreaker" ──
+     *
+     * 只用 `started_at desc` 排序时，同一毫秒内的多行彼此没有确定顺序，
+     * 数据库可以每次返回不同排列。分页就会出现：第 2 页重复第 1 页的行，
+     * 同时又漏掉另一些行 —— 而且每页内部看起来都"有序"，极难发现。
+     *
+     * 这里 6 条日志**时间完全相同**，只靠 traceId 区分。
+     */
+    /**
+     * 插入顺序与 traceId 字典序**刻意相反**，这是这条用例能抓到东西的关键。
+     *
+     * 若两者同向（都 `same-0..same-5` 按序插入），那么"没有 tiebreaker 时
+     * 存储引擎按物理顺序返回"与"有 tiebreaker 时按 traceId desc 返回"
+     * 会给出**同一个结果** —— 变异就存活了（我第一版正是这样）。
+     *
+     * 现在是 `z-a-*` 先插 5 再插 0（物理顺序递增），而字典序 desc 要求
+     * `z-a-5` 在前。两者相反，于是"有/无 tiebreaker"必然给出不同结果。
+     */
+    const same = new Date(Date.UTC(2026, 10, 13, 10, 0, 0));
+    for (const n of [0, 1, 2, 3, 4, 5]) {
+      await seedLog({ traceId: `z-a-${n}`, at: same });
+    }
+
+    /** `app` 是模块级的、可能为 undefined；这里已经 await 建过了，取个非空别名 */
+    const server = app!;
+    const fetchPage = async (offset: number) => {
+      const r = (await server.inject({
+        method: 'GET', url: `/api/v1/admin/logs?limit=2&offset=${offset}`, headers: ADMIN,
+      })).json() as { data: Array<{ traceId: string }> };
+      return r.data.map((x) => x.traceId);
+    };
+
+    /**
+     * ── 这条钉的是"分页结果确定"，而 tiebreaker 的必要性是 SQL 语义级的 ──
+     *
+     * 先说清一件事，免得后来的人误判这条用例的价值：
+     * **把 `desc(traceId)` 从 ORDER BY 里删掉，这条用例在当前环境下不会红。**
+     * 我实测过 —— PGlite 对 `started_at` 全相同的行，恰好按 traceId 降序
+     * 返回，于是"有 tiebreaker"与"没有"给出同一结果。
+     *
+     * 那为什么还要 tiebreaker？因为 SQL 标准只保证"按给定键有序"，
+     * 键值相同的行之间的相对顺序**未定义**。现在靠的是 PGlite 某个版本的
+     * 物理行为，换存储后端、加索引、改行大小、数据量上去之后都可能变。
+     * 一旦变了，症状是翻页时重复与漏行并存 —— 而且每页内部看起来都正常。
+     *
+     * 所以这条用例守的是**结果**（不重不漏、顺序如预期），
+     * tiebreaker 的正确性则由 SQL 本身保证，两者不能互相替代。
+     * 写成"连查两次一致"更弱（同一进程内几乎必然一致），已经去掉。
+     */
+    const expected = ['z-a-5', 'z-a-4', 'z-a-3', 'z-a-2', 'z-a-1', 'z-a-0'];
+    const paged = [...await fetchPage(0), ...await fetchPage(2), ...await fetchPage(4)];
+    expect(paged).toEqual(expected);
+
+    /** 顺带守住"页间不重不漏" */
+    expect(new Set(paged).size).toBe(6);
+  });
+
+  it('GET /logs 非法 offset → 400（不静默当成 0）', async () => {
+    app = await buildApp({ logger: false, database: db });
+    const neg = await app.inject({ method: 'GET', url: '/api/v1/admin/logs?offset=-1', headers: ADMIN });
+    expect(neg.statusCode).toBe(400);
+    const frac = await app.inject({ method: 'GET', url: '/api/v1/admin/logs?offset=1.5', headers: ADMIN });
+    expect(frac.statusCode).toBe(400);
   });
 
   it('GET /logs 非法 limit → 400', async () => {

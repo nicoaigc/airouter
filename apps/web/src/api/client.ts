@@ -175,59 +175,12 @@ export interface ClientKeyCreated extends ClientKeyView {
   secret: string;
 }
 
-export interface RequestLogRow {
-  traceId: string;
-  startedAt: string;
-  endedAt: string | null;
-  statusCode: number | null;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  /**
-   * 真正被投递到的账户（D-54）。
-   *
-   * `accountName` 是**写入时的快照**，可能与账户现在的名字不同 ——
-   * 日志是历史事实，账户后来改名不该改写它。
-   */
-  accountPk?: string | null;
-  accountName?: string | null;
-  /** 客户端请求的别名 */
-  model?: string | null;
-  /**
-   * 上游真实模型名。降级时与 `model` 不同，
-   * 例如请求 `ai/glm-5.3-flash`、实际打 `zai_glm-5.3-flash`。
-   */
-  realModel?: string | null;
-  fallbackCount: number;
-  errorSource: string | null;
-  usageMode: string;
-  requestShape: Record<string, unknown> | null;
-}
-
-export interface StatsResponse {
-  from: string;
-  to: string;
-  /**
-   * 请求总数：**含失败**。取自 request_logs 明细，不是用量聚合表。
-   *
-   * 恒等式：success + failed + unknownSuccess === requests
-   */
-  requests: number;
-  success: number;
-  /** 失败数（4xx/5xx）。原先没有这个字段 —— 因为失败根本不进聚合表。 */
-  failed: number;
-  /**
-   * 迁移前写入、没有 is_success 的历史行。
-   * 不进成功率分母，单独暴露以免读者不知道百分比覆盖了哪些数据。
-   */
-  unknownSuccess: number;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  avgLatencyMs: number | null;
-  successRate: number | null;
-  byUsageMode: Array<{ mode: string; requests: number; inputTokens: number; outputTokens: number }>;
-}
+/**
+ * 日志与统计的类型外置（D-56）。
+ * `client.ts` 贴着 800 行门禁，与 catalog-types / plugin-auth-types 同一套路。
+ */
+import type { LogsPage, StatsResponse } from './log-types';
+export type { RequestLogRow, LogsPage, StatsResponse } from './log-types';
 
 export interface SuccessTimelinePoint {
   minute: string;
@@ -611,8 +564,15 @@ export const api = {
   listProviderTypes: () => request<Array<Record<string, unknown>>>('/provider-types'),
 
   /* 日志与统计 */
+  /**
+   * 请求日志（分页）。
+   *
+   * 返回**信封**而不是裸数组（D-56）：分页要知道"共多少条"，
+   * 否则界面只能说"本页 50 条"，使用者无法判断还有没有下一页、
+   * 也看不出"筛完只剩 3 条"。
+   */
   listLogs: (q?: Record<string, string | number | undefined>) =>
-    request<RequestLogRow[]>('/logs', { query: q }),
+    request<LogsPage>('/logs', { query: q }),
   stats: (q?: Record<string, string | number | undefined>) =>
     request<StatsResponse>('/stats', { query: q }),
 

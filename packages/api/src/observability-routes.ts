@@ -12,6 +12,7 @@ import {
   aggregateStats,
   cleanupExpired,
   readRetentionStatus,
+  countRequestLogsFiltered,
   listRequestLogs,
   listOperationTraces,
   countByErrorSource,
@@ -58,7 +59,10 @@ export function registerObservabilityRoutes(
    * 「多传一个未知参数就报错」会让前端联调很痛苦，而它的语义本身就是安全的。
    */
   app.get<{
-    Querystring: { from?: string; to?: string; status?: string; errorSource?: string; limit?: string };
+    Querystring: {
+      from?: string; to?: string; status?: string; errorSource?: string;
+      limit?: string; offset?: string;
+    };
   }>(`${P}/logs`, async (req, reply) => {
     const from = parseDate(req.query.from);
     const to = parseDate(req.query.to);
@@ -79,14 +83,43 @@ export function registerObservabilityRoutes(
       return reply.code(400).send(errorBody(ERROR_CODES.INVALID_REQUEST, '`limit` must be 1..1000', traceIdFor(req)));
     }
 
-    const rows = await listRequestLogs(db, {
+    /**
+     * `offset` 上界不给死值，只挡负数与非整数。
+     *
+     * 卡一个"最大偏移"等于替使用者决定"你不需要看那么久以前的日志"，
+     * 而翻到很深的页是**合法**的（排查半个月前的某次故障）。
+     * 真正的成本上限由 `limit ≤ 1000` 与 `from/to` 共同约束。
+     */
+    const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
+    if (!Number.isInteger(offset) || offset < 0) {
+      return reply.code(400).send(errorBody(ERROR_CODES.INVALID_REQUEST, '`offset` must be an integer >= 0', traceIdFor(req)));
+    }
+
+    const filter = {
       ...(from ? { fromUtc: from } : {}),
       ...(to ? { toUtc: to } : {}),
       ...(status !== undefined ? { statusCode: status } : {}),
       ...(req.query.errorSource ? { errorSource: req.query.errorSource } : {}),
-      limit,
-    });
-    return rows;
+    };
+
+    /**
+     * ── 返回信封而不是裸数组（D-56）──
+     *
+     * 分页必须知道"总共多少条"，否则界面只能显示"本页 50 条"，
+     * 使用者无法判断"是不是还有下一页"、也看不出"筛完只剩 3 条"。
+     *
+     * 刻意**不**做"不传 offset 就返回数组、传了就返回信封"那种兼容：
+     * 同一端点两种形状，调用方每次都得先判断 `Array.isArray`，
+     * 而这种分支往往只在某一侧被测到。
+     *
+     * `total` 用**同一套筛选条件**计数 —— 若用全表总数，
+     * 按状态码筛选后分页条会说"共 500 条"却只有 2 页内容。
+     */
+    const [rows, total] = await Promise.all([
+      listRequestLogs(db, { ...filter, limit, offset }),
+      countRequestLogsFiltered(db, filter),
+    ]);
+    return { data: rows, total, limit, offset };
   });
 
   /** 统计汇总（看板顶部 KPI）。默认最近 24 小时。 */

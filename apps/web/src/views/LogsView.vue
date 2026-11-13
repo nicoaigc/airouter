@@ -22,6 +22,21 @@ const filterStatus = ref('');
 const filterError = ref('');
 const detail = ref<RequestLogRow | null>(null);
 
+/**
+ * ── 分页状态（D-56）──
+ *
+ * 之前是固定 `limit: 200` 一次性拉回来，200 条以后的日志在界面上
+ * **根本到不了**：既不能翻页，也看不出"还有更多"。日志是只增不减的，
+ * 用几天就会越过这个数，于是"请求日志"变成一个只能看最近 200 条的列表，
+ * 而界面上没有任何地方说明这一点。
+ */
+const PAGE_SIZE = 50;
+const page = ref(1);
+const total = ref(0);
+
+/** 总页数；至少 1，避免"0 条"时显示 0/0 页这种别扭数字 */
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)));
+
 const columns: Column[] = [
   { key: 'startedAt', label: '时间', width: '1.4fr' },
   { key: 'statusCode', label: '状态', width: '80px' },
@@ -47,16 +62,37 @@ async function load(): Promise<void> {
   loading.value = true;
   error.value = null;
   try {
-    rows.value = await api.listLogs({
+    const res = await api.listLogs({
       ...(filterStatus.value ? { status: filterStatus.value } : {}),
       ...(filterError.value ? { errorSource: filterError.value } : {}),
-      limit: 200,
+      limit: PAGE_SIZE,
+      offset: (page.value - 1) * PAGE_SIZE,
     });
+    rows.value = res.data;
+    total.value = res.total;
   } catch (e) {
     error.value = e instanceof ApiError ? e.display : String(e);
   } finally {
     loading.value = false;
   }
+}
+
+/**
+ * 筛选变化时必须**回到第 1 页**并重新取数。
+ *
+ * 不重置页码会得到一个空列表：比如先翻到第 5 页，再筛一个只有 3 条结果的
+ * 状态码 —— offset 仍是 200，服务器诚实地返回空数组，界面看起来像"没有记录"。
+ */
+function reload(): void {
+  page.value = 1;
+  void load();
+}
+
+function goPage(next: number): void {
+  const clamped = Math.min(Math.max(1, next), pageCount.value);
+  if (clamped === page.value) return;
+  page.value = clamped;
+  void load();
 }
 
 onMounted(load);
@@ -95,7 +131,7 @@ function statusClass(code: number | null): string {
 function clearFilters(): void {
   filterStatus.value = '';
   filterError.value = '';
-  void load();
+  reload();
 }
 </script>
 
@@ -115,7 +151,7 @@ function clearFilters(): void {
     <div class="filters">
       <label class="filter">
         <span class="filter__label">状态码</span>
-        <select v-model="filterStatus" class="input input--sm" @change="load">
+        <select v-model="filterStatus" class="input input--sm" @change="reload">
           <option value="">全部</option>
           <option value="200">200</option>
           <option value="400">400</option>
@@ -130,7 +166,7 @@ function clearFilters(): void {
 
       <label class="filter">
         <span class="filter__label">错误来源</span>
-        <select v-model="filterError" class="input input--sm" @change="load">
+        <select v-model="filterError" class="input input--sm" @change="reload">
           <option value="">全部</option>
           <option value="all_failed">all_failed</option>
           <option value="model_not_found">model_not_found</option>
@@ -142,7 +178,15 @@ function clearFilters(): void {
       </label>
 
       <AppButton v-if="hasFilters" variant="subtle" @click="clearFilters">清除筛选</AppButton>
-      <span class="filters__count">{{ rows.length }} 条</span>
+      <!--
+        计数要显示**筛选后的总数**而不是本页条数（D-56）。
+        "50 条"读起来像全部，而实际可能是 3000 条里的第 1 页 ——
+        这正是之前"日志好像只有几百条"的错觉来源。
+      -->
+      <span class="filters__count">
+        <template v-if="total > 0">共 {{ total }} 条</template>
+        <template v-else>0 条</template>
+      </span>
     </div>
 
     <DataTable
@@ -210,6 +254,42 @@ function clearFilters(): void {
         <span class="mono muted">{{ latencyOf(row as unknown as RequestLogRow) }}</span>
       </template>
     </DataTable>
+
+    <!--
+      分页条（D-56）。只在真的需要时出现：一页能装完却显示"1 / 1"是噪音。
+      首末页按钮与页码输入都给，因为"翻到很深的页"是排查时的真实需求
+      （半个月前那次故障），只能点"下一页"要按几百次。
+    -->
+    <nav v-if="total > PAGE_SIZE" class="pager" aria-label="日志分页">
+      <AppButton variant="subtle" :disabled="page <= 1 || loading" @click="goPage(1)">首页</AppButton>
+      <AppButton variant="subtle" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</AppButton>
+
+      <label class="pager__jump">
+        <span class="pager__label">第</span>
+        <!--
+          用 number input 而不是只给按钮：深页时逐页点不现实。
+          `:value` + @change 手写，而不是 v-model —— v-model 会在每次按键
+          触发请求，输入 "12" 时会先打一次 "1"。
+        -->
+        <input
+          class="input input--sm pager__input"
+          type="number"
+          min="1"
+          :max="pageCount"
+          :value="page"
+          :disabled="loading"
+          @change="goPage(Number(($event.target as HTMLInputElement).value))"
+        />
+        <span class="pager__label">/ {{ pageCount }} 页</span>
+      </label>
+
+      <AppButton variant="subtle" :disabled="page >= pageCount || loading" @click="goPage(page + 1)">下一页</AppButton>
+      <AppButton variant="subtle" :disabled="page >= pageCount || loading" @click="goPage(pageCount)">末页</AppButton>
+
+      <span class="pager__hint muted">
+        第 {{ (page - 1) * PAGE_SIZE + 1 }}–{{ Math.min(page * PAGE_SIZE, total) }} 条
+      </span>
+    </nav>
 
     <!-- 详情抽屉 -->
     <div v-if="detail" class="overlay" @click.self="detail = null">
@@ -304,6 +384,26 @@ function clearFilters(): void {
 .input:focus-visible { outline: 2px solid var(--neon); outline-offset: -1px; }
 
 .filters__count { margin-left: auto; font-size: var(--t-sm); color: var(--fg-4); }
+
+/*
+ * 分页条（D-56）。
+ * 用 flex-wrap 而不是固定一行：窄屏下 6 个控件挤在一起会被压缩到不可点，
+ * 换行至少每个都还能按。
+ */
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+  margin-top: var(--s-4);
+  padding-top: var(--s-4);
+  border-top: 1px solid var(--border-light);
+}
+.pager__jump { display: flex; align-items: center; gap: var(--s-2); }
+.pager__label { font-size: var(--t-sm); color: var(--fg-3); }
+/* 够放 4 位页码；再宽会把这个控件变成视觉主体 */
+.pager__input { width: 64px; text-align: center; }
+.pager__hint { margin-left: auto; font-size: var(--t-xs); }
 
 .mono { font-family: var(--font); font-size: var(--t-sm); }
 .muted { color: var(--fg-4); }

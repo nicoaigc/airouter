@@ -203,19 +203,59 @@ export interface LogFilter {
   statusCode?: number;
   errorSource?: string;
   limit?: number;
+  /** 跳过前 N 条（分页用）。不带时从第一条开始 */
+  offset?: number;
 }
 
-/** 读日志（管理面 P6 用）。默认 200 条上限，防止一次拉全表。 */
-export async function listRequestLogs(db: Database, filter: LogFilter = {}) {
+/** 把筛选条件编译成 SQL 片段，读列表与计数**必须共用同一份** */
+function logConditions(filter: LogFilter) {
   const conditions = [];
   if (filter.fromUtc) conditions.push(gte(requestLogs.startedAt, filter.fromUtc));
   if (filter.toUtc) conditions.push(lt(requestLogs.startedAt, filter.toUtc));
   if (filter.statusCode !== undefined) conditions.push(eq(requestLogs.statusCode, filter.statusCode));
   if (filter.errorSource) conditions.push(eq(requestLogs.errorSource, filter.errorSource));
+  return conditions;
+}
+
+/**
+ * 读日志（管理面 P6 用）。默认 200 条上限，防止一次拉全表。
+ *
+ * ── 排序必须带 `traceId`（D-56）──
+ * 只用 `started_at desc` 在**分页**场景下是不安全的：同一毫秒内产生的
+ * 多条日志彼此没有确定顺序，数据库可以每次返回不同的排列。后果是翻页时
+ * 第 2 页会重复第 1 页的行、同时又漏掉另一些行 —— 而且看起来"很正常"，
+ * 因为每页内部都是有序的。
+ *
+ * 加一个唯一列做 tiebreaker 就把全序钉死了。用 `traceId` 而不是自增列：
+ * 它本来就是主键（唯一），且不需要额外迁移。
+ */
+export async function listRequestLogs(db: Database, filter: LogFilter = {}) {
+  const conditions = logConditions(filter);
 
   const base = db.select().from(requestLogs);
   const q = conditions.length > 0 ? base.where(and(...conditions)) : base;
-  return q.orderBy(desc(requestLogs.startedAt)).limit(Math.min(filter.limit ?? 200, 1000));
+  const limited = q
+    .orderBy(desc(requestLogs.startedAt), desc(requestLogs.traceId))
+    .limit(Math.min(filter.limit ?? 200, 1000));
+
+  /** `offset(0)` 在 drizzle 里会生成 `offset 0`，无害；但不带更干净 */
+  const offset = Math.max(0, Math.floor(filter.offset ?? 0));
+  return offset > 0 ? limited.offset(offset) : limited;
+}
+
+/**
+ * 按**同一套筛选条件**计数（分页要显示"共 N 条"）。
+ *
+ * 为什么不复用 `countRequestLogs`：那个不带筛选，一旦用户按状态码过滤，
+ * 分页条会显示全表总数，于是"共 500 条 / 每页 50"给出 10 页，
+ * 实际只有 2 页有内容 —— 翻到第 3 页是空的，而界面说还有 7 页。
+ */
+export async function countRequestLogsFiltered(db: Database, filter: LogFilter = {}): Promise<number> {
+  const conditions = logConditions(filter);
+  const base = db.select({ n: sql<number>`count(*)::int` }).from(requestLogs);
+  const q = conditions.length > 0 ? base.where(and(...conditions)) : base;
+  const rows = await q;
+  return Number(rows[0]?.n ?? 0);
 }
 
 export async function countRequestLogs(db: Database): Promise<number> {

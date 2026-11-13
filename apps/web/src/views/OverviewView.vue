@@ -37,10 +37,11 @@ async function load(): Promise<void> {
     const to = new Date(now).toISOString();
     const [s, logs] = await Promise.all([
       api.stats({ from, to }),
+      /* 分页信封（D-56）：总览只要最近 8 条，取 .data */
       api.listLogs({ limit: 8 }),
     ]);
     stats.value = s;
-    recent.value = logs;
+    recent.value = logs.data;
   } catch (e) {
     error.value = e instanceof ApiError ? e.display : String(e);
   } finally {
