@@ -44,6 +44,7 @@ import { registerPluginInstallRoutes } from './plugin-install-routes';
 import { registerPluginMarketplaceRoutes } from './plugin-marketplace-routes';
 import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
 import { firstDeclaredHost, runtimeEnvWith } from './plugin-route-utils';
+import { bootstrapPluginCatalog } from './plugin-catalog-bootstrap';
 import { buildPluginListView, type PluginState } from './plugin-summary';
 import type { HotLoadResult, PluginHotLoader } from './plugin-hot-load';
 import { prepareEnableAccounts } from './plugin-enable-accounts';
@@ -368,6 +369,7 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
             protocol: 'openai_chat' as const,
             authStyle: 'bearer' as const,
             token: '',
+            /** 占位，真实值在热加载之后补（见 `modelsAvailable` 那段） */
             modelIds: [] as string[],
           }
         : await (async () => {
@@ -498,6 +500,23 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
         ? rtNow?.plugin !== null && rtNow?.plugin !== undefined && (hot ? hot.ok : true)
         : true;
 
+      /**
+       * ── 启用后顺带把模型目录建起来（D-52）──
+       *
+       * 实现与理由见 `plugin-catalog-bootstrap.ts`。一句话：目录的唯一写入点是
+       * `POST /model-catalog/refresh`，启用不触发它，所以刚装好的插件目录是空的，
+       * 而界面上没有任何地方提示"点一下刷新"。插件路径不发外呼，可以安全地放这里。
+       */
+      const catalog = await bootstrapPluginCatalog({
+        db,
+        pluginId,
+        runtimeRegistry: opts.runtimeRegistry ?? null,
+        providers: summary.providers,
+        codeLoaded,
+        isRuntime,
+        declaredModelIds: m.modelIds,
+      });
+
       return {
         pluginId,
         enabled: codeLoaded,
@@ -562,11 +581,29 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
         accountKind: summary.executionModel,
         protocol: m.protocol,
         /**
-         * 明确告诉调用方"模型还没被绑定"。
-         * 不返回这个字段的话，使用者会以为启用完就能用了，
-         * 然后请求别名时得到 404 却不知道差在哪一步。
+         * ── 这里要填插件声明的模型，不能是空数组（D-52）──
+         *
+         * 原先运行时插件走的是 `modelIds: []`，于是响应长这样：
+         *   `modelsAvailable: []` + `nextStep: '去建别名绑定这些模型'`
+         * —— 让人去绑一堆不存在的模型。
+         *
+         * 实际影响在界面：模型目录是**按需刷新**的
+         * （`POST /model-catalog/refresh` 是唯一写入点，启用不会触发它），
+         * 所以插件刚装好 / 刚启用时目录必然为空。两名使用者都会卡住：
+         * 「智能路由」添加候选拿不到模型、「模型目录」页一片空白 ——
+         * 看到的是"装好了、启用了、但没有模型"，而真实待办只是"点一下刷新"。
+         *
+         * 为什么读 `config()` 的静态清单而不是 `provider.models()`：
+         * 后者要拿 access token 去问上游私有端点（catpaw 是
+         * `liveListFor`），等于在启用路径上引入一次带凭据的外呼。
+         * 静态清单不联网，且与 D-45 的目录刷新用的是同一份事实源。
+         *
+         * 取第一个 provider：启用时只建了一个账户，多 provider 的插件
+         * 由用户之后按通道建账号，那个通道的目录刷新会各自走一遍。
          */
-        modelsAvailable: m.modelIds,
+        modelsAvailable: catalog.modelIds,
+        /** 目录是否已随启用建好；false 时界面该提示"去点一次刷新" */
+        catalogReady: catalog.catalogReady,
         nextStep: 'create alias bindings to route traffic to these models',
       };
     })

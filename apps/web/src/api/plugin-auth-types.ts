@@ -131,7 +131,16 @@ export interface PluginEnableResult {
   providers?: string[];
   accountPk: string;
   protocol: string;
+  /** 插件声明的模型（读 `config()` 静态清单，不含外呼结果） */
   modelsAvailable: string[];
+  /**
+   * 模型目录是否已随启用建好（D-52）。
+   *
+   * `false` 表示插件声明了模型、但这份清单还没写进目录 —— 界面上
+   * 「智能路由」的模型下拉会是空的。此时该提示"去模型目录点一次刷新"，
+   * 而不是让人怀疑插件装坏了。声明式插件恒为 false（不走这条路径）。
+   */
+  catalogReady?: boolean;
   nextStep: string;
 }
 

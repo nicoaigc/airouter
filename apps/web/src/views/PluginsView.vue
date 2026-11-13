@@ -405,6 +405,16 @@ function canUninstall(p: PluginSummary): boolean {
       <div v-if="enableResult.modelsAvailable.length > 0" class="chips">
         <span v-for="m in enableResult.modelsAvailable" :key="m" class="chip mono">{{ m }}</span>
       </div>
+
+      <!--
+        目录没建起来：插件声明了模型，但这份清单还没写进目录。
+        此时「智能路由」的模型下拉是空的，人会以为插件没装好。
+        直接给出唯一要做的那一步（去点刷新），比让他自己猜要快得多。
+      -->
+      <p v-if="enableResult.catalogReady === false && enableResult.modelsAvailable.length > 0" class="card__hint">
+        模型目录还没同步 —— 「智能路由」里暂时选不到模型。
+        去「模型目录」页点一次「刷新」即可，不必重启。
+      </p>
     </div>
 
     <div v-if="loading && plugins.length === 0" class="hint">正在加载…</div>

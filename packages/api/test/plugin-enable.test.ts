@@ -75,6 +75,58 @@ describe('E. 启用流程：运行时插件不读本机凭据', () => {
     }
   });
 
+  /**
+   * ── D-52：启用时要把插件声明的模型报出来，并且顺带建好目录 ──
+   *
+   * 原先运行时插件的 `modelIds` 是写死的 `[]`，于是启用响应是
+   * `modelsAvailable: []` + `nextStep: '去建别名绑定这些模型'` ——
+   * 让人去绑一堆不存在的模型。
+   *
+   * 更实际的影响：模型目录的唯一写入点是 `POST /model-catalog/refresh`，
+   * 启用不触发它。所以插件刚装好时目录必然为空，「智能路由」添加候选
+   * 拿不到任何模型（下拉是空的），而界面上没有任何地方说"去点一次刷新"。
+   * catpaw 就是这么被误判成"同步坏了"的。
+   */
+  it('启用后 modelsAvailable 来自插件声明，且目录已就绪', async () => {
+    const { app, loginSessions } = await F.appWithPlugin();
+    try {
+      /**
+       * 先建一个账号 —— 目录是**按账户**存的，没有账号就没有可刷的对象。
+       * 这一步也顺带确认了 D-43 的顺序：先建号，再登录。
+       */
+      const acc = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/accounts', headers: ADMIN,
+        payload: { provider: 'demo', name: 'demo acc' },
+      });
+      expect(acc.statusCode).toBe(200);
+
+      const res = await app.inject({
+        method: 'POST', url: '/api/v1/admin/plugins/demo-runtime/enable', headers: ADMIN,
+        payload: { acknowledgedPaths: [], acknowledgedCode: true },
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+
+      /** 模型来自插件 `config()` 的静态表，不是空数组 */
+      expect(body.modelsAvailable).toContain('demo-fast');
+      /** 目录已随启用建好 —— 界面不必再让使用者手点刷新 */
+      expect(body.catalogReady).toBe(true);
+
+      /** 落到目录里才算数：这是「智能路由」下拉真正读的地方 */
+      const catalog = await app.inject({
+        method: 'GET',
+        url: `/api/v1/admin/model-catalog?accountPk=${body.accountPk}&bindable=1`,
+        headers: ADMIN,
+      });
+      expect(catalog.statusCode).toBe(200);
+      const rows = catalog.json().data as Array<{ realModel: string }>;
+      expect(rows.map((r) => r.realModel)).toContain('demo-fast');
+    } finally {
+      loginSessions.dispose();
+      await app.close();
+    }
+  });
+
   it('缺少 acknowledgedCode 时拒绝启用（闸门③）', async () => {
     const { app, loginSessions } = await F.appWithPlugin();
     try {
