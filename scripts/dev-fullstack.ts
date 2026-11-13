@@ -21,16 +21,16 @@
  * 两个入口曾经各自装配，导致开发模式下自动清理根本没启动 —— 见 README / docs/21 §11。
  */
 import { fileURLToPath } from 'node:url';
-import { mkdirSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { buildApp } from '@airouter/api';
 import { loadConfig, createRetentionJanitor } from '@airouter/app';
 import {
+  applyMigrations,
   cleanupExpired,
   countPublicTables,
   createPgliteDatabase,
-  runMigrations,
   loadMigrationSql,
 } from '@airouter/storage';
 
@@ -51,19 +51,34 @@ const dataDir = withPersist
 if (dataDir) mkdirSync(dataDir, { recursive: true });
 
 const h = createPgliteDatabase(dataDir ? { dataDir } : {});
-const { sqlText } = loadMigrationSql(DIR);
+const { files } = loadMigrationSql(DIR);
 
 /**
- * 迁移 SQL 里的 CREATE TABLE 没有 IF NOT EXISTS，重复执行会 duplicate。
- * 落盘库第二次启动必须跳过；同时用表数自检，避免「以为建好了其实少建表」。
+ * ── 迁移必须逐文件记账，不能"有表就全跳"（D-54）──
+ *
+ * 原先是 `countPublicTables() === 0 ? 跑全部 : 全跳`。问题是：
+ * **库建好之后新增的迁移永远不跑**。加列、加表都不生效，而启动日志
+ * 还理直气壮地说"已有 14 张表，跳过迁移"。
+ *
+ * 加 `request_logs` 四列时就撞上了：迁移生成了、代码改了，启动后
+ * 一读日志直接 500（列不存在），却没有任何地方提示迁移没跑。
+ *
+ * 那些 SQL 又都不幂等（`CREATE TABLE` 无 `IF NOT EXISTS`、
+ * 还有 `DROP INDEX`），所以也不能简单改成"每次全跑"。
+ * 正确做法是按文件名记账，只跑没跑过的 —— 见 `applyMigrations`。
  */
-const existingTables = await countPublicTables(h.db);
-if (existingTables === 0) {
-  await runMigrations(h.db, sqlText);
-  console.log(`[db] 迁移完成：${(await countPublicTables(h.db))} 张表`);
+const mig = await applyMigrations(
+  h.db,
+  files,
+  (name) => readFileSync(join(DIR, name), 'utf8'),
+);
+if (mig.applied.length > 0) {
+  console.log(`[db] 应用了 ${mig.applied.length} 个迁移：${mig.applied.join(', ')}`);
 } else {
-  console.log(`[db] 已有 ${existingTables} 张表，跳过迁移（持久化模式）`);
+  console.log(`[db] 迁移已是最新（跳过 ${mig.skipped.length} 个）`);
 }
+console.log(`[db] 表数：${await countPublicTables(h.db)}`);
+
 console.log(`[db] 模式：${dataDir ? `落盘 ${dataDir}` : '内存（退出即丢）'}`);
 
 if (withSeed) {

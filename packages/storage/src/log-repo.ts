@@ -107,6 +107,14 @@ export interface LogInput {
   cachedTokens: number;
   keyPk: string | null;
   clientKeyPk: string | null;
+  /** 真正被投递到的账户（D-54）。all_failed 时没有单一候选，留 null */
+  accountPk?: string | null;
+  /** 账户展示名，按**写入时**的快照存 —— 账户后来改名不该改写历史 */
+  accountName?: string | null;
+  /** 客户端请求的别名 */
+  model?: string | null;
+  /** 上游真实模型名；降级时可能与别名分离 */
+  realModel?: string | null;
   fallbackCount: number;
   errorSource: string | null;
   converterVersion: string | null;
@@ -174,6 +182,10 @@ export async function writeRequestLog(db: Database, input: LogInput): Promise<vo
       cachedTokens: input.cachedTokens,
       keyPk: input.keyPk,
       clientKeyPk: input.clientKeyPk,
+      accountPk: input.accountPk ?? null,
+      accountName: input.accountName ?? null,
+      model: input.model ?? null,
+      realModel: input.realModel ?? null,
       fallbackCount: input.fallbackCount,
       errorSource: input.errorSource,
       converterVersion: input.converterVersion,

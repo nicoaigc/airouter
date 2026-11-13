@@ -101,6 +101,29 @@ export const aliasBindings = pgTable('alias_bindings', {
   status: text('status').notNull().default('active'),
 }, (t) => [uniqueIndex('alias_bindings_unique').on(t.alias, t.accountPk, t.realModel)]);
 
+/**
+ * 已应用的迁移记录（D-54）。
+ *
+ * ── 为什么必须有这么一张表 ──
+ * 原先 `dev-fullstack.ts` 的判断是"库里有表就跳过全部迁移"，于是
+ * **库里一旦建过，之后新增的迁移永远不跑**：加一列、加一张表都不会生效，
+ * 而启动日志还理直气壮地说"已有 14 张表，跳过迁移"。
+ *
+ * 我这次加 `request_logs` 的四列时就撞上了：迁移文件生成了、代码也改了，
+ * 启动后一读日志直接 500（列不存在），而没有任何地方提示"迁移没跑"。
+ *
+ * 更糟的是那些迁移 SQL 都**不幂等**（`CREATE TABLE` 无 `IF NOT EXISTS`、
+ * `ADD COLUMN` 无 `IF NOT EXISTS`、还有 `DROP INDEX`），所以也不能简单地
+ * "每次全跑一遍" —— 第二次启动就会 duplicate 失败。
+ *
+ * 所以需要按文件名逐条记账：跑过的记下来，没跑过的才执行。
+ */
+export const schemaMigrations = pgTable('schema_migrations', {
+  /** 迁移文件名（含序号），如 `0006_bizarre_lyja.sql` */
+  name: text('name').primaryKey(),
+  appliedAt: utc('applied_at').notNull().defaultNow(),
+});
+
 export const requestLogs = pgTable('request_logs', {
   traceId: text('trace_id').primaryKey(),
   startedAt: utc('started_at').notNull(),
@@ -112,6 +135,33 @@ export const requestLogs = pgTable('request_logs', {
   cachedTokens: integer('cached_tokens').notNull().default(0),
   keyPk: uuid('key_pk'),
   clientKeyPk: uuid('client_key_pk'),
+  /**
+   * 真正被投递到的账户（D-54）。
+   *
+   * ── 为什么要把 UUID 换成"能看懂"的东西 ──
+   * 原来只有 `key_pk`，而它是个 UUID —— 在日志页上显示 `cb8a2eeb` 这种
+   * 八位前缀，使用者完全无法回答"这次请求打到哪个供应商了"。
+   * 而这个问题恰恰是排查降级、配额、熔断时**第一个**要问的。
+   *
+   * `account_pk` 保留了机器可 join 的能力；展示名（`account_name`）
+   * 单独存一份，是因为账户可以被改名或删除 —— 日志是**历史事实**，
+   * 不该因为账户后来改叫别的名字就跟着变。
+   */
+  accountPk: uuid('account_pk'),
+  accountName: text('account_name'),
+  /**
+   * 客户端请求的模型别名（`ai/glm-5.3-flash` 这种）与上游真实模型名（D-54）。
+   *
+   * 两者都要存，因为降级时它们会分离：别名不变，但真实模型可能从
+   * `glm-5.3-flash` 换成 `zai_glm-5.3-flash`。只存一个都回答不了
+   * "我请求的是 A，最后实际用了 B 的哪个模型"。
+   *
+   * 原先表里**一个都没有**，前端只好把「请求画像」的列名写成
+   * "请求画像"并在注释里承认"日志表没有 model 列，所以不能叫模型" ——
+   * 这是个被接受下来的缺陷，不是设计取舍。
+   */
+  model: text('model'),
+  realModel: text('real_model'),
   fallbackCount: integer('fallback_count').notNull().default(0),
   errorSource: text('error_source'),
   /**
@@ -299,6 +349,14 @@ export const schema = {
   pluginCredentials,
   modelCatalog,
   modelCatalogSyncRuns,
+  /**
+   * 迁移记账表（D-54）。
+   *
+   * 它必须进这份清单，否则「表清单」的断言会看不出它的存在 ——
+   * 而清空/重置数据库的脚本正是照这份清单逐个 truncate，
+   * 漏掉它会让"重建库"之后记账还在，新库被误判成"迁移全跑过"。
+   */
+  schemaMigrations,
 };
 
 export const EXPECTED_TABLES = Object.keys(schema);

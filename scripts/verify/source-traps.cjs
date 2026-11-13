@@ -196,7 +196,15 @@ const migrationSql = fs
   .sort()
   .map((f) => fs.readFileSync(path.join(drizzleDir, f), 'utf8'))
   .join('\n');
-const migratedTables = [...migrationSql.matchAll(/CREATE TABLE "([a-z_]+)"/g)].map((m) => m[1]);
+/**
+ * `IF NOT EXISTS` 必须被认出来（D-54）。
+ *
+ * `schema_migrations` 由 `applyMigrations` 在执行迁移**之前**自建
+ * （先有鸡还是先有蛋），所以它的建表语句天然要幂等。原来这里写死
+ * `CREATE TABLE "`，于是一条完全合法的幂等迁移被报成
+ * "迁移缺少 schema 里的表"，而它明明就在文件里第一行。
+ */
+const migratedTables = [...migrationSql.matchAll(/CREATE TABLE (?:IF NOT EXISTS )?"([a-z_]+)"/g)].map((m) => m[1]);
 if (migratedTables.length === 0) no('迁移文件里没有 CREATE TABLE', '检查 drizzle/ 是否为空');
 const missing = schemaTables.filter((t) => !migratedTables.includes(t));
 const extra = migratedTables.filter((t) => !schemaTables.includes(t));

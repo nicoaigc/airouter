@@ -55,15 +55,14 @@ import {
 } from '@airouter/upstream';
 import {
   extractShape,
-  incrementRequestStats,
   isKeyQuotaExhausted,
   listAliases,
   pickSecretForDelivery,
-  writeRequestLog,
   type Database,
-  type RequestShape,
 } from '@airouter/storage';
+import { safeLog, type SafeLogInput } from './safe-log';
 import { createSseWriter } from './sse-writer';
+import { createStreamUsageTap } from './stream-usage';
 import { expandCandidates } from './candidate-expand';
 import { isTerminalFailure } from './stop-signal';
 import { isPluginLocalFailure, pluginFetchFor, type PluginBridgeDeps } from './plugin-bridge';
@@ -141,66 +140,19 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
   const limiter = opts.limiter;
   const idempotency = opts.idempotency;
 
-  /** 日志写入：与 chat-routes 同源逻辑，失败不抛 */
-  async function safeLog(input: {
-    traceId: string;
-    startedAt: Date;
-    endedAt: Date;
-    statusCode: number;
-    clientKeyPk: string | null;
-    errorSource: string | null;
-    fallbackCount?: number;
-    usage?: { input: number; output: number; cached: number; mode: 'native' | 'estimated' | 'unknown' };
-    keyPk?: string;
-    accountPk?: string;
-    model?: string;
-    shape?: RequestShape | null;
-    stream?: { chunks: number };
-    idempotencyKey?: string | null;
-  }): Promise<void> {
-    const usage = input.usage ?? { input: 0, output: 0, cached: 0, mode: 'unknown' as const };
-    try {
-      await writeRequestLog(db, {
-        traceId: input.traceId,
-        startedAt: input.startedAt,
-        endedAt: input.endedAt,
-        statusCode: input.statusCode,
-        inputTokens: usage.input,
-        outputTokens: usage.output,
-        cachedTokens: usage.cached,
-        keyPk: input.keyPk ?? null,
-        clientKeyPk: input.clientKeyPk,
-        fallbackCount: input.fallbackCount ?? 0,
-        errorSource: input.errorSource,
-        converterVersion: null,
-        idempotencyKey: input.idempotencyKey ?? null,
-        usageMode: usage.mode,
-        pluginId: null,
-        shape: input.shape ?? null,
-      });
-
-      if (input.statusCode === 200 && input.keyPk && input.accountPk && input.clientKeyPk && input.model) {
-        await incrementRequestStats(db, {
-          bucketUtc: input.endedAt,
-          model: input.model,
-          accountPk: input.accountPk,
-          clientKeyPk: input.clientKeyPk,
-          keyPk: input.keyPk,
-          usageMode: usage.mode,
-          success: true,
-          inputTokens: usage.input,
-          outputTokens: usage.output,
-          cachedTokens: usage.cached,
-          latencyMs: input.endedAt.getTime() - input.startedAt.getTime(),
-        });
-      }
-    } catch (err) {
-      console.warn('[anthropic-plane] failed to write request log', {
-        traceId: input.traceId,
-        error: (err as Error).message,
-      });
-    }
-  }
+  /**
+   * 日志写入直接复用 `safe-log.ts` 的共享实现（D-54）。
+   *
+   * 这里原先是一份**完整副本**：签名、字段映射、失败吞异常、聚合写入
+   * 全都复制了一遍。副本的代价不是多几十行，而是每次加字段都要记得改两处 ——
+   * 我加 `accountName` / `realModel` 时就在这份副本上漏过，
+   * 于是 Anthropic 入口的日志页永远显示"供应商：—"。
+   *
+   * 共享版本还多了 `firstChunkAt` 的记录（副本里没有），
+   * 那个字段用来区分"首块前失败"和"首块后失败"，两者处理策略完全不同。
+   */
+  const logRequest = (input: Omit<SafeLogInput, 'traceId'> & { traceId: string }) =>
+    safeLog(db, input);
 
   const handler = async (req: FastifyRequest, reply: FastifyReply) => {
     const traceId = traceIdFor(req);
@@ -227,7 +179,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
       body,
       isStream: body.stream === true,
       onRejected: async (r) => {
-        await safeLog({
+        await logRequest({
           traceId, startedAt, endedAt: now(), statusCode: r.statusCode,
           clientKeyPk: r.clientKeyPk, errorSource: r.errorSource,
           ...(r.idempotencyKey !== undefined ? { idempotencyKey: r.idempotencyKey } : {}),
@@ -243,7 +195,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
     /* ── 2. 请求体（Anthropic 形状）────────────────────────────── */
     const invalid = validateAnthropicBody(body);
     if (invalid) {
-      await safeLog({
+      await logRequest({
         traceId, startedAt, endedAt: now(), statusCode: 400,
         clientKeyPk: clientKeyPk, errorSource: 'bad_request',
       });
@@ -256,7 +208,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
     const aliases = await listAliases(db);
     const aliasRow = aliases.find((a) => a.alias === alias);
     if (!aliasRow || aliasRow.status !== 'active') {
-      await safeLog({
+      await logRequest({
         traceId, startedAt, endedAt: now(), statusCode: 404,
         clientKeyPk: clientKeyPk, errorSource: 'model_not_found',
       });
@@ -287,7 +239,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
     })) as unknown as Array<ExpandedCandidate & { protocol: 'anthropic' | 'openai' }>;
 
     if (candidates.length === 0) {
-      await safeLog({
+      await logRequest({
         traceId, startedAt, endedAt: now(), statusCode: 404,
         clientKeyPk: clientKeyPk, errorSource: 'no_candidate',
       });
@@ -453,12 +405,13 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
             }
           : (usage as { payload: unknown }).payload;
 
-        await safeLog({
+        await logRequest({
           traceId: ctx.traceId, startedAt: ctx.startedAt, endedAt: now(), statusCode: 200,
           clientKeyPk: ctx.clientKeyPk, errorSource: null,
           fallbackCount: failures.length,
           usage: (usage as { usage: { input: number; output: number; cached: number; mode: 'native' | 'estimated' | 'unknown' } }).usage,
-          keyPk: c.keyPk, accountPk: c.accountPk, model: ctx.alias,
+          keyPk: c.keyPk, accountPk: c.accountPk,
+          accountName: c.accountName, model: ctx.alias, realModel: c.realModel,
           shape: extractShape(ctx.body),
         });
 
@@ -473,7 +426,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
         return reply2.code(200).send(payload);
       }
 
-      await safeLog({
+      await logRequest({
         traceId: ctx.traceId, startedAt: ctx.startedAt, endedAt: now(), statusCode: 503,
         clientKeyPk: ctx.clientKeyPk, errorSource: 'all_failed',
         fallbackCount: failures.length,
@@ -592,7 +545,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           onTerminal: ({ status, chunks }) => {
             /* 在途计数在终态释放：流真正结束才算该 Key 空闲（幂等） */
             releaseInflight();
-            void safeLog({
+            void logRequest({
               traceId: ctx.traceId,
               startedAt: ctx.startedAt,
               endedAt: now(),
@@ -600,14 +553,21 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
               clientKeyPk: ctx.clientKeyPk,
               keyPk: c.keyPk,
               accountPk: c.accountPk,
+              accountName: c.accountName,
               model: ctx.alias,
+              realModel: c.realModel,
               errorSource: status === 'ok' ? null : status === 'client_aborted' ? 'client_aborted' : 'upstream_error',
+              ...usageTap.forLog(status === 'ok'),
               fallbackCount: failures.length,
               shape: extractShape(ctx.body),
               stream: { chunks },
             });
           },
         });
+
+        /** usage 旁路采集（D-54），实现与理由见 `stream-usage.ts` */
+        const usageTap = createStreamUsageTap();
+        usageTap.feed(streamed.firstChunk);
 
         writer.start();
 
@@ -621,6 +581,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           try {
             for await (const data of streamed.rest) {
               if (data === '[DONE]') break;
+              usageTap.feed(data);
               writer.raw(data);
             }
             writer.done();
@@ -655,6 +616,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           emit(parseChunk(streamed.firstChunk));
           for await (const data of streamed.rest) {
             if (data === '[DONE]') break;
+            usageTap.feed(data);
             emit(parseChunk(data));
           }
           // 正常结束但上游没给 finish_reason：补收尾，否则客户端一直等
@@ -676,7 +638,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
         return reply2;
       }
 
-      await safeLog({
+      await logRequest({
         traceId: ctx.traceId, startedAt: ctx.startedAt, endedAt: now(), statusCode: 503,
         clientKeyPk: ctx.clientKeyPk, errorSource: 'all_failed',
         fallbackCount: failures.length,

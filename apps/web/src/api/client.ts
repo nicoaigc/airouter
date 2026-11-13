@@ -183,6 +183,21 @@ export interface RequestLogRow {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  /**
+   * 真正被投递到的账户（D-54）。
+   *
+   * `accountName` 是**写入时的快照**，可能与账户现在的名字不同 ——
+   * 日志是历史事实，账户后来改名不该改写它。
+   */
+  accountPk?: string | null;
+  accountName?: string | null;
+  /** 客户端请求的别名 */
+  model?: string | null;
+  /**
+   * 上游真实模型名。降级时与 `model` 不同，
+   * 例如请求 `ai/glm-5.3-flash`、实际打 `zai_glm-5.3-flash`。
+   */
+  realModel?: string | null;
   fallbackCount: number;
   errorSource: string | null;
   usageMode: string;

@@ -146,11 +146,22 @@ const hasModeSplit = computed(() => (stats.value?.byUsageMode.length ?? 0) > 0);
         <div v-for="m in stats!.byUsageMode" :key="m.mode" class="mode-item">
           <span class="mode-item__name">{{ m.mode }}</span>
           <span class="mode-item__val mono">{{ m.requests }} 次</span>
-          <span class="mode-item__val mono muted">{{ fmtNum(m.inputTokens + m.outputTokens) }} tok</span>
+          <!--
+            ── unknown 不显示 "0 tok"（D-54）──
+            "0 tok" 读起来是"测出来是零消耗"，而 unknown 的真实含义是
+            **没有拿到这份数据**。两者混用会让人以为计量坏了或者流量不花钱，
+            于是往错误方向查（查配额、查计费）。
+            用 "—" 明确表达"无此数据"。
+          -->
+          <span class="mode-item__val mono muted">
+            {{ m.mode === 'unknown' ? '—' : `${fmtNum(m.inputTokens + m.outputTokens)} tok` }}
+          </span>
         </div>
       </div>
       <p class="mode-split__hint">
-        estimated / unknown 表示上游未返回精确 usage，这类数据不与精确值混算。
+        native 是上游返回的精确 usage；estimated 是按字符推算；unknown
+        表示**没有**这份数据（上游未上报或请求未成功），因此不显示 token 数。
+        三类不混合累加，避免把"不知道"算成 0 拉低缓存命中率之类的比值。
       </p>
     </div>
 
@@ -168,7 +179,13 @@ const hasModeSplit = computed(() => (stats.value?.byUsageMode.length ?? 0) > 0);
             {{ r.statusCode ?? '—' }}
           </span>
           <span class="recent__time mono">{{ fmtTime(r.startedAt) }}</span>
-          <span class="recent__tok mono muted">{{ r.inputTokens }} / {{ r.outputTokens }} tok</span>
+          <!--
+            同样的问题：unknown 行显示 "0 / 0 tok" 会被读成"这次没消耗"。
+            `usageMode` 是随行存的，直接用它判断即可，不需要另查。
+          -->
+          <span class="recent__tok mono muted">
+            {{ r.usageMode === 'unknown' ? '— / — tok' : `${r.inputTokens} / ${r.outputTokens} tok` }}
+          </span>
           <!--
             降级与错误来源放在固定宽度的槽里，而不是 v-if 后自然流动。
             否则只有少数行有这两个值，flex 会把它们推到最右，

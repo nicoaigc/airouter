@@ -43,6 +43,20 @@
       "when": 1794459399188,
       "tag": "0005_plugin_multi_account",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1794550107995,
+      "tag": "0006_bizarre_lyja",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1794554800599,
+      "tag": "0007_illegal_bedlam",
+      "breakpoints": true
     }
   ]
 }

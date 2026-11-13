@@ -25,9 +25,19 @@ const detail = ref<RequestLogRow | null>(null);
 const columns: Column[] = [
   { key: 'startedAt', label: '时间', width: '1.4fr' },
   { key: 'statusCode', label: '状态', width: '80px' },
-  // 列名必须与内容一致：这里显示的是画像里的消息条数，不是模型名。
-  // 日志表没有 model 列（那是分钟聚合的维度），所以不能叫「模型」。
-  { key: 'shapeHint', label: '请求画像', width: '1.2fr' },
+  /**
+   * ── 这两列是排查时最先要看的（D-54）──
+   *
+   * 原先这里叫「请求画像」并只显示消息条数，注释还坦白写着
+   * "日志表没有 model 列，所以不能叫模型"。那是个被接受下来的缺陷：
+   * 出了问题想知道"打到哪个供应商、哪个模型"，得先去猜 keyPk 的 UUID。
+   *
+   * 现在两列分开：
+   *   · 供应商 = 账户名（人认得的那个名字，写入时快照）
+   *   · 模型 = 别名 + 真实模型（不一致时把真实模型标出来，那就是降级）
+   */
+  { key: 'route', label: '供应商 / 模型', width: '2fr' },
+  { key: 'shapeHint', label: '请求画像', width: '1fr' },
   { key: 'tokens', label: 'TOKEN (入/出)', width: '1.2fr', align: 'right' },
   { key: 'fallbackCount', label: '降级', width: '70px', align: 'right' },
   { key: 'latency', label: '耗时', width: '90px', align: 'right' },
@@ -155,6 +165,24 @@ function clearFilters(): void {
         </span>
       </template>
 
+      <template #route="{ row }">
+        <div class="route-cell">
+          <span class="route-cell__acct">{{ (row as unknown as RequestLogRow).accountName || '—' }}</span>
+          <span class="route-cell__model mono">
+            {{ (row as unknown as RequestLogRow).model || (row as unknown as RequestLogRow).realModel || '—' }}
+            <!--
+              别名与真实模型不一致 = 这次请求被映射/降级了。
+              把真实模型标出来，才回答得了"我请求的是 A，实际用了 B 的哪个"。
+            -->
+            <span
+              v-if="(row as unknown as RequestLogRow).realModel
+                && (row as unknown as RequestLogRow).realModel !== (row as unknown as RequestLogRow).model"
+              class="route-cell__real"
+            >→ {{ (row as unknown as RequestLogRow).realModel }}</span>
+          </span>
+        </div>
+      </template>
+
       <template #shapeHint="{ row }">
         <span class="mono muted">
           {{ (shapeOf(row as unknown as RequestLogRow).msgCount ?? '—') }} 条消息
@@ -199,6 +227,20 @@ function clearFilters(): void {
             <dt>时间</dt><dd class="mono">{{ fmtTime(detail.startedAt) }}</dd>
             <dt>状态码</dt><dd class="mono">{{ detail.statusCode ?? '—' }}</dd>
             <dt>耗时</dt><dd class="mono">{{ latencyOf(detail) }}</dd>
+            <dt>供应商账户</dt><dd class="mono">{{ detail.accountName ?? '—' }}</dd>
+            <dt>请求模型</dt><dd class="mono">{{ detail.model ?? '—' }}</dd>
+            <!--
+              真实模型单独一行而不是并进"请求模型"：降级时两者不同，
+              而"我请求 A 却用了 B"正是排查时最需要一眼看到的差异。
+            -->
+            <dt>真实模型</dt>
+            <dd class="mono">
+              {{ detail.realModel ?? '—' }}
+              <span
+                v-if="detail.realModel && detail.model && detail.realModel !== detail.model"
+                class="route-cell__real"
+              >（与请求模型不同）</span>
+            </dd>
             <dt>降级次数</dt><dd class="mono">{{ detail.fallbackCount }}</dd>
             <dt>错误来源</dt><dd class="mono">{{ detail.errorSource ?? '—' }}</dd>
             <dt>计量模式</dt><dd class="mono">{{ detail.usageMode }}</dd>
@@ -265,6 +307,21 @@ function clearFilters(): void {
 
 .mono { font-family: var(--font); font-size: var(--t-sm); }
 .muted { color: var(--fg-4); }
+
+/*
+ * 「供应商 / 模型」单元格（D-54）。
+ * 上下两行：账户名给"打到哪"，模型给"用了什么"。窄屏下允许换行，
+ * 不省略号截断 —— 模型名的前缀往往相同，截掉尾部就分不清是哪一个。
+ */
+.route-cell { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.route-cell__acct { font-size: var(--t-sm); color: var(--fg); }
+.route-cell__model {
+  font-size: var(--t-xs);
+  color: var(--fg-4);
+  word-break: break-all;
+}
+/* 别名 ≠ 真实模型：这就是降级/映射，用醒目色标出来 */
+.route-cell__real { color: var(--warn); margin-left: var(--s-2); }
 
 .code { font-family: var(--font); font-size: var(--t-sm); font-weight: 600; }
 .code--ok { color: var(--ok); }

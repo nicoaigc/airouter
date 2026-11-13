@@ -29,7 +29,24 @@ export interface SafeLogInput {
   clientKeyPk?: string | null;
   keyPk?: string;
   accountPk?: string;
+  /**
+   * 账户展示名（D-54）。
+   *
+   * 为什么连名字一起存，而不是查询时 join `accounts`：
+   * 日志是**历史事实**。账户后来改了名、甚至被删了，那条历史仍然是
+   * "当时打到了 WB3043"，不该跟着变或变成一串孤立 UUID。
+   */
+  accountName?: string;
+  /** 客户端请求的别名 */
   model?: string;
+  /**
+   * 上游真实模型名（D-54）。
+   *
+   * 与 `model` 分开不是冗余：降级/映射时两者会不一致
+   * （请求 `ai/glm-5.3-flash`、实际打 `zai_glm-5.3-flash`），
+   * 排查"为什么答案风格变了"靠的正是这个差异。
+   */
+  realModel?: string;
   fallbackCount?: number;
   errorSource?: string | null;
   shape?: ReturnType<typeof extractShape> | null;
@@ -61,6 +78,10 @@ export async function safeLog(db: Database, input: SafeLogInput): Promise<void> 
       cachedTokens: usage.cached,
       keyPk: input.keyPk ?? null,
       clientKeyPk: input.clientKeyPk ?? null,
+      accountPk: input.accountPk ?? null,
+      accountName: input.accountName ?? null,
+      model: input.model ?? null,
+      realModel: input.realModel ?? null,
       fallbackCount: input.fallbackCount ?? 0,
       errorSource: input.errorSource ?? null,
       converterVersion: null,

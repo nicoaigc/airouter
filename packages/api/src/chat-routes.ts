@@ -43,6 +43,7 @@ import { type ChatBody, type DataPlaneOptions, validateChatBody } from './chat-b
 import { expandCandidates } from './candidate-expand';
 import { isPluginLocalFailure, pluginFetchFor, type PluginBridgeDeps } from './plugin-bridge';
 import { normalizeUsage } from './usage';
+import { createStreamUsageTap } from './stream-usage';
 import { prefetchUntilCommittable } from './stream-commit';
 import { safeLog } from './safe-log';
 import { createGuardedWriter } from './tool-integrity';
@@ -370,7 +371,9 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
       usage,
       keyPk: attempt.candidate.keyPk,
       accountPk: attempt.candidate.accountPk,
+      accountName: attempt.candidate.accountName,
       model: alias,
+      realModel: attempt.candidate.realModel,
       shape: extractShape(body),
       /**
        * 首次请求也要记幂等键。
@@ -651,7 +654,15 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
             clientKeyPk,
             keyPk: c.keyPk,
             accountPk: c.accountPk,
+            accountName: c.accountName,
             model: alias,
+            realModel: c.realModel,
+            /**
+             * usage 只在成功时才有意义：失败/中断的流拿不到上游的
+             * 统计块，硬报 0 会让人以为"这次请求没消耗 token"，
+             * 而真相是"我们不知道"——交给 `mode: 'unknown'` 表达。
+             */
+            ...usageTap.forLog(status === 'ok'),
             errorSource: status === 'ok'
               ? null
               : status === 'client_aborted'
@@ -674,9 +685,14 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
       const guarded = createGuardedWriter(writer, traceId);
 
       writer.start();
+      /** usage 旁路采集（D-54），实现与理由见 `stream-usage.ts` */
+      const usageTap = createStreamUsageTap();
       // 把预读缓冲一次性写出。用 raw 而不是 event：上游给的已经是 JSON 文本，
       // 再 JSON.stringify 会变成带转义的字符串字面量，客户端必然解析失败。
-      for (const chunk of prefetch.buffered) guarded.emit(chunk);
+      for (const chunk of prefetch.buffered) {
+        usageTap.feed(chunk);
+        guarded.emit(chunk);
+      }
 
       /**
        * 收尾统一走这里：先校验 tool_call 完整性，再决定发 `[DONE]` 还是错误。
@@ -718,6 +734,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
           if (next.done) break;
           const data = next.value;
           if (data === '[DONE]') break;
+          usageTap.feed(data);
           guarded.emit(data);
         }
         return settleStream();
