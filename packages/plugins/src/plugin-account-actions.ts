@@ -26,7 +26,7 @@
 import type { LoadedRuntimePlugin, RuntimeAuth } from './runtime';
 import { refreshRuntimeAuth } from './runtime-adapter';
 import type { CredentialStorePort } from './runtime-dispatch';
-import { toRuntimeAuth } from './runtime-dispatch';
+import { toRuntimeAuth, normalizeExpires } from './runtime-dispatch';
 
 /** 剩余寿命低于它就提前续期。与投递同值，避免两处漂移 */
 const REFRESH_AHEAD_MS = 60_000;
@@ -109,7 +109,8 @@ async function credentialFor(
   }
 
   let auth: RuntimeAuth = toRuntimeAuth(cred);
-  const expires = cred.expiresAt;
+  /** 归一化后再判（D-50）：`expires: 0` 是"无过期时间"的哨兵值，不是 1970 年 */
+  const expires = normalizeExpires(cred.expiresAt);
   const needsRefresh = expires !== null && expires - now() < REFRESH_AHEAD_MS;
   let refreshed = false;
 

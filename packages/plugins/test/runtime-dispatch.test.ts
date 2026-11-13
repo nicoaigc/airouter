@@ -206,6 +206,35 @@ describe('C. 快过期：先续期再投递', () => {
     }
   });
 
+  /**
+   * ── D-50：`expiresAt: 0` 不能被当成"1970 年就过期了" ──
+   *
+   * 仓储层已经归一化（0 → null），但这里**故意绕过仓储**直接给 0，
+   * 因为 `CredentialStorePort` 是个端口，将来可能接别的实现
+   * （内存替身、别的存储后端）。投递层若只信端口给的原始值，
+   * 换实现就会把同一个 bug 带回来。
+   *
+   * catpaw 就是这么踩的：插件 `expires: 0` 表示"没有固定过期时间"
+   * （它没有 refresh 概念，每次请求重读桌面端 auth.json），
+   * 而我们把它当时间戳，于是刚登录成功就报
+   * `expired at 1970-01-01T00:00:00.000Z ... log in again` ——
+   * 而重新登录还是 0，永远出不来。
+   */
+  it('expiresAt=0 视为"没有过期信息"，照常投递而不是报 refresh_failed', async () => {
+    const captured = { value: undefined as unknown };
+    const r = await preparePluginDispatch({
+      store: store({
+        accessToken: 'session-token', refreshToken: null,
+        expiresAt: 0, accountId: 'Qeh901654037', meta: null,
+      }),
+      plugin: pluginWithLoader({ capturedAuth: captured }),
+      ...baseInput,
+    });
+    expect(r.ok).toBe(true);
+    /** 投递时也不该把 0 塞回给插件 —— 那等于告诉它"1970 年过期" */
+    expect((captured.value as Record<string, unknown>).expires).toBeUndefined();
+  });
+
   it('续期抛错时，若尚未过期则继续用旧 token（不因一次刷新失败而中断）', async () => {
     const captured = { value: undefined as unknown };
     const st = store({

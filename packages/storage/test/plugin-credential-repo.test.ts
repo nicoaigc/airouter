@@ -179,6 +179,85 @@ describe('C. 摘要不含任何 token', () => {
     const [s] = await listPluginCredentials(db, 'p');
     expect(s!.expired).toBe(true);
   });
+
+  /**
+   * ── D-50：`expires: 0` 是"没有过期时间"的哨兵值，不是 1970 年 ──
+   *
+   * 社区插件（catpaw 三种登录方式、loomy 的手动粘贴分支）都用
+   * `expires: 0` 表达"这份凭据没有固定过期时刻"—— 它们根本没有 refresh
+   * 概念，会话寿命由上游决定。若把 0 当真实时间戳，`0 <= Date.now()`
+   * 恒成立，凭据一落库就被判"已过期"，投递时报：
+   *
+   *   credential for "catpaw" expired at 1970-01-01T00:00:00.000Z
+   *   and could not be refreshed; log in again
+   *
+   * 而"重新登录"解决不了 —— 再登一次还是 0。这一条把那个死循环钉死。
+   */
+  it('expiresAt=0 归一化为 null（哨兵值不是 1970 年）', async () => {
+    await setPluginCredential(db, {
+      pluginId: 'p', provider: 'pa', accessToken: 'at', expiresAt: 0,
+    } as never);
+
+    const cred = await getPluginCredential(db, 'p', 'pa');
+    expect(cred!.expiresAt).toBeNull();
+
+    const [s] = await listPluginCredentials(db, 'p');
+    expect(s!.expiresAt).toBeNull();
+    /** 关键：不能是 true。null 表示"不知道"，true 表示"确定过期了" */
+    expect(s!.expired).toBeNull();
+  });
+
+  it('负数与秒级误传同样归一化为 null', async () => {
+    /**
+     * 两种真实存在的变体：`-1`（另一种"无过期"写法）、以及插件把秒当毫秒
+     * （`1750000000` 是 2025 年、`1750000000000` 才是毫秒）。
+     * 后者若被当真，会算出一个 1970 年附近的时间，症状与 0 完全一样。
+     */
+    await setPluginCredential(db, {
+      pluginId: 'p', provider: 'pneg', accessToken: 'at', expiresAt: -1,
+    } as never);
+    await setPluginCredential(db, {
+      pluginId: 'p', provider: 'psec', accessToken: 'at', expiresAt: 1_750_000_000,
+    } as never);
+
+    expect((await getPluginCredential(db, 'p', 'pneg'))!.expiresAt).toBeNull();
+    expect((await getPluginCredential(db, 'p', 'psec'))!.expiresAt).toBeNull();
+  });
+
+  it('合法过期时间原样保留（归一化不能误伤真值）', async () => {
+    const future = Date.now() + 3_600_000;
+    await setPluginCredential(db, {
+      pluginId: 'p', provider: 'pa', accessToken: 'at', expiresAt: future,
+    } as never);
+    const [s] = await listPluginCredentials(db, 'p');
+    expect(s!.expiresAt).toBe(new Date(future).toISOString());
+    expect(s!.expired).toBe(false);
+  });
+
+  /**
+   * ── 存量脏数据必须能自愈 ──
+   *
+   * 写入侧归一化只能管**今后**写入的行。D-50 之前已经把 `expires_at = 0`
+   * 写进库的那些（catpaw 就是），不会自己变好 —— 而它们要等重新登录
+   * 才被覆盖，重新登录又正是被这个 bug 挡着的那件事。
+   *
+   * 所以绕过 `setPluginCredential` 直接写一条 0，断言读取路径照样
+   * 归一化。这条是"读取侧也要守"的唯一证据。
+   */
+  it('库里已有的 expires_at=0 在读取时被纠正（存量自愈）', async () => {
+    await db.execute(
+      `insert into plugin_credentials
+         (plugin_id, provider, slot, access_token, refresh_token, expires_at, account_id, meta, updated_at)
+       values ('p', 'plegacy', 'default', 'at', null, 0, null, null, now())`,
+    );
+
+    const cred = await getPluginCredential(db, 'p', 'plegacy');
+    expect(cred!.expiresAt).toBeNull();
+
+    const row = (await listPluginCredentials(db, 'p')).find((x) => x.provider === 'plegacy');
+    expect(row!.expiresAt).toBeNull();
+    expect(row!.expired).toBeNull();
+  });
 });
 
 describe('D. 登出', () => {

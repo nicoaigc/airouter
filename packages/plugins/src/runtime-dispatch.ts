@@ -110,7 +110,15 @@ export async function preparePluginDispatch(
   }
 
   let auth: RuntimeAuth = toRuntimeAuth(cred);
-  const expires = cred.expiresAt;
+  /**
+   * 用归一化后的值判过期（D-50）。
+   *
+   * 不能直接读 `cred.expiresAt`：端口是抽象，换实现就可能带出 0
+   * （见 `normalizeExpires` 的注释）。而 `0 - now() < REFRESH_AHEAD_MS`
+   * 恒成立 —— 结果不只是"误判过期"，还会**每次请求都去调一次 refresh**，
+   * 把本可以安静工作的会话型凭据拖进无谓的重试。
+   */
+  const expires = normalizeExpires(cred.expiresAt);
   const needsRefresh = expires !== null && expires - now() < REFRESH_AHEAD_MS;
 
   if (needsRefresh) {
@@ -177,6 +185,34 @@ export async function preparePluginDispatch(
 }
 
 /**
+ * 归一化过期时刻（D-50）。与 `@airouter/storage` 的同名函数保持**同一判据**。
+ *
+ * ── 为什么在 plugins 包里再写一份，而不是从 storage import ──
+ * 依赖方向不允许：本包的 dependencies 只有 contracts 与 zod。
+ * 为了一个 12 行的纯函数破掉分层、让 plugins 反向依赖 storage，
+ * 代价远大于收益（那会把"插件运行时"和"数据库"焊在一起，
+ * 将来想在 CLI 或测试里单独用插件运行时就得拖上 drizzle）。
+ *
+ * ── 那份判据是什么 ──
+ * 社区插件用 `expires: 0` 表示"没有固定过期时间"（catpaw 三种登录方式、
+ * loomy 手动粘贴分支都是）。若当成时间戳，它就是 1970-01-01，
+ * **恒早于 now** —— 于是刚登录成功就被判"已过期"。
+ * 早于 2000 年的一律视为无效：真实 token 不可能在 2000 年前过期，
+ * 这个下界足够宽松，不会误伤合法值。
+ *
+ * ⚠️ 两处判据必须一起改。已在 `plugin-credential-repo.test.ts` 与
+ * `runtime-dispatch.test.ts` 各自钉住（两边同一组边界值）。
+ */
+const EPOCH_FLOOR_MS = Date.UTC(2000, 0, 1);
+
+export function normalizeExpires(value: number | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  if (value < EPOCH_FLOOR_MS) return null;
+  return value;
+}
+
+/**
  * 凭据 → 插件期望的 auth 形状。
  *
  * `type: 'oauth'` 是关键：插件在 loader 里会检查 `auth?.type !== "oauth"`
@@ -184,11 +220,13 @@ export async function preparePluginDispatch(
  * 凭据被当成未登录，而错误信息里只说"没有 fetch 可用"。
  */
 export function toRuntimeAuth(cred: StoredCredential): RuntimeAuth {
+  const expires = normalizeExpires(cred.expiresAt);
   return {
     type: 'oauth',
     access: cred.accessToken,
     ...(cred.refreshToken ? { refresh: cred.refreshToken } : {}),
-    ...(cred.expiresAt !== null ? { expires: cred.expiresAt } : {}),
+    /** 没有过期信息就**不传** —— 传 0 等于告诉插件"1970 年就过期了" */
+    ...(expires !== null ? { expires } : {}),
     ...(cred.accountId ? { accountId: cred.accountId } : {}),
     /* meta 里的 device_id 等字段必须摊平回顶层：插件靠它们续期 */
     ...(cred.meta ?? {}),
