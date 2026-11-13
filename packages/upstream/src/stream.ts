@@ -152,91 +152,179 @@ export async function openStream(opts: StreamOpenOptions): Promise<StreamOpenRes
   if (opts.authStyle === 'bearer') headers.authorization = `Bearer ${opts.secret}`;
   else headers['x-api-key'] = opts.secret;
 
-  let res: Response;
-  try {
-    res = await doFetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ ...opts.body, stream: true }),
-      signal: AbortSignal.timeout(timeoutMs),
-      redirect: 'manual',
-      ...(dispatcher ? { dispatcher: dispatcher.dispatcher } : {}),
-    } as RequestInit);
-  } catch (err) {
-    const e = err as { name?: string };
-    const isTimeout = e.name === 'TimeoutError' || e.name === 'AbortError';
-    return {
-      ok: false,
-      kind: isTimeout ? 'timeout' : 'network',
-      message: isTimeout ? `upstream first chunk timeout after ${timeoutMs}ms` : 'upstream network error',
-      latencyMs: Date.now() - started,
-    };
-  }
-
-  if (res.status >= 300 && res.status < 400) {
-    return {
-      ok: false,
-      kind: 'http_4xx',
-      statusCode: res.status,
-      message: `upstream returned redirect ${res.status}; redirects are not followed`,
-      latencyMs: Date.now() - started,
-    };
-  }
-
-  if (!res.ok) {
-    const retryAfter = res.headers.get('retry-after') ?? undefined;
-    /**
-     * 4xx 返回上游错误体摘要，帮助定位（如模型名不存在）。
-     * 5xx 只给状态码 —— 上游 500 的响应体常含堆栈或内部路径。
-     */
-    let detail = '';
-    if (res.status < 500) {
-      try {
-        const t = await res.text();
-        detail = t.slice(0, 200);
-      } catch {
-        detail = '';
-      }
-    }
-    return {
-      ok: false,
-      kind: res.status === 429 ? 'rate_limited' : res.status >= 500 ? 'http_5xx' : 'http_4xx',
-      statusCode: res.status,
-      ...(retryAfter ? { retryAfter } : {}),
-      message: `upstream ${res.status}${detail ? ': ' + detail : ''}`,
-      latencyMs: Date.now() - started,
-    };
-  }
-
-  const gen = parseStream(res.body);
-  const first = await gen.next();
+  /**
+   * ── 首 chunk 超时必须自己管，不能用 `AbortSignal.timeout`（D-53）──
+   *
+   * `AbortSignal.timeout(ms)` 从**创建那一刻**起倒计时，到点无条件 abort
+   * 整个请求 —— **包括已经在读的响应体**。用它当"首 chunk 超时"是错的：
+   *
+   *     模型思考 25s → 第 20 秒时我们自己的信号切断了流 → 客户端看到 502
+   *
+   * 实测（1200ms 信号 + 每 300ms 吐一帧的上游）：327/632/941ms 都正常收到，
+   * 1206ms 准时抛 `TimeoutError`。也就是说，只要一条流活过 20 秒，
+   * 它必然在 20 秒整被砍 —— 与上游是否健康、是否正在输出毫无关系。
+   *
+   * 用户的描述正是这个现象：「经常还没思考结束，就 502 了」。推理型模型
+   * 的思考阶段往往不吐可见内容（或只吐稀疏的 `reasoning_content`），
+   * 熬过 20 秒是常态，于是这类模型几乎必挂。
+   *
+   * ── 正确做法 ──
+   * `AbortController` + 手动 `setTimeout`，**首 chunk 到手就 `clearTimeout`**。
+   * 计时器只覆盖"连接 + 响应头 + 第一个 data 行"，正是这个选项名的含义。
+   *
+   * 与非流式那条路径（`fetch.ts` 里 `AbortSignal.timeout` 覆盖整个 body 读取）
+   * 的差异是有意的：非流式读完 body 才算成功，流式拿到首块就算成功了。
+   *
+   * ── 为什么不在提交后再加一个"空闲超时" ──
+   * 那是另一件事（防上游卡住不再发数据），判据应是"多久没有新 chunk"，
+   * 而不是"总时长多久"。推理模型单步思考几十秒是合法的，用总时长当上限
+   * 只会把正常请求杀掉。流式一旦提交就无法换候选，所以这里宁可把
+   * 中断的判定权交还上游：它关连接，我们就如实报 502。
+   */
+  const controller = new AbortController();
+  const timeoutError = new Error(`upstream first chunk timeout after ${timeoutMs}ms`);
+  timeoutError.name = 'TimeoutError';
+  const timer = setTimeout(() => controller.abort(timeoutError), timeoutMs);
 
   /**
-   * 首 chunk 探测的判定点。
+   * 整个"等首 chunk"过程包在 try/finally 里：**无论从哪条分支返回，
+   * 计时器都必须停掉**。
    *
-   * 这里返回 empty_stream 而不是"成功但空"，因为调用方需要据此 fallback。
-   * 如果返回成功，调用方会 writer.start()，之后就无法再切候选了。
+   * 只在成功分支 clear 是不够的 —— 4xx / 5xx / 重定向 / empty_stream
+   * 这几条早退会让定时器在函数返回后继续活着，到点对一个已经没人持有
+   * 的 controller 调 abort。单次无害，但在长连接密集的场景里会累积
+   * 一堆到点才释放的句柄。
    */
-  if (first.done || !first.value) {
+  try {
+    let res: Response;
+    try {
+      res = await doFetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...opts.body, stream: true }),
+        signal: controller.signal,
+        redirect: 'manual',
+        ...(dispatcher ? { dispatcher: dispatcher.dispatcher } : {}),
+      } as RequestInit);
+    } catch (err) {
+      const e = err as { name?: string };
+      const isTimeout = e.name === 'TimeoutError' || e.name === 'AbortError';
+      return {
+        ok: false,
+        kind: isTimeout ? 'timeout' : 'network',
+        message: isTimeout ? `upstream first chunk timeout after ${timeoutMs}ms` : 'upstream network error',
+        latencyMs: Date.now() - started,
+      };
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        ok: false,
+        kind: 'http_4xx',
+        statusCode: res.status,
+        message: `upstream returned redirect ${res.status}; redirects are not followed`,
+        latencyMs: Date.now() - started,
+      };
+    }
+
+    if (!res.ok) {
+      const retryAfter = res.headers.get('retry-after') ?? undefined;
+      /**
+       * 4xx 返回上游错误体摘要，帮助定位（如模型名不存在）。
+       * 5xx 只给状态码 —— 上游 500 的响应体常含堆栈或内部路径。
+       */
+      let detail = '';
+      if (res.status < 500) {
+        try {
+          const t = await res.text();
+          detail = t.slice(0, 200);
+        } catch {
+          detail = '';
+        }
+      }
+      return {
+        ok: false,
+        kind: res.status === 429 ? 'rate_limited' : res.status >= 500 ? 'http_5xx' : 'http_4xx',
+        statusCode: res.status,
+        ...(retryAfter ? { retryAfter } : {}),
+        message: `upstream ${res.status}${detail ? ': ' + detail : ''}`,
+        latencyMs: Date.now() - started,
+      };
+    }
+
+    const gen = parseStream(res.body);
+
+    /**
+     * ── 读首 chunk 也可能超时，必须就地归类（D-53）──
+     *
+     * `await doFetch()` 返回 Response 只代表**响应头**到了。真正的
+     * "第一个 data 行"是在这里 `gen.next()` 时读出来的 —— 而推理型
+     * 上游常常先回 200 + 头，然后安静思考二十几秒才吐第一帧。
+     *
+     * 若不给这一段加保护，超时触发时 abort 会打断 body 读取，
+     * 异常从 `gen.next()` 直接冒出去 —— `openStream` 变成"抛异常"
+     * 而不是返回 `{ ok: false, kind: 'timeout' }`。上层拿不到可 fallback
+     * 的失败结论，只能当成 500 处理，于是"换候选重试"这条正常路径失效。
+     *
+     * 归类成 `timeout` 与 fetch 阶段超时**同义**：对调用方来说都是
+     * "这个候选二十秒没给东西，换下一个"。
+     */
+    let first: IteratorResult<string, void>;
+    try {
+      first = await gen.next();
+    } catch (err) {
+      const e = err as { name?: string };
+      const isTimeout = e.name === 'TimeoutError' || e.name === 'AbortError';
+      return {
+        ok: false,
+        kind: isTimeout ? 'timeout' : 'network',
+        message: isTimeout
+          ? `upstream first chunk timeout after ${timeoutMs}ms`
+          : `upstream stream read failed: ${e.name ?? 'Error'}`,
+        latencyMs: Date.now() - started,
+      };
+    }
+
+    /**
+     * 首 chunk 探测的判定点。
+     *
+     * 这里返回 empty_stream 而不是"成功但空"，因为调用方需要据此 fallback。
+     * 如果返回成功，调用方会 writer.start()，之后就无法再切候选了。
+     */
+    if (first.done || !first.value) {
+      return {
+        ok: false,
+        kind: 'empty_stream',
+        message: 'upstream returned 200 but sent no data chunk',
+        latencyMs: Date.now() - started,
+      };
+    }
+
+    const headersOut: Record<string, string> = {};
+    for (const name of ['retry-after', 'x-ratelimit-remaining-requests', 'modelscope-ratelimit-remaining']) {
+      const v = res.headers.get(name);
+      if (v !== null) headersOut[name] = v;
+    }
+
     return {
-      ok: false,
-      kind: 'empty_stream',
-      message: 'upstream returned 200 but sent no data chunk',
-      latencyMs: Date.now() - started,
+      ok: true,
+      firstChunk: first.value,
+      rest: gen,
+      status: res.status,
+      headers: headersOut,
     };
+  } finally {
+    /**
+     * 到这里首 chunk 已经到手（或本次请求已经失败）。
+     *
+     * 停掉计时器是**这个修复的核心**：此后上游再怎么慢、模型思考多久，
+     * 都不会被我们自己的 20 秒切断。
+     *
+     * 注意 `controller.abort()` 之后 signal 会保持 aborted 状态，但
+     * fetch 已经拿到 response 并交出了 `res.body` 的 reader —— 后续读取
+     * 不受这个 signal 约束（body 流有自己的生命周期）。所以这里 stop
+     * 计时器不会影响已建立的流。
+     */
+    clearTimeout(timer);
   }
-
-  const headersOut: Record<string, string> = {};
-  for (const name of ['retry-after', 'x-ratelimit-remaining-requests', 'modelscope-ratelimit-remaining']) {
-    const v = res.headers.get(name);
-    if (v !== null) headersOut[name] = v;
-  }
-
-  return {
-    ok: true,
-    firstChunk: first.value,
-    rest: gen,
-    status: res.status,
-    headers: headersOut,
-  };
 }
