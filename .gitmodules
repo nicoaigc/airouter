@@ -1,3 +1,6 @@
 [submodule "plugins/runtime/modelscope"]
 	path = plugins/runtime/modelscope
 	url = https://github.com/nicoaigc/magpie-plugin-modelscope.git
+[submodule "plugins/runtime/meoo"]
+	path = plugins/runtime/meoo
+	url = https://github.com/nicoaigc/magpie-plugin-meoo.git
