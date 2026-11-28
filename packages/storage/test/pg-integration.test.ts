@@ -34,6 +34,8 @@ const EXPECTED_TABLES = [
   'quota_reservations',
   /* D-31：运行时插件 OAuth 凭据（access/refresh/expires + meta） */
   'plugin_credentials',
+  /* 每日更新检查结论（最新一次）与签到结果（按 +08:00 日历日） */
+  'plugin_update_checks', 'plugin_checkin_results',
   /* D-54：迁移记账表。它不属于业务表，但必须是迁移产物 —— 否则重建库时
      记账会残留，新库被误判成"迁移全跑过"，之后新增的迁移永远不执行。 */
   'schema_migrations',

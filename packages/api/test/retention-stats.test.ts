@@ -482,7 +482,10 @@ describe('C. 管理面日志与统计端点', () => {
  * 管理面「立即清理」—— 两边分叉是这类功能最难排查的假故障。
  */
 describe('D. 管理面容量策略与自动清理同源', () => {
-  const base = new Date('2026-11-07T00:00:00Z');
+  // 这一组用真实时钟跑清理（没有注入 now），不能写死日期：
+  // 8 天保留期一过，写死的"保留期内"数据会全部变成过期数据，
+  // 断言就会随日历漂移而失败。用相对时间保证任何时候跑都落在保留期内。
+  const base = new Date(Date.now() - 60 * 60 * 1000);
 
   async function seedMany(count: number): Promise<void> {
     for (let i = 0; i < count; i += 200) {
@@ -501,7 +504,7 @@ describe('D. 管理面容量策略与自动清理同源', () => {
 
   it('GET /retention 回报当前行数、上限与触发原因', async () => {
     app = await buildApp({ logger: false, database: db });
-    await seedLog({ traceId: 'fresh', at: new Date('2026-11-06T00:00:00Z') });
+    await seedLog({ traceId: 'fresh', at: new Date(Date.now() - 60 * 1000) });
     const res = await app.inject({ method: 'GET', url: '/api/v1/admin/retention', headers: ADMIN });
     expect(res.statusCode).toBe(200);
     const b = res.json();
