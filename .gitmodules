@@ -1,0 +1,3 @@
+[submodule "plugins/runtime/msmoli"]
+	path = plugins/runtime/msmoli
+	url = https://github.com/nicoaigc/magpie-plugin-modelscope.git

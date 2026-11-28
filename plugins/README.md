@@ -41,6 +41,28 @@
 | 依赖逐文件 1 MiB / 整包 4 MiB / 最多 12 个 | 见下节「多文件插件包」。超出即整包拒装，不返回残包 |
 | 上传体是 JSON `{ filename, contentBase64, files? }` | 本机边界（ADR-014）要求所有管理面写操作 `content-type: application/json`，`multipart/form-data` 会被 403 挡下 |
 
+### 子模块管理的插件（msmoli）
+
+`plugins/runtime/msmoli/` 不是本仓库维护的副本，而是 git 子模块，指向独立仓库
+[`nicoaigc/magpie-plugin-modelscope`](https://github.com/nicoaigc/magpie-plugin-modelscope)
+（上游 magpie 插件格式的入口层也在该仓库）。父仓库只记录一个**钉死的 commit**，
+不追踪目录里的文件内容。
+
+- 新克隆必须先 `git submodule update --init --recursive`，否则目录为空，
+  插件加载与 `msmoli-checkin.test.ts` 都会失败。
+- 更新插件：在子模块里 `fetch` + `checkout <commit>`，回到父仓库
+  `git add plugins/runtime/msmoli` 后提交指针变更。**先核对**
+  `manifest.runtime.sha256` 与 `index.mjs` 的实际哈希一致（独立仓库用
+  `.gitattributes` 钉了 `eol=lf`，避免 Windows 上 CRLF 造成 `sha256_mismatch`）。
+- 不要对 msmoli 用管理面的「覆盖安装 / 卸载」：落盘层会拒绝改写带 `.git`
+  的目录（`VCS-managed`），这是防止子模块被递归删掉后父仓库只剩坏指针。
+- 本机 HTTPS 不通时，用 SSH over 443 重写 URL 再初始化：
+
+  ```bash
+  git -c url."ssh://git@ssh.github.com:443/".insteadOf="https://github.com/" \
+    submodule update --init -- plugins/runtime/msmoli
+  ```
+
 ### 在线市场的边界（D-36）
 
 放开 D-11「不从网络下载安装包」之后，补的是这四道，不是把四道闸门放松：

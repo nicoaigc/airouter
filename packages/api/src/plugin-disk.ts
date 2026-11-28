@@ -51,6 +51,23 @@ export type SafeDirResult =
   | { ok: false; reason: 'install_bad_id' | 'install_reserved_id' | 'escapes_root' };
 
 /**
+ * 拒绝写入/删除由 Git 管理的插件目录（`plugins/runtime/<id>/.git` 存在）。
+ *
+ * 子模块目录里的 `.git` 是一个文件（指向父仓库 `.git/modules/...`）；
+ * 一旦被 UI 的「安装覆盖」或「卸载」递归删掉，工作区就变成一个普通空目录，
+ * `git submodule update` 也不再认它，只能手工 `git checkout -- <path>` 恢复。
+ * 因此这两处**破坏性**操作必须先过这道闸；只读路径不查，否则插件加载会失败。
+ */
+async function assertNotVcsManaged(dir: string): Promise<void> {
+  try {
+    await stat(join(dir, '.git'));
+  } catch {
+    return;
+  }
+  throw new Error(`plugin dir is VCS-managed, refusing destructive write: ${dir}`);
+}
+
+/**
  * 校验 id 并把插件目录解析成绝对路径。
  *
  * 两步都做（正则 + resolve 后比对），任一失败都不返回路径 ——
@@ -221,6 +238,7 @@ export async function writeStaged(
 ): Promise<{ dir: string }> {
   const safe = assertSafePluginDir(root, id);
   if (!safe.ok) throw new Error(`unsafe plugin dir rejected: ${safe.reason}`);
+  await assertNotVcsManaged(safe.dir);
 
   await mkdir(root, { recursive: true });
   const staging = join(root, `.staging-${id}-${Math.random().toString(36).slice(2, 10)}`);
@@ -270,6 +288,7 @@ export async function removePluginDir(root: string, id: string): Promise<boolean
   } catch {
     return false;
   }
+  await assertNotVcsManaged(safe.dir);
   await rm(safe.dir, { recursive: true, force: true });
   return true;
 }
