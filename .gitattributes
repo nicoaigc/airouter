@@ -1,3 +1,10 @@
 # 子模块配置必须保持 LF：Windows 上 core.autocrlf=true 会把它改成 CRLF，
 # 而 git submodule 的 url/path 解析对行尾敏感，且会产生无意义的脏 diff。
 .gitmodules text eol=lf
+
+# 运行时插件的入口文件与清单受 manifest.runtime.sha256 字节校验。
+# Windows 默认 core.autocrlf=true 会把 LF 转成 CRLF，哈希随之变化，
+# 加载器闸门直接 sha256_mismatch 拒绝加载（曾导致 ai/qa 全部 503）。
+# 这里对所有 vendor 插件钉 eol=lf；子模块各自仓库也有同样的 .gitattributes。
+plugins/runtime/**/index.mjs text eol=lf
+plugins/runtime/**/manifest.json text eol=lf
