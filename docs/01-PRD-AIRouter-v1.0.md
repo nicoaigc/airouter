@@ -707,7 +707,7 @@ US-10　所属：FR-27/FR-28（v2.2 新增）
 
 ### 附录 D · 参考材料
 
-- `AIProvider-deep-analysis-2026-11-04.md`（本仓）：旧系统事实基线、14 项风险登记册、端点矩阵、数据实况。
+- `AIProvider-deep-analysis-2026-11-04.md`（本机文档，未入库）：旧系统事实基线、14 项风险登记册、端点矩阵、数据实况。
 - `D:/workspace/third/provider`：旧系统源码，仅作参考实现，不作为新项目依赖。
 - 2026-11-04 对旧库 SQLite 的只读实测结果（转引于 03 文档 §2）。
 - Fastify 5 / Node.js 22 LTS / Drizzle ORM 生态现状（转引于 02 文档 §1，仅用于技术选型，不构成产品承诺；实施以 npm registry 与 lockfile 为准）。
