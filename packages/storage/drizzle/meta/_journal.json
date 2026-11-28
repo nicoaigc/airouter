@@ -92,6 +92,13 @@
       "when": 1795839141061,
       "tag": "0012_checkin_results",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1795854895438,
+      "tag": "0013_rename_msmoli_to_modelscope",
+      "breakpoints": true
     }
   ]
 }

@@ -86,6 +86,12 @@ describe('B. 老库（有表、无记账）', () => {
     await db.execute(rawSql.raw('DROP TABLE "schema_migrations"'));
   }
 
+  /**
+   * 丢账本后重放时仍会真的执行的两条：0007 是幂等建表，0013 是幂等
+   * 数据 UPDATE（msmoli → modelscope），都没有 DDL 可撞 already-exists。
+   */
+  const RERUNNABLE = ['0007_illegal_bedlam.sql', '0013_rename_msmoli_to_modelscope.sql'];
+
   it('不重放已有迁移，也不因 already exists 失败', async () => {
     await seedLegacy();
 
@@ -102,8 +108,8 @@ describe('B. 老库（有表、无记账）', () => {
      * 而不是被真跑一遍。若实现是"记账表空就全跑"，第一条
      * `CREATE TABLE "account_api_keys"` 会直接抛错，用例就挂在这里。
      */
-    expect(r.applied).toEqual(['0007_illegal_bedlam.sql']);
-    expect(r.skipped).toEqual(files.filter((f) => f !== '0007_illegal_bedlam.sql'));
+    expect(r.applied).toEqual(RERUNNABLE);
+    expect(r.skipped).toEqual(files.filter((f) => !RERUNNABLE.includes(f)));
     expect(r.baselined).toBe(true);
   });
 
@@ -126,12 +132,12 @@ describe('B. 老库（有表、无记账）', () => {
     /**
      * 老的全部跳过，只有新增的那条 applied。
      *
-     * `0007` 会跟着一起 applied：它是幂等建表（`IF NOT EXISTS`），
-     * 而 seedLegacy 把记账表删了，所以它确实"可以执行"。
+     * `0007` / `0013` 会跟着一起 applied（幂等建表 / 幂等数据 UPDATE），
+     * 而 seedLegacy 把记账表删了，所以它们确实"可以执行"。
      * 这条用例要验的是 **ALTER 型新迁移**能被识别为未应用并执行 ——
-     * 0007 的存在不干扰这个判据，所以断言写成"NEW 必须在 applied 里"。
+     * 这两条的存在不干扰这个判据，所以断言写成"NEW 必须在 applied 里"。
      */
-    expect(r.skipped).toEqual(files.filter((f) => f !== '0007_illegal_bedlam.sql'));
+    expect(r.skipped).toEqual(files.filter((f) => !RERUNNABLE.includes(f)));
     expect(r.applied).toContain(NEW);
 
     /** 效果真的落在库里了，不只是记账 */

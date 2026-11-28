@@ -25,16 +25,16 @@ async function vcsManagedPlugin(id: string): Promise<string> {
 
 describe('VCS 管理的插件目录（子模块）', () => {
   test('卸载不得删除子模块目录', async () => {
-    const dir = await vcsManagedPlugin('msmoli');
-    await expect(removePluginDir(root, 'msmoli')).rejects.toThrow(/VCS-managed/);
+    const dir = await vcsManagedPlugin('modelscope');
+    await expect(removePluginDir(root, 'modelscope')).rejects.toThrow(/VCS-managed/);
     expect(await readFile(join(dir, 'index.mjs'), 'utf8')).toContain('marker = 1');
     expect(await readFile(join(dir, '.git'), 'utf8')).toContain('gitdir:');
   });
 
   test('覆盖安装不得改写子模块目录', async () => {
-    const dir = await vcsManagedPlugin('msmoli');
+    const dir = await vcsManagedPlugin('modelscope');
     await expect(
-      writeStaged(root, 'msmoli', 'export const marker = 2\n', '{}'),
+      writeStaged(root, 'modelscope', 'export const marker = 2\n', '{}'),
     ).rejects.toThrow(/VCS-managed/);
     expect(await readFile(join(dir, 'index.mjs'), 'utf8')).toContain('marker = 1');
   });

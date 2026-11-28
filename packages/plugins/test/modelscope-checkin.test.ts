@@ -1,5 +1,5 @@
 /**
- * msmoli 签到的「确认层」回归（2026-11-28）。
+ * modelscope 签到的「确认层」回归（2026-11-28）。
  *
  * 真实事故：账号当天在网页手动签过到，账单因为异步落库还没出现
  * daily_active，插件读到第一页 50 条就判定「不完整」，保守报 failed。
@@ -12,7 +12,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const MOD_URL = new URL('../../../plugins/runtime/msmoli/index.mjs', import.meta.url).href;
+const MOD_URL = new URL('../../../plugins/runtime/modelscope/index.mjs', import.meta.url).href;
 const mod: any = await import(/* @vite-ignore */ MOD_URL);
 const I = mod._internal;
 

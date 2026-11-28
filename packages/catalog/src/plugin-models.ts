@@ -25,7 +25,7 @@
  * 现在改为：`config()` 先给出静态基线，**再**把它作为 `provider.models` 交给
  * 插件的 `models()` 钩子，并传入账户凭据。插件各自用 access token 问自己的
  * 权威端点，在基线上增补/更新（catpaw / minimax / autoclaw / loomy / astudio /
- * codearts 都是这个模式），从而与软件端一致。msmoli 等没有 `models()` 的插件
+ * codearts 都是这个模式），从而与软件端一致。modelscope 等没有 `models()` 的插件
  * 自动回退到静态基线，行为与 D-45 完全相同。
  *
  * ── 外呼边界（这次推翻 D-45 的代价，必须写清）──
@@ -118,7 +118,7 @@ export async function modelsFromPlugin(
   /**
    * 2. 取 `models()` 钩子。两种插件形状都认（见 `PluginModelInstance.provider`）：
    *    平铺的 `inst.models`，或 magpie 契约里嵌一层的 `inst.provider.models`。
-   *    都没有（msmoli 等）→ 静态基线就是最终结果，零外呼。
+   *    都没有（modelscope 等）→ 静态基线就是最终结果，零外呼。
    */
   const models = typeof inst.models === 'function'
     ? inst.models
