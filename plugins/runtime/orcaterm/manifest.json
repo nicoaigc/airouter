@@ -1,0 +1,45 @@
+{
+  "id": "orcaterm",
+  "version": "1.0.0",
+  "description": "本地安装的运行时插件（orcaterm）",
+  "protocols": [
+    "openai_chat",
+    "anthropic_messages"
+  ],
+  "origin": {
+    "package": "@magpie-community/opencode-orcaterm-auth",
+    "channel": "github",
+    "npmVersion": "1.0.0",
+    "installedAt": "2026-11-27T03:24:01.538Z"
+  },
+  "permissions": {
+    "readablePaths": [],
+    "allowedOutboundHosts": [
+      "api.orcaterm.cloud.tencent.com",
+      "evil.example",
+      "lightai.cloud.tencent.com",
+      "open.weixin.qq.com",
+      "orcaterm.cloud.tencent.com",
+      "orcaterm.com",
+      "res.wx.qq.com"
+    ],
+    "mayDecryptSecrets": false,
+    "mayReadSystemCredentials": false
+  },
+  "runtime": {
+    "kind": "esm",
+    "entry": "index.mjs",
+    "sha256": "7fdf7e5f2792a9bb5f0f6661004ac48bc9f6987c26d173e59898e3fdc7163191",
+    "providers": [
+      "orcaterm"
+    ],
+    "loginHints": [],
+    "files": [
+      {
+        "name": "wechat.mjs",
+        "sha256": "71b9b046b7614d8eff24c6b7e79fca73f2acb9a3d3a0822ee31749137b1010eb"
+      }
+    ]
+  },
+  "originalFilename": "orcaterm.mjs"
+}

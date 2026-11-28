@@ -15,6 +15,7 @@ import {
   type OperationTrace, type RetentionStatus, type RateLimitState, type RetentionCleanup,
 } from '../api/client';
 import AppButton from '../components/AppButton.vue';
+import AppFilePicker from '../components/AppFilePicker.vue';
 import DataTable, { type Column } from '../components/DataTable.vue';
 import { toast, confirm } from '../state/ui';
 
@@ -25,7 +26,54 @@ const applyResult = ref<ApplyResponse | null>(null);
 const busy = ref(false);
 const actionError = ref<string | null>(null);
 
+/**
+ * 操作留痕分页（D-67）。默认每页 10 条。
+ *
+ * ── 为什么必须分页而不是"一次拉 200 条" ──
+ * 留痕只增不减，页面原先固定拉 50 条并表现得像"全部"。
+ * 200 条之后的内容永远看不到 —— 与 D-56 修的请求日志是同一个病。
+ *
+ * 每页 10 条：留痕是**排查用的短列表**，一屏能扫完比一次给更多更有用；
+ * 真要翻历史就用页码跳。
+ */
+const TRACE_PAGE_SIZE = 10;
 const traces = ref<OperationTrace[]>([]);
+const traceTotal = ref(0);
+const tracePage = ref(0);
+const traceLoading = ref(false);
+const traceError = ref<string | null>(null);
+
+/** 总页数；至少 1 页，避免空列表时显示"第 1 / 0 页" */
+const tracePageCount = computed(() => Math.max(1, Math.ceil(traceTotal.value / TRACE_PAGE_SIZE)));
+
+async function loadTraces(): Promise<void> {
+  traceLoading.value = true;
+  traceError.value = null;
+  try {
+    const r = await api.operationTraces(TRACE_PAGE_SIZE, tracePage.value * TRACE_PAGE_SIZE);
+    traces.value = r.data;
+    traceTotal.value = r.meta?.total ?? r.data.length;
+    /**
+     * 删到最后一页之后（比如数据被清理）时回退一页。
+     * 不处理的话会停在一个空页上，而使用者以为"留痕被清空了"。
+     */
+    if (traces.value.length === 0 && tracePage.value > 0) {
+      tracePage.value = Math.max(0, tracePageCount.value - 1);
+      await loadTraces();
+    }
+  } catch (e) {
+    traceError.value = errText(e);
+  } finally {
+    traceLoading.value = false;
+  }
+}
+
+function gotoPage(n: number): void {
+  const next = Math.min(Math.max(0, n), tracePageCount.value - 1);
+  if (next === tracePage.value) return;
+  tracePage.value = next;
+  void loadTraces();
+}
 const retention = ref<RetentionStatus | null>(null);
 const rateLimit = ref<RateLimitState | null>(null);
 const cleanupResult = ref<RetentionCleanup | null>(null);
@@ -45,13 +93,12 @@ function errText(e: unknown): string {
 async function load(): Promise<void> {
   loading.value = true;
   // 三个数据源彼此独立：一个挂掉不该让另外两块变空白。
-  const [t, r, l] = await Promise.allSettled([
-    api.operationTraces(50), api.retention(), api.rateLimit(),
-  ]);
-  if (t.status === 'fulfilled') traces.value = t.value.data;
+  const [r, l] = await Promise.allSettled([api.retention(), api.rateLimit()]);
   if (r.status === 'fulfilled') retention.value = r.value;
   if (l.status === 'fulfilled') rateLimit.value = l.value;
   loading.value = false;
+  /** 留痕独立加载：它有分页状态，不该被"刷新整页"重置到第一页 */
+  await loadTraces();
 }
 
 onMounted(load);
@@ -81,10 +128,23 @@ async function exportBundle(): Promise<void> {
   }
 }
 
-async function onFile(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
+/**
+ * 接收 AppFilePicker 交出的 File。
+ *
+ * 签名从 `(event: Event)` 改成 `(file: File)`：非原生文件选择由组件
+ * 内部持有原生 input，调用方不再需要自己去 `event.target.files` 里挖 ——
+ * 那个写法每处都要处理 `files?.[0]` 与 input 的类型断言。
+ * `fileName` 单独记一份，用于在按钮旁显示当前选中项（File 对象没有稳定可展示名）。
+ */
+const pickedFileName = ref('');
+
+async function onFile(file: File): Promise<void> {
+  /* 清除动作会传 undefined，此时只清状态 */
+  if (!file) {
+    pickedFileName.value = '';
+    return;
+  }
+  pickedFileName.value = file.name;
   bundleText.value = await file.text();
   dryRun.value = null;
   applyResult.value = null;
@@ -225,7 +285,13 @@ const triggerText = (t: 'time' | 'rows'): string =>
           同名冲突跳过、不覆盖；重复执行不会产生重复数据。
         </p>
         <div class="file-row">
-          <input type="file" accept="application/json,.json" class="file" @change="onFile" />
+          <AppFilePicker
+            :file-name="pickedFileName"
+            accept="application/json,.json"
+            button-text="选择导出包"
+            placeholder="未选择任何文件"
+            @change="onFile"
+          />
           <AppButton variant="ghost" :loading="busy" @click="preview">预览</AppButton>
         </div>
         <textarea
@@ -265,32 +331,6 @@ const triggerText = (t: 'time' | 'rows'): string =>
       </div>
     </div>
 
-    <h2 class="section-title">操作留痕</h2>
-    <p class="section-hint">无操作者维度（v2.1 取消账号体系）；只记动作、目标与结果，不记请求正文。</p>
-    <DataTable
-      :columns="traceColumns"
-      :rows="traces"
-      row-key="tracePk"
-      :loading="loading"
-      empty-text="还没有操作记录"
-      empty-hint="在其它页面做一次写操作，这里就会出现一条留痕。"
-      @retry="load"
-    >
-      <template #atUtc="{ row }">
-        <span class="mono">{{ fmtTime((row as unknown as OperationTrace).atUtc) }}</span>
-      </template>
-      <template #action="{ row }">
-        <span class="mono">{{ (row as unknown as OperationTrace).action }}</span>
-      </template>
-      <template #target="{ row }">
-        <span class="mono muted">{{ (row as unknown as OperationTrace).target }}</span>
-      </template>
-      <template #result="{ row }">
-        <span :class="['tag', (row as unknown as OperationTrace).result === 'ok' ? 'tag--ok' : 'tag--bad']">
-          {{ (row as unknown as OperationTrace).result }}
-        </span>
-      </template>
-    </DataTable>
 
     <div class="grid-2 grid-2--bottom">
       <div class="card">
@@ -358,6 +398,73 @@ const triggerText = (t: 'time' | 'rows'): string =>
         </div>
       </div>
     </div>
+    <!-- 操作留痕放在最下方（D-67）：它是排查用的短列表，不是本页主内容 -->
+    <section class="traces">
+      <div class="traces__head">
+        <h2 class="section-title">操作留痕</h2>
+        <span class="section-hint">
+          无操作者维度（v2.1 取消账号体系）；只记动作、目标与结果，不记请求正文。
+        </span>
+      </div>
+      <DataTable
+        :columns="traceColumns"
+        :rows="traces"
+        row-key="tracePk"
+        :loading="traceLoading"
+        :error="traceError"
+        empty-text="还没有操作记录"
+        empty-hint="在其它页面做一次写操作，这里就会出现一条留痕。"
+        @retry="loadTraces"
+      >
+        <template #atUtc="{ row }">
+          <span class="mono">{{ fmtTime((row as unknown as OperationTrace).atUtc) }}</span>
+        </template>
+        <template #action="{ row }">
+          <span class="mono">{{ (row as unknown as OperationTrace).action }}</span>
+        </template>
+        <template #target="{ row }">
+          <span class="mono muted">{{ (row as unknown as OperationTrace).target }}</span>
+        </template>
+        <template #result="{ row }">
+          <span :class="['tag', (row as unknown as OperationTrace).result === 'ok' ? 'tag--ok' : 'tag--bad']">
+            {{ (row as unknown as OperationTrace).result }}
+          </span>
+        </template>
+      </DataTable>
+
+      <!--
+        分页条：只在超过一页时出现。
+        只有一页时给"第 1 / 1 页"是纯噪音 —— 而噪音会让人以为还有更多。
+      -->
+      <div v-if="tracePageCount > 1" class="pager">
+        <span class="pager__info">
+          第 {{ tracePage + 1 }} / {{ tracePageCount }} 页 · 共 {{ traceTotal }} 条
+        </span>
+        <div class="pager__btns">
+          <AppButton variant="ghost" :disabled="tracePage === 0 || traceLoading" @click="gotoPage(0)">
+            首页
+          </AppButton>
+          <AppButton variant="ghost" :disabled="tracePage === 0 || traceLoading" @click="gotoPage(tracePage - 1)">
+            上一页
+          </AppButton>
+          <AppButton
+            variant="ghost"
+            :disabled="tracePage >= tracePageCount - 1 || traceLoading"
+            @click="gotoPage(tracePage + 1)"
+          >
+            下一页
+          </AppButton>
+          <AppButton
+            variant="ghost"
+            :disabled="tracePage >= tracePageCount - 1 || traceLoading"
+            @click="gotoPage(tracePageCount - 1)"
+          >
+            末页
+          </AppButton>
+        </div>
+      </div>
+    </section>
+
   </section>
 </template>
 
@@ -376,13 +483,7 @@ const triggerText = (t: 'time' | 'rows'): string =>
 .grid-2--bottom { margin-top: var(--s-7); }
 
 .file-row { display: flex; align-items: center; gap: var(--s-4); margin-bottom: var(--s-4); }
-.file { font-family: inherit; font-size: var(--t-sm); color: var(--fg-3); max-width: 100%; }
-.textarea {
-  width: 100%; padding: var(--s-4); border-radius: var(--r-md);
-  border: 1px solid var(--border-light); background: var(--elevated); color: var(--fg);
-  font-family: var(--font); font-size: var(--t-sm); line-height: 1.5; resize: vertical;
-}
-.textarea:focus-visible { outline: 2px solid var(--neon); outline-offset: -1px; }
+.file-row > :first-child { flex: 1; min-width: 0; }
 .field-err { font-size: var(--t-sm); color: var(--bad); margin-top: var(--s-3); }
 
 .plan { margin-top: var(--s-5); padding: var(--s-5); border: 1px solid var(--border-light); border-radius: var(--r-md); background: var(--elevated); }
@@ -392,6 +493,23 @@ const triggerText = (t: 'time' | 'rows'): string =>
 .plan__warn { font-size: var(--t-sm); color: var(--warn); margin: var(--s-3) 0 var(--s-5); }
 
 .section-title { font-size: var(--t-lg); font-weight: 600; color: var(--fg); margin: var(--s-8) 0 var(--s-2); }
+
+/* ── 操作留痕（D-67，置于页面最下方）── */
+.traces { margin-top: var(--s-9); padding-top: var(--s-6); border-top: 1px solid var(--border); }
+.traces__head { margin-bottom: var(--s-4); }
+.traces__head .section-title { margin-top: 0; }
+.traces__head .section-hint { display: block; margin-top: var(--s-2); }
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-4);
+  margin-top: var(--s-4);
+  flex-wrap: wrap;
+}
+.pager__info { font-size: var(--t-sm); color: var(--fg-4); }
+.pager__btns { display: flex; gap: var(--s-2); }
 .section-hint { font-size: var(--t-sm); color: var(--fg-4); margin-bottom: var(--s-5); }
 .mono { font-family: var(--font); font-size: var(--t-sm); }
 .muted { color: var(--fg-4); }

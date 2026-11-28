@@ -461,6 +461,12 @@ describe('D. 容错', () => {
     expect(res.json().error.details.candidates).toHaveLength(1);
     // 密钥绝不能出现在错误体里
     expect(res.body).not.toContain('sk-upstream-test-0001');
+
+    // 同一份候选摘要必须落库，否则事后无法归因（本次修复的核心断言）
+    const { listRequestLogs } = await import('@airouter/storage');
+    const logs = await listRequestLogs(db);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]!.failureCandidates).toEqual(res.json().error.details.candidates);
   });
 
   it('失败请求写日志，且 is_success 为 false', async () => {

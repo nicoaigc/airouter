@@ -1,14 +1,23 @@
 {
   "id": "autoclaw",
   "version": "1.0.0",
-  "description": "AutoClaw（智谱澳龙 / OpenClaw 云端账号）—— 来自 magpie-community/plugins 的可执行插件。使用你自己的 AutoClaw 账号额度。",
-  "protocols": ["openai_chat"],
+  "description": "本地安装的运行时插件（autoclaw）",
+  "protocols": [
+    "openai_chat",
+    "anthropic_messages"
+  ],
+  "origin": {
+    "package": "@magpie-community/opencode-autoclaw-auth",
+    "channel": "github",
+    "npmVersion": "1.0.0",
+    "installedAt": "2026-11-28T05:56:36.267Z"
+  },
   "permissions": {
     "readablePaths": [],
     "allowedOutboundHosts": [
+      "autoglm-acceleration-api.zhipuai.cn",
       "autoglm-api.autoglm.ai",
-      "autoglm-api.zhipuai.cn",
-      "autoglm-acceleration-api.zhipuai.cn"
+      "autoglm-api.zhipuai.cn"
     ],
     "mayDecryptSecrets": false,
     "mayReadSystemCredentials": false
@@ -16,11 +25,13 @@
   "runtime": {
     "kind": "esm",
     "entry": "index.mjs",
-    "sha256": "c3ca1c375190bb80c6cb88067d93fe1463c82382a36b2ac76b0e70f9c3145148",
-    "providers": ["autoclaw", "autoclaw-cn"],
-    "loginHints": [
-      "国际版：浏览器网页登录（Google / z.ai）",
-      "国内版：手机号 + 短信验证码"
-    ]
-  }
+    "sha256": "ca157ba5c0ee256c4b23c8411d6d15e26af3d71b395477e6f9f0e1981eeffc63",
+    "providers": [
+      "autoclaw",
+      "autoclaw-cn"
+    ],
+    "loginHints": [],
+    "files": []
+  },
+  "originalFilename": "autoclaw.mjs"
 }

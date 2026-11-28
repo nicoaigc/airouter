@@ -20,17 +20,21 @@
 import { onMounted, ref, computed } from 'vue';
 import {
   api, ApiError,
-  type PluginSummary, type PluginEnableResult,
+  type PluginSummary, type PluginEnableResult, type PluginInstallResult,
 } from '../api/client';
 import {
   ALL_STATES, RESTART_COMMAND, labelOf, loadFailedBanner, restartBanner, statusOf, toneOf,
   type PluginState,
 } from '../plugin-status';
 import AppButton from '../components/AppButton.vue';
+import AppCheckbox from '../components/AppCheckbox.vue';
 import PluginAccountList from '../components/PluginAccountList.vue';
 import PluginInstallDrawer from '../components/PluginInstallDrawer.vue';
 import PluginUninstallDialog from '../components/PluginUninstallDialog.vue';
+import PluginUpdateBadge from '../components/PluginUpdateBadge.vue';
+import PluginEnableResultCard from '../components/PluginEnableResultCard.vue';
 import { toast, confirm } from '../state/ui';
+import { usePluginUpdates } from '../state/plugin-updates';
 
 const plugins = ref<PluginSummary[]>([]);
 const loading = ref(false);
@@ -69,6 +73,8 @@ const draft = ref<EnableDraft | null>(null);
 const accountsFor = ref<PluginSummary | null>(null);
 /** 安装抽屉开关 */
 const installing = ref(false);
+/** 升级时预填的包名；普通安装为 null */
+const upgradeTarget = ref('');
 /** 待卸载确认的插件 */
 const uninstalling = ref<PluginSummary | null>(null);
 
@@ -123,6 +129,17 @@ async function load(): Promise<void> {
 }
 
 onMounted(load);
+
+/**
+ * 更新检查（D-62）。状态与动作在 `usePluginUpdates` 里，见那段注释。
+ *
+ * 不自动在 `onMounted` 里跑：那会让每次打开插件页都打一遍 CDN，
+ * 而绝大多数时候答案是"没变"。由人点一次，得到的是他此刻想要的答案。
+ */
+const {
+  checking, checkedAt, updateCount, check: checkUpdates, of: updateOf, forget: forgetUpdate,
+} = usePluginUpdates();
+
 
 function openEnable(p: PluginSummary): void {
   actionError.value = null;
@@ -260,7 +277,15 @@ async function onLoginChanged(): Promise<void> {
   await load();
 }
 
-async function onInstalled(): Promise<void> {
+async function onInstalled(r: PluginInstallResult): Promise<void> {
+  /**
+   * 覆盖安装后必须作废该插件的旧结论（D-62）。
+   *
+   * 不作废的话，界面上会继续挂着「可更新」—— 而人刚刚才升过。
+   * 那种"点了升级、提示成功、标记还在"的组合，会让人怀疑是不是没装成功，
+   * 然后再点一次。
+   */
+  if (r?.id) forgetUpdate(r.id);
   await load();
 }
 
@@ -286,7 +311,7 @@ function runPrimary(p: PluginSummary): void {
      * 「重新安装」没有可自动完成的动作 —— 它需要人重新选文件。
      * 所以这里打开安装抽屉，而不是弹一句"请重新安装"。
      */
-    case 'reinstall': installing.value = true; break;
+    case 'reinstall': openInstall(); break;
     default: break;
   }
 }
@@ -308,6 +333,29 @@ function primaryLabel(p: PluginSummary): string {
 function canUninstall(p: PluginSummary): boolean {
   return isRuntime(p);
 }
+
+/**
+ * 打开升级：把包名交给安装抽屉，让它直接进入预检。
+ *
+ * 抽屉里仍会走 fetch → preview → 勾选 → commit。**这里不跳过任何一步** ——
+ * 升级要覆盖旧代码，正是最该看清"新哈希、依赖差异、域名有没有新增"的时刻。
+ */
+function openUpgrade(p: PluginSummary): void {
+  upgradeTarget.value = updateOf(p.id)?.package ?? '';
+  installing.value = true;
+}
+
+/**
+ * 普通安装：必须把 `upgradeTarget` 清空。
+ *
+ * 忘了清会得到一个很好骗人的现象：点「+ 安装插件」却直接跳出某个
+ * 具体插件的预检页，而使用者上次根本没选过它 —— 那残留值来自几分钟前
+ * 某次取消掉的升级。这类"状态没清"的 bug 不会报错，只会让人怀疑自己记错。
+ */
+function openInstall(): void {
+  upgradeTarget.value = '';
+  installing.value = true;
+}
 </script>
 
 <template>
@@ -320,12 +368,14 @@ function canUninstall(p: PluginSummary): boolean {
           <span class="counts">
             可用 {{ counts.ready }} · 待登录 {{ counts.loaded_no_credential }}
             · 待重启 {{ counts.awaiting_restart }}
+            <template v-if="updateCount"> · <strong>{{ updateCount }} 个可升级</strong></template>
           </span>
         </p>
       </div>
       <div class="head-actions">
+        <AppButton variant="ghost" :loading="checking" @click="checkUpdates">检查更新</AppButton>
         <AppButton variant="ghost" :loading="loading" @click="load">刷新</AppButton>
-        <AppButton variant="primary" :disabled="busy" @click="installing = true">+ 安装插件</AppButton>
+        <AppButton variant="primary" :disabled="busy" @click="openInstall">+ 安装插件</AppButton>
       </div>
     </header>
 
@@ -376,46 +426,11 @@ function canUninstall(p: PluginSummary): boolean {
       >{{ labelOf(s) }} {{ counts[s] }}</button>
     </div>
 
-    <div v-if="enableResult" class="card result">
-      <h2 class="card__title">最近一次启用</h2>
-      <p class="result__line">
-        {{ enableResult.pluginId }} · {{ enableResult.protocol }} ·
-        可用模型 {{ enableResult.modelsAvailable.length }} 个
-      </p>
-
-      <!--
-        代码未加载：这是最关键的一种状态。
-        接口成功 ≠ 能用，必须给出可照抄的下一步，而不是只说"需要重启"。
-      -->
-      <div v-if="enableResult.requiresRestart" class="warn-box">
-        <p><strong>授权已记录，但插件代码还没加载</strong> —— 现在登录会失败。</p>
-        <p class="card__hint">{{ enableResult.note }}</p>
-        <p class="env-row">
-          <code class="env">{{ RESTART_COMMAND }}</code>
-          <AppButton variant="subtle" @click="copyText(RESTART_COMMAND)">复制命令</AppButton>
-        </p>
-        <p v-if="enableResult.requiredEnv" class="card__hint">
-          环境变量 <span class="mono">{{ enableResult.requiredEnv }}</span>
-          <strong>是可选的</strong>（授权已进数据库，界面就是主路径）。
-        </p>
-        <p class="card__hint">重启服务后，再回到本页登录。</p>
-      </div>
-
-      <p class="card__hint">{{ enableResult.nextStep }} —— 需要到「智能路由」手工建立别名绑定。</p>
-      <div v-if="enableResult.modelsAvailable.length > 0" class="chips">
-        <span v-for="m in enableResult.modelsAvailable" :key="m" class="chip mono">{{ m }}</span>
-      </div>
-
-      <!--
-        目录没建起来：插件声明了模型，但这份清单还没写进目录。
-        此时「智能路由」的模型下拉是空的，人会以为插件没装好。
-        直接给出唯一要做的那一步（去点刷新），比让他自己猜要快得多。
-      -->
-      <p v-if="enableResult.catalogReady === false && enableResult.modelsAvailable.length > 0" class="card__hint">
-        模型目录还没同步 —— 「智能路由」里暂时选不到模型。
-        去「模型目录」页点一次「刷新」即可，不必重启。
-      </p>
-    </div>
+    <PluginEnableResultCard
+      v-if="enableResult"
+      :result="enableResult"
+      @copy="copyText"
+    />
 
     <div v-if="loading && plugins.length === 0" class="hint">正在加载…</div>
     <div v-else-if="plugins.length === 0" class="card empty">
@@ -496,11 +511,6 @@ function canUninstall(p: PluginSummary): boolean {
             <span v-if="p.permissions.readablePaths.length === 0" class="muted">不读取本机文件</span>
             <span v-for="path in p.permissions.readablePaths" :key="path" class="path mono">{{ path }}</span>
           </dd>
-          <dt>出站域名</dt>
-          <dd>
-            <span v-for="h in p.permissions.allowedOutboundHosts" :key="h" class="path mono">{{ h }}</span>
-            <span v-if="p.permissions.allowedOutboundHosts.length === 0" class="muted">未声明</span>
-          </dd>
           <dt>系统凭据</dt>
           <dd class="mono">{{ p.permissions.mayReadSystemCredentials ? '是（需逐项授权）' : '否' }}</dd>
           <dt>{{ isRuntime(p) ? '入口哈希' : '指纹' }}</dt>
@@ -508,6 +518,18 @@ function canUninstall(p: PluginSummary): boolean {
             {{ isRuntime(p) ? (p.pinnedSha256 ?? '未固定') : (p.fingerprint ?? '—') }}
           </dd>
         </dl>
+
+        <!--
+          上游比对（D-62）。只在**真的问过上游**之后渲染：
+          没检查过就什么都不显示，而不是显示"最新" ——
+          后者会让人以为系统在持续监控，实际只有点那一下才问。
+        -->
+        <PluginUpdateBadge
+          v-if="isRuntime(p)"
+          :info="updateOf(p.id)"
+          show-upgrade
+          @upgrade="openUpgrade(p)"
+        />
 
         <div class="plugin__actions">
           <AppButton
@@ -568,30 +590,23 @@ function canUninstall(p: PluginSummary): boolean {
             该插件未声明任何可读路径，无需逐项授权。
           </div>
 
-          <label
+          <AppCheckbox
             v-for="path in draft.plugin.permissions.readablePaths"
             :key="path"
-            class="grant"
+            :model-value="draft.acknowledged.includes(path)"
+            @update:model-value="togglePath(path)"
           >
-            <input
-              type="checkbox"
-              :checked="draft.acknowledged.includes(path)"
-              @change="togglePath(path)"
-            />
             <span class="mono">{{ path }}</span>
-          </label>
+          </AppCheckbox>
 
           <!-- 闸门③：执行代码是**另一种**风险，必须单独确认 -->
-          <label v-if="isRuntime(draft.plugin)" class="grant grant--code">
-            <input type="checkbox" v-model="draft.acknowledgedCode" />
-            <span>
-              我知道这会在网关进程内<strong>执行第三方代码</strong>，
-              它与网关同权限，能读写进程可及的一切。
-              <span v-if="draft.plugin.pinnedSha256" class="mono">
-                已固定入口哈希：{{ draft.plugin.pinnedSha256 }}
-              </span>
+          <AppCheckbox v-if="isRuntime(draft.plugin)" v-model="draft.acknowledgedCode">
+            我知道这会在网关进程内<strong>执行第三方代码</strong>，
+            它与网关同权限，能读写进程可及的一切。
+            <span v-if="draft.plugin.pinnedSha256" class="mono">
+              已固定入口哈希：{{ draft.plugin.pinnedSha256 }}
             </span>
-          </label>
+          </AppCheckbox>
 
           <p v-if="missingPaths.length > 0" class="missing">
             还有 {{ missingPaths.length }} 条路径未确认，服务端会拒绝启用。
@@ -634,10 +649,11 @@ function canUninstall(p: PluginSummary): boolean {
       @changed="onLoginChanged"
     />
 
-    <!-- 安装抽屉 -->
+    <!-- 安装抽屉（升级也是它：只是预填了包名） -->
     <PluginInstallDrawer
       v-if="installing"
-      @close="installing = false"
+      :initial-package="upgradeTarget || undefined"
+      @close="installing = false; upgradeTarget = ''"
       @installed="onInstalled"
     />
 
@@ -728,6 +744,7 @@ function canUninstall(p: PluginSummary): boolean {
 .pill--rt { color: var(--warn); border-color: var(--warn); }
 .err-inline { color: var(--bad); word-break: break-all; }
 .warn-inline { color: var(--warn); }
+
 .env-row { display: flex; align-items: center; gap: var(--s-4); margin: var(--s-4) 0; flex-wrap: wrap; }
 .env {
   padding: var(--s-3) var(--s-4); background: var(--elevated);

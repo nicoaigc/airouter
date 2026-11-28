@@ -37,6 +37,8 @@ describe('assertCatalogPath', () => {
       'https://api.example.com/v1',
       'https://api.example.com/v1/',
       'https://api.example.com/',
+      'https://ark.cn-beijing.volces.com/api/plan/v3',
+      'https://ark.cn-beijing.volces.com/api/plan',
     ]) {
       expect(assertCatalogPath(base)).toBe(buildUpstreamUrl(base, '/v1/models'));
     }

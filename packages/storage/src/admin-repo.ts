@@ -11,7 +11,7 @@
  *   - `pickSecretForDelivery()`：投递前取明文，命名就写明用途
  */
 import { and, asc, count, desc, eq, inArray, isNull, max } from 'drizzle-orm';
-import { fingerprintSecret, maskSecret } from '@airouter/core';
+import { fingerprintSecret, maskSecret, type CircuitPolicyConfig } from '@airouter/core';
 import type {
   AccountKeyView,
   BindingView,
@@ -120,6 +120,8 @@ export interface AccountRow {
   pluginProvider: string | null;
   /** 该账户使用的插件凭据槽位（D-37）；null 等价 default */
   pluginSlot: string | null;
+  /** 账户级熔断策略；null = 用全局默认 */
+  circuitPolicy: CircuitPolicyConfig | null;
   status: string;
   keyCount: number;
 }
@@ -158,6 +160,7 @@ export async function listAccounts(db: Database): Promise<AccountRow[]> {
       anthropicStreamProtocol: accounts.anthropicStreamProtocol,
       pluginProvider: accounts.pluginProvider,
       pluginSlot: accounts.pluginSlot,
+      circuitPolicy: accounts.circuitPolicy,
       status: accounts.status,
     })
     .from(accounts)
@@ -191,6 +194,7 @@ export async function createAccount(
     anthropicBaseUrl?: string | null;
     anthropicAuthStyle?: string | null;
     anthropicStreamProtocol?: string | null;
+    circuitPolicy?: CircuitPolicyConfig | null;
     status?: string;
   }
 ) {
@@ -203,6 +207,7 @@ export async function createAccount(
       anthropicBaseUrl: input.anthropicBaseUrl ?? null,
       anthropicAuthStyle: input.anthropicAuthStyle ?? null,
       anthropicStreamProtocol: input.anthropicStreamProtocol ?? null,
+      circuitPolicy: input.circuitPolicy ?? null,
       status: input.status ?? 'active',
     })
     .returning();
@@ -262,6 +267,7 @@ export async function updateAccount(
     anthropicBaseUrl?: string | null;
     anthropicAuthStyle?: string | null;
     anthropicStreamProtocol?: string | null;
+    circuitPolicy?: CircuitPolicyConfig | null;
   }
 ) {
   if (Object.keys(patch).length === 0) return getAccount(db, accountPk);
@@ -695,6 +701,8 @@ export async function listClientKeys(db: Database): Promise<ClientKeyView[]> {
       name: clientApiKeys.name,
       status: clientApiKeys.status,
       scopes: clientApiKeys.scopes,
+      /* D-61：列表直接给明文，供使用者随时复制；历史行为 null */
+      secretPlain: clientApiKeys.secretPlain,
     })
     .from(clientApiKeys)
     .orderBy(desc(clientApiKeys.clientKeyPk));
@@ -702,8 +710,12 @@ export async function listClientKeys(db: Database): Promise<ClientKeyView[]> {
 }
 
 /**
- * 客户端 Key 的明文只在创建那一刻存在：
- * 库里存的是 SHA-256，明文既不落库也不进日志，返回一次即丢弃。
+ * 创建客户端 Key：**同时**写哈希与明文（D-61）。
+ *
+ * 哈希继续承担鉴权（`findClientKeyByHash` 只按哈希查，唯一索引也在它上面）；
+ * 明文只为"随时回看"。两者同源，不会出现"显示的 Key 与能用的 Key 不一致"——
+ * 这一点很重要：若只存明文而鉴权仍靠哈希，任何一次写入遗漏都会变成
+ * "列表里有个 Key，拿去用却 401"，那种不一致极难自查。
  */
 export async function createClientKey(
   db: Database,
@@ -714,6 +726,7 @@ export async function createClientKey(
     .values({
       name: input.name,
       secretHash: input.secretHash,
+      secretPlain: input.secret,
       scopes: input.scopes ?? [],
       status: input.status ?? 'active',
     })
@@ -722,6 +735,7 @@ export async function createClientKey(
       name: clientApiKeys.name,
       status: clientApiKeys.status,
       scopes: clientApiKeys.scopes,
+      secretPlain: clientApiKeys.secretPlain,
     });
   if (!row) throw new Error('insert returned no row');
   return { ...row, secret: input.secret };

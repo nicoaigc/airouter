@@ -122,6 +122,20 @@ describe('D. 路径拼接（NFR-18）', () => {
       .toBe('https://api.x.com/v1/chat/completions');
   });
 
+  it('base 带非 v1 版本段（火山 /api/plan/v3）时去掉 path 的 /v1', () => {
+    // 火山 Coding Plan 的 OpenAI 兼容端点是 /api/plan/v3，SDK 自己拼 /chat/completions。
+    // 我们硬编码 path 为 /v1/chat/completions，必须去掉 /v1 才不会变成 /v3/v1/chat。
+    expect(buildUpstreamUrl('https://ark.cn-beijing.volces.com/api/plan/v3', '/v1/chat/completions'))
+      .toBe('https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions');
+  });
+
+  it('base 是版本化路径但无版本尾段（火山 Anthropic /api/plan）时仍补 /v1', () => {
+    // 火山 Agent Plan 的 Anthropic 端点 base 是 /api/plan，官方拼 /v1/messages。
+    // /api/plan 不以 /v\d+ 结尾，不能被误判成“版本已填”。
+    expect(buildUpstreamUrl('https://ark.cn-beijing.volces.com/api/plan', '/v1/messages'))
+      .toBe('https://ark.cn-beijing.volces.com/api/plan/v1/messages');
+  });
+
   it('路径只能是固定几个，不接受任意 path（类型层面保证）', () => {
     // 这条断言是编译期的：buildUpstreamUrl 的第二个参数是字面量联合类型。
     // 运行时补一条正向验证，确认三个允许的路径都拼得对。

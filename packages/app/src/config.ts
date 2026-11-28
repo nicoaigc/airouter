@@ -90,6 +90,20 @@ export interface AppConfig extends RetentionLimits {
    * 空数组是默认：**默认不执行任何第三方代码**，与 D-30 的口径一致。
    */
   enabledRuntimePlugins: string[];
+  /**
+   * 数据面说 OpenAI **Responses** 的插件 id（D-58，逗号分隔）。
+   *
+   * ── 为什么必须是显式配置，而不是看 baseURL 猜 ──
+   * AStudio 的真实端点是 `/model-gateway/v1/responses`，但它 loader 给出的
+   * baseURL 是 `/model-gateway/v1` —— **路径里没有 responses 字样**。
+   * 而带 `gateway` / `v1` 的通道绝大多数是 chat。按形状猜必然误判，
+   * 误判的代价是把一条正常 chat 通道改写成 Responses：全通道 400，
+   * 且错误来自上游，指不回配置。
+   *
+   * 所以只让被点名的插件行为改变，其余一个字节不动。
+   * 空数组是默认：**不桥接任何插件**，与改动前行为逐字一致。
+   */
+  responsesChannels: string[];
 }
 
 /** 选路策略枚举（与 core 的 RouteOrdering 同集合，在此重复声明是为了让配置层不依赖 core） */
@@ -221,6 +235,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     bodyLimitBytes,
     routeStrategy,
     enabledRuntimePlugins: parsePluginIds(env.RUNTIME_PLUGINS),
+    responsesChannels: parsePluginIds(env.RESPONSES_PLUGINS),
   };
 }
 

@@ -34,8 +34,15 @@ export interface PluginCredentialSummary {
   hasAccess: boolean;
   hasRefresh: boolean;
   expiresAt: string | null;
-  /** 已过期 / 未过期。`null` = 没有过期信息，谈不上"是否过期" */
+  /**
+   * 静态时间点判定。`null` = 没有过期信息。
+   * 注意：true 不代表不可用 —— 配合 canAutoRefresh 看。
+   */
   expired: boolean | null;
+  /** 库里有 refresh token（只是能力的一半，不能单凭它说"会自动续期"） */
+  autoRenewable: boolean;
+  /** 真能自动续期：有 refresh token 且该 provider 实现了 auth.refresh */
+  canAutoRefresh: boolean;
   accountId: string | null;
   updatedAt: string;
 }
@@ -80,7 +87,13 @@ export interface PluginAccountView {
   loggedIn: boolean;
   accountId: string | null;
   expired: boolean | null;
+  /** 库里有 refresh token（只是能力的一半） */
+  autoRenewable: boolean;
+  /** 真能自动续期：有 refresh token 且该 provider 实现了 auth.refresh */
+  canAutoRefresh: boolean;
   keyCount: number;
+  /** 该账号的 provider 是否实现了签到钩子；false 时不显示签到按钮 */
+  canCheckin: boolean;
 }
 
 /**

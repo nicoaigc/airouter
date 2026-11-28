@@ -31,18 +31,25 @@ withDefaults(defineProps<{
   emptyText?: string;
   /** 空态下的操作提示，如"点右上角新建" */
   emptyHint?: string;
+  /**
+   * default = 带外框、灰底表头、行分隔线的正式表格（各管理页）。
+   * flat = 轻量表格：无外框、小号灰字表头、圆角行、行间留白，
+   *        与总览页「按模型别名消耗」同一套视觉，用于嵌在区块卡片里的数据表。
+   */
+  variant?: 'default' | 'flat';
 }>(), {
   loading: false,
   error: null,
   emptyText: '暂无数据',
   emptyHint: '',
+  variant: 'default',
 });
 
 defineEmits<{ retry: [] }>();
 </script>
 
 <template>
-  <div class="tbl">
+  <div class="tbl" :class="{ 'tbl--flat': variant === 'flat' }">
     <!-- 表头：始终显示，即使无数据也让使用者知道有哪些列 -->
     <div class="tbl__head" :style="{ gridTemplateColumns: columns.map((c) => c.width ?? '1fr').join(' ') }">
       <div
@@ -136,6 +143,49 @@ defineEmits<{ retry: [] }>();
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/**
+ * ── flat 变体：对齐总览页「按模型别名消耗」的表格观感 ──
+ * 区块卡片本身已有边框，这里再套一层框会变成"框中框"；
+ * 表头压成小号灰字、数据行改成圆角块 + 行间留白，
+ * 让两个区块读起来是同一套东西，而不是一个表格页风格混进概览页。
+ */
+.tbl--flat {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  overflow-x: auto;
+}
+/* 表头与数据行一起溢出、一起滚动，避免只滚 body 时列对不上 */
+.tbl--flat > * { min-width: 730px; }
+.tbl--flat .tbl__head,
+.tbl--flat .tbl__row {
+  gap: var(--s-5);
+  padding: var(--s-4);
+}
+.tbl--flat .tbl__head {
+  padding-top: 0;
+  padding-bottom: var(--s-3);
+  margin-bottom: var(--s-2);
+  background: transparent;
+}
+.tbl--flat .tbl__th {
+  font-size: var(--t-2xs);
+  letter-spacing: 0.08em;
+  color: var(--fg-4);
+}
+.tbl--flat .tbl__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+.tbl--flat .tbl__row {
+  border-bottom: none;
+  border-radius: var(--r-sm);
+  font-size: var(--t-sm);
+}
+.tbl--flat .tbl__td { font-size: var(--t-sm); }
+.tbl--flat .tbl__state { padding: var(--s-6) var(--s-4); }
 
 .tbl__state {
   display: flex;

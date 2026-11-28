@@ -16,6 +16,8 @@ import { accounts, modelCatalog, modelCatalogSyncRuns } from './schema';
 
 export interface CatalogRowView {
   catalogPk: string;
+  /** 撤销条目时用它做 (accountPk, catalogPk) 双条件校验。 */
+  accountPk: string;
   realModel: string;
   displayName: string;
   source: string;
@@ -40,6 +42,7 @@ export async function listCatalogOfAccount(db: Database, accountPk: string): Pro
   const rows = await db
     .select({
       catalogPk: modelCatalog.catalogPk,
+      accountPk: modelCatalog.accountPk,
       realModel: modelCatalog.realModel,
       displayName: modelCatalog.displayName,
       source: modelCatalog.source,
@@ -57,6 +60,7 @@ export async function listAllCatalog(db: Database): Promise<Array<CatalogRowView
   const rows = await db
     .select({
       catalogPk: modelCatalog.catalogPk,
+      accountPk: modelCatalog.accountPk,
       realModel: modelCatalog.realModel,
       displayName: modelCatalog.displayName,
       source: modelCatalog.source,
@@ -189,6 +193,102 @@ export async function listSyncRuns(
     unchanged: r.unchanged,
     errorCode: r.errorCode,
   }));
+}
+
+/**
+ * 手动登记 / 更新一个目录条目。
+ *
+ * 与 `applyCatalogMerge` 的差别是刻意的：刷新那条路径必须跳过 manual 行，
+ * 而这里必须**写入** manual 行，否则没有 `/v1/models` 的供应商永远
+ * 没法把自己的真实模型 ID 登记进候选下拉。
+ *
+ * `(accountPk, realModel)` 命中已有行时覆盖显示名与状态，并把来源改成 manual ——
+ * 人明确接管了这个 ID，之后的自动刷新不该再动它。
+ */
+export async function upsertManualCatalogEntry(
+  db: Database,
+  input: {
+    accountPk: string;
+    realModel: string;
+    displayName?: string;
+    status?: 'active' | 'unavailable';
+  },
+): Promise<CatalogRowView> {
+  const values = {
+    accountPk: input.accountPk,
+    realModel: input.realModel,
+    displayName: input.displayName?.trim() || input.realModel,
+    source: 'manual',
+    status: input.status ?? 'active',
+    lastSeenAt: new Date(),
+  };
+  await db
+    .insert(modelCatalog)
+    .values(values)
+    .onConflictDoUpdate({
+      target: [modelCatalog.accountPk, modelCatalog.realModel],
+      set: {
+        displayName: values.displayName,
+        source: values.source,
+        status: values.status,
+        lastSeenAt: values.lastSeenAt,
+      },
+    });
+
+  const [row] = await db
+    .select({
+      catalogPk: modelCatalog.catalogPk,
+      accountPk: modelCatalog.accountPk,
+      realModel: modelCatalog.realModel,
+      displayName: modelCatalog.displayName,
+      source: modelCatalog.source,
+      status: modelCatalog.status,
+      lastSeenAt: modelCatalog.lastSeenAt,
+    })
+    .from(modelCatalog)
+    .where(and(
+      eq(modelCatalog.accountPk, input.accountPk),
+      eq(modelCatalog.realModel, input.realModel),
+    ));
+  return row!;
+}
+
+/**
+ * 删除一个目录条目（人工纠错/撤销登记用）。
+ *
+ * 条件带上 `accountPk` 是为了防止拿 catalogPk 跨账户误删 ——
+ * UUID 全局唯一，但"这条属于我选的账户"仍是一个独立的语义约束。
+ */
+export async function removeCatalogEntry(
+  db: Database,
+  input: { accountPk: string; catalogPk: string },
+): Promise<boolean> {
+  const deleted = await db
+    .delete(modelCatalog)
+    .where(and(
+      eq(modelCatalog.accountPk, input.accountPk),
+      eq(modelCatalog.catalogPk, input.catalogPk),
+    ))
+    .returning({ catalogPk: modelCatalog.catalogPk });
+  return deleted.length > 0;
+}
+
+/**
+ * 一键清除所有不可用条目（目录维护动作）。
+ *
+ * 与 `removeCatalogEntry` 的差别是刻意的：那个要 accountPk 做防误删校验，
+ * 这个是管理面的全局清理，由调用方在确认框里把"会删哪些、删多少"说清楚。
+ *
+ * 只按 `status='unavailable'` 过滤 —— 来源（manual / discovered）不参与判断：
+ * 不可用就是不可用，人工登记的那条被标记成 unavailable 时也该被清掉。
+ * 返回实际删除条数，供调用方准确回显（而不是拿清理前的估算值）。
+ */
+export async function removeUnavailableCatalogEntries(db: Database): Promise<number> {
+  const deleted = await db
+    .delete(modelCatalog)
+    .where(eq(modelCatalog.status, 'unavailable'))
+    .returning({ catalogPk: modelCatalog.catalogPk });
+  return deleted.length;
 }
 
 /**

@@ -77,6 +77,14 @@ export interface DataPlaneOptions {
    */
   runtimePlugins?: RuntimePluginRegistry;
   /**
+   * 数据面说 OpenAI **Responses** 的插件 id（D-58）。
+   *
+   * 不传 = 一个都不桥接，行为与改动前完全一致。只对**显式点名**的插件
+   * 生效：说 Responses 的通道其 baseURL 未必带 `responses` 字样，
+   * 自动探测会误判，而误判把正常 chat 通道改坏的代价远大于多配一行。
+   */
+  responsesChannels?: ReadonlySet<string>;
+  /**
    * 在途计数（least_conn 的度量基础）；不传则每个 handler 各自新建。
    *
    * 生产入口必须与 Anthropic 侧共用同一个实例 —— 两条协议打的是同一批 Key。

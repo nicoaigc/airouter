@@ -65,7 +65,12 @@ import { createSseWriter } from './sse-writer';
 import { createStreamUsageTap } from './stream-usage';
 import { expandCandidates } from './candidate-expand';
 import { isTerminalFailure } from './stop-signal';
-import { isPluginLocalFailure, pluginFetchFor, type PluginBridgeDeps } from './plugin-bridge';
+import {
+  isPluginLocalFailure,
+  PLUGIN_DELIVERY_TIMEOUT_MS,
+  pluginFetchFor,
+  type PluginBridgeDeps,
+} from './plugin-bridge';
 import { runPreflight } from './preflight';
 import { traceIdFor } from './trace';
 
@@ -83,6 +88,11 @@ export interface AnthropicPlaneOptions {
    * 于是 `plugin:<id>` 账户的候选会明确报 `plugin_not_loaded`。
    */
   runtimePlugins?: RuntimePluginRegistry;
+  /**
+   * 数据面说 OpenAI **Responses** 的插件 id（D-58）。
+   * 不传 = 不桥接；语义与 `DataPlaneOptions.responsesChannels` 一致。
+   */
+  responsesChannels?: ReadonlySet<string>;
   /**
    * 在途计数（least_conn 的度量基础）；不传则各自新建。
    *
@@ -135,6 +145,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
   const pluginDeps: PluginBridgeDeps = {
     db,
     registry: opts.runtimePlugins ?? createRuntimePluginRegistry(),
+    ...(opts.responsesChannels ? { responsesChannels: opts.responsesChannels } : {}),
   };
   const quota = opts.quota ?? { windowSeconds: 0, maxRequests: 0 };
   const limiter = opts.limiter;
@@ -344,13 +355,20 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           /* 插件账户的 secret 在 fetch 闭包里；插件会覆盖 authorization 头 */
           secret: secretRow?.secret ?? '',
           body: upstreamBody as Record<string, unknown>,
-          ...(pluginFetch ? { fetchImpl: pluginFetch as never } : {}),
+          ...(pluginFetch
+            ? {
+                fetchImpl: pluginFetch as never,
+                /* 与 OpenAI 侧同口径：多步协议的插件 fetch 需要更长窗口 */
+                timeoutMs: PLUGIN_DELIVERY_TIMEOUT_MS,
+              }
+            : {}),
         }).finally(releaseInflight);
 
         if (!res.ok) {
           /* 插件本地失败不记熔断（见 plugin-bridge.ts），理由同 OpenAI 侧 */
           if (!isPluginLocalFailure(res.kind)) {
-            breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode));
+            breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode),
+              { kind: res.kind, ...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}) });
           }
           failures.push({
             keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
@@ -430,6 +448,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
         traceId: ctx.traceId, startedAt: ctx.startedAt, endedAt: now(), statusCode: 503,
         clientKeyPk: ctx.clientKeyPk, errorSource: 'all_failed',
         fallbackCount: failures.length,
+        failureCandidates: summarize(failures),
         shape: extractShape(ctx.body),
       });
       if (idemOutcome?.kind === 'proceed') idemOutcome.fail();
@@ -517,7 +536,8 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
           releaseInflight();
           /* 插件本地失败不记熔断（见 plugin-bridge.ts） */
           if (!isPluginLocalFailure(streamed.kind)) {
-            breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode));
+            breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode),
+              { kind: streamed.kind, ...(streamed.statusCode !== undefined ? { statusCode: streamed.statusCode } : {}) });
           }
           failures.push({
             keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
@@ -642,6 +662,7 @@ export function registerAnthropicRoutes(app: FastifyInstance, opts: AnthropicPla
         traceId: ctx.traceId, startedAt: ctx.startedAt, endedAt: now(), statusCode: 503,
         clientKeyPk: ctx.clientKeyPk, errorSource: 'all_failed',
         fallbackCount: failures.length,
+        failureCandidates: summarize(failures),
         shape: extractShape(ctx.body),
       });
       return reply2.code(503).send(errorBody(

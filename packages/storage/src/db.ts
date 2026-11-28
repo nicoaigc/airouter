@@ -29,6 +29,11 @@ export interface DatabaseHandle {
   close: () => Promise<void>;
   /** 仅供诊断，不含连接串中的密码。 */
   describe: () => string;
+  /**
+   * PGlite 独有：导出整个数据目录的 gzip 快照（原子写由调用方负责）。
+   * node-postgres 句柄没有此方法 —— 生产库备份走专门的 PG 工具链。
+   */
+  snapshot?: () => Promise<Uint8Array>;
 }
 
 /** 抹掉 DSN 里的密码，避免进日志（NFR-02）。 */
@@ -86,14 +91,26 @@ export function createPgDatabase(options: PgOptions): DatabaseHandle {
   };
 }
 
+/**
+ * PGlite 实例的最小构造签名。自愈流程先用它探测并恢复，再回到这里
+ * 建立正式句柄；注入进来是为了让测试与生产共用同一条装配路径。
+ */
+export type PgliteFactory = (dataDir: string, loadDataDir?: Blob) => PGlite;
+
 export interface PgliteOptions {
   /** 传 'memory://' 为纯内存；传目录路径则持久化。 */
   dataDir?: string;
+  /**
+   * 覆盖实例构造。生产不传（走 `new PGlite`）；
+   * `dev-fullstack` 的自愈路径用它复用恢复后的目录，不另起连接。
+   */
+  factory?: PgliteFactory;
 }
 
 /** 测试驱动：PGlite（内存 PG）。仅用于测试与离线环境。 */
 export function createPgliteDatabase(options: PgliteOptions = {}): DatabaseHandle {
-  const client = new PGlite(options.dataDir ?? 'memory://');
+  const make = options.factory ?? ((dir: string, load?: Blob) => new PGlite(dir, load ? { loadDataDir: load } : {}));
+  const client = make(options.dataDir ?? 'memory://');
   const db = drizzlePglite(client, { schema }) as unknown as Database;
 
   return {
@@ -109,7 +126,11 @@ export function createPgliteDatabase(options: PgliteOptions = {}): DatabaseHandl
     async close() {
       await client.close();
     },
-    describe: () => 'pglite (memory)',
+    describe: () => (options.dataDir ? `pglite (${options.dataDir})` : 'pglite (memory)'),
+    async snapshot() {
+      const file = await client.dumpDataDir();
+      return new Uint8Array(await file.arrayBuffer());
+    },
   };
 }
 
@@ -185,6 +206,8 @@ const TRUNCATE_ORDER = [
   'provider_types',
   'plugin_registry',
   'plugin_credentials',
+  'plugin_checkin_results',
+  'plugin_update_checks',
 ] as const;
 
 export async function truncateAllTables(db: Database): Promise<void> {

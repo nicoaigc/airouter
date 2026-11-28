@@ -106,8 +106,10 @@ export function checkUpstreamUrl(input: string): UrlCheck {
  */
 export function buildUpstreamUrl(baseUrl: string, path: '/v1/chat/completions' | '/v1/messages' | '/v1/models'): string {
   const base = baseUrl.replace(/\/+$/, '');
-  // 使用者常把 base_url 配成 https://api.x.com/v1，此时不能再拼 /v1
-  if (base.endsWith('/v1') && path.startsWith('/v1')) {
+  // 用户会把版本段填进 base_url：标准 OpenAI 是 /v1，火山 Coding Plan 是 /api/plan/v3，
+  // 火山 Agent Plan 的 Anthropic 端点是 /api/plan（无版本段，仍需补 /v1/messages）。
+  // 凡 base 以 /v\d+ 结尾，说明版本已就位，去掉 path 的 /v1，避免 /v3/v1 或 /v1/v1。
+  if (/\/v\d+$/.test(base) && path.startsWith('/v1')) {
     return base + path.slice(3);
   }
   return base + path;

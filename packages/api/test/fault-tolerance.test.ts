@@ -318,3 +318,47 @@ describe('C. 策略接入', () => {
     void cursor;
   });
 });
+
+describe('F. 熔断管理视图的可读性', () => {
+  const ADMIN = { host: '127.0.0.1:39000', 'x-airouter-local': '1' };
+
+  it('/circuits 显示供应商账户、真实模型与冻结原因', async () => {
+    const acc = await createSupplier(db, {
+      name: '火山测试账户',
+      providerType: 'openai_compatible',
+      openaiBaseUrl: 'https://ark.example.com/api/plan/v3',
+    });
+    const ka = await addKey(db, acc.accountPk, { secret: 'sk-volc-test-0001' });
+    const breaker = createCircuitBreaker();
+    await build({ breaker });
+
+    /** 402 在熔断分类里只是 bad_request，但管理面必须能说出"没积分" */
+    breaker.recordFailure(ka.keyPk, 'ark-code-latest', 'bad_request',
+      { kind: 'http_4xx', statusCode: 402 });
+
+    const res = await app!.inject({ method: 'GET', url: '/api/v1/admin/circuits', headers: ADMIN });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      total: number;
+      data: Array<{
+        accountName: string | null;
+        providerType: string | null;
+        model: string;
+        lastStatusCode: number | null;
+        lastErrorKind: string | null;
+        lastErrorClass: string;
+        frozenAt: string | null;
+      }>;
+    };
+    expect(body.total).toBe(1);
+    expect(body.data[0]).toMatchObject({
+      accountName: '火山测试账户',
+      providerType: 'openai_compatible',
+      model: 'ark-code-latest',
+      lastStatusCode: 402,
+      lastErrorKind: 'http_4xx',
+      lastErrorClass: 'bad_request',
+    });
+    expect(body.data[0]!.frozenAt).toBeTypeOf('string');
+  });
+});

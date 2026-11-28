@@ -25,6 +25,7 @@ import {
   listAccounts,
   listPluginCredentials,
   clearPluginCredential,
+  recordPluginCheckinResults,
   setAccountPluginProvider,
   setAccountPluginSlot,
   createAccount,
@@ -33,9 +34,12 @@ import {
 } from '@airouter/storage';
 import { pluginProviderType, runPluginAccountAction, type LoadedRuntimePlugin, type RuntimePluginRegistry } from '@airouter/plugins';
 import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
+import { recordCheckinTrace } from './plugin-activity-log';
 import { credentialStoreOf } from './plugin-bridge';
+import { classifyOutcome } from './plugin-checkin-routes';
 import { pluginSlotContext } from './plugin-slot-context';
 import { traceIdFor } from './trace';
+import { refreshCapable } from './plugin-refresh-capability';
 import type { PluginHotLoader } from './plugin-hot-load';
 
 const P = '/api/v1/admin';
@@ -60,7 +64,21 @@ export interface PluginAccountView {
   loggedIn: boolean;
   accountId: string | null;
   expired: boolean | null;
+  /** 库里有 refresh token（只是能力的一半，不能单凭它说"会自动续期"） */
+  autoRenewable: boolean;
+  /**
+   * 到期后**真的**能自动续期：有 refresh token，且该 provider 实现了 auth.refresh。
+   * 界面必须用这个字段区分「待续期」与「需重新登录」。
+   */
+  canAutoRefresh: boolean;
   keyCount: number;
+  /**
+   * 该账号的 provider 是否实现了签到钩子。
+   *
+   * 界面据此隐藏签到按钮 —— 给没有钩子的账号留一个点了必失败的按钮，
+   * 比没有按钮更糟：使用者会以为是登录过期或网关故障。
+   */
+  canCheckin: boolean;
 }
 
 function newSlot(): string {
@@ -177,13 +195,26 @@ export function registerPluginAccountRoutes(
     };
   }
 
-  /** 组装视图：账户与凭据按 (provider, slot) 对齐，不按数组下标 */
-  async function views(pluginId: string): Promise<PluginAccountView[]> {    const providerType = pluginProviderType(pluginId);
+  /**
+   * 组装视图：账户与凭据按 (provider, slot) 对齐，不按数组下标。
+   *
+   * 签到能力按 provider 判定，与自动签到候选名单（plugin-checkin-routes）
+   * 用同一处实例解析：同一个插件的不同 provider 可以各自实现或不实现
+   * checkin，整包一刀切会让不支持的账号也看到一个点了必报错的按钮。
+   * 续期能力同理，但走更严格的实例解析（见 refreshCapable）。
+   */
+  async function views(pluginId: string): Promise<PluginAccountView[]> {
+    const providerType = pluginProviderType(pluginId);
     const rows = (await listAccounts(db)).filter((a) => a.providerType === providerType);
     const creds = await listPluginCredentials(db, pluginId);
+    const entry = opts.runtimeRegistry?.get(pluginId);
     return rows.map((a) => {
       const slot = a.pluginSlot ?? DEFAULT_PLUGIN_SLOT;
       const c = creds.find((x) => x.provider === a.pluginProvider && x.slot === slot) ?? null;
+      /** 插件未加载或账号没绑 provider 时，能力只能是 false */
+      const instance = entry?.plugin && a.pluginProvider
+        ? entry.plugin.perProvider.get(a.pluginProvider) ?? entry.plugin.instance
+        : null;
       return {
         accountPk: a.accountPk,
         name: a.name,
@@ -193,7 +224,11 @@ export function registerPluginAccountRoutes(
         loggedIn: Boolean(c?.hasAccess),
         accountId: c?.accountId ?? null,
         expired: c?.expired ?? null,
+        autoRenewable: c?.autoRenewable ?? false,
+        canAutoRefresh: Boolean(c?.autoRenewable)
+          && refreshCapable(opts.runtimeRegistry, pluginId, a.pluginProvider),
         keyCount: a.keyCount,
+        canCheckin: typeof instance?.auth?.checkin === 'function',
       };
     });
   }
@@ -436,6 +471,50 @@ export function registerPluginAccountRoutes(
        * 也可能因为 threw 而没有 —— 用 `kind` 兜一层，让前端只需读一个字段。
        */
       const outcome = typeof r.data?.outcome === 'string' ? r.data.outcome : null;
+      const checkinClass = classifyOutcome(outcome, r.ok);
+      const credit = typeof r.data?.credit === 'number' ? r.data.credit : undefined;
+
+      /**
+       * 把这次结论存成当天快照：总览页只读它，不会为了"看签到没"去打上游。
+       * 落库失败只记日志 —— 签到本身已经成功，返回 5xx 会诱导使用者再点一次。
+       */
+      try {
+        await recordPluginCheckinResults(db, [{
+          pluginId,
+          accountPk: prepared.accountPk,
+          ok: r.ok,
+          outcome,
+          checkinClass,
+          ...(credit !== undefined ? { credit } : {}),
+          message: r.message,
+        }]);
+      } catch (err) {
+        req.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          '[plugins] failed to persist manual checkin result',
+        );
+      }
+
+      /**
+       * 手动签到同样写只增留痕，`plugin.checkin.manual:*` 与自动批量区分。
+       * 留痕目标用 accountPk 而非展示名：账号改名后历史仍指向同一条记录。
+       */
+      await recordCheckinTrace(db, {
+        pluginId,
+        accountName: prepared.accountPk,
+        checkinClass,
+        ok: r.ok,
+        ...(credit !== undefined ? { credit } : {}),
+      }, 'manual');
+      req.log.info({
+        pluginId,
+        accountPk: prepared.accountPk,
+        outcome,
+        class: checkinClass,
+        credit,
+        message: r.message,
+        latencyMs: r.latencyMs,
+      }, '[plugins] manual checkin finished');
 
       return {
         pluginId,

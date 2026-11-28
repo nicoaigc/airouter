@@ -1,0 +1,36 @@
+{
+  "id": "catpaw",
+  "version": "1.0.0",
+  "description": "本地安装的运行时插件（catpaw）",
+  "protocols": [
+    "openai_chat",
+    "anthropic_messages"
+  ],
+  "origin": {
+    "package": "@magpie-community/opencode-catpaw-auth",
+    "channel": "github",
+    "npmVersion": "1.0.0",
+    "installedAt": "2026-11-28T05:56:44.063Z"
+  },
+  "permissions": {
+    "readablePaths": [],
+    "allowedOutboundHosts": [
+      "ai.catpaw.meituan.com",
+      "catx.nocode.cn",
+      "credit.catpaw.meituan.com"
+    ],
+    "mayDecryptSecrets": false,
+    "mayReadSystemCredentials": false
+  },
+  "runtime": {
+    "kind": "esm",
+    "entry": "index.mjs",
+    "sha256": "04b57992b2ed02255cbba487624dbf00f5a2064342631297a82ccecea47e9905",
+    "providers": [
+      "catpaw"
+    ],
+    "loginHints": [],
+    "files": []
+  },
+  "originalFilename": "catpaw.mjs"
+}

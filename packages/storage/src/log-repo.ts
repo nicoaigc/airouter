@@ -9,9 +9,9 @@
  * 用来回答"这个请求长什么样"（多少条消息、有没有图片、用了哪些工具），
  * 而不回答"它说了什么"。排查 90% 的问题只需要前者。
  */
-import { and, desc, eq, gte, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, lt, or, sql } from 'drizzle-orm';
 import type { Database } from './db';
-import { requestLogs } from './schema';
+import { requestLogs, type FailureCandidateSummary } from './schema';
 import type { UsageMode } from '@airouter/core';
 
 /**
@@ -96,6 +96,26 @@ export function capShape(shape: RequestShape): RequestShape {
   return { ...shape, roles: shape.roles.slice(0, 64) };
 }
 
+/**
+ * 候选失败摘要的写入兜底。
+ *
+ * 调用方已经脱敏，但这里再截一次：日志表是长期留存的地方，
+ * 不能依赖"每个调用点都记得截断"。上限按候选数与实际池子留余量，
+ * 超过部分丢掉 —— 40 条以后再多的候选也帮不上排查。
+ */
+export function capFailureCandidates(
+  candidates: FailureCandidateSummary[],
+): FailureCandidateSummary[] {
+  return candidates.slice(0, 40).map((c) => ({
+    ...(c.key !== undefined ? { key: String(c.key).slice(0, 8) } : {}),
+    ...(c.account !== undefined ? { account: String(c.account).slice(0, 80) } : {}),
+    ...(c.model !== undefined ? { model: String(c.model).slice(0, 120) } : {}),
+    kind: String(c.kind).slice(0, 40),
+    ...(c.status !== undefined ? { status: Number(c.status) } : {}),
+    reason: String(c.reason ?? '').slice(0, 120),
+  }));
+}
+
 export interface LogInput {
   traceId: string;
   startedAt: Date;
@@ -122,6 +142,8 @@ export interface LogInput {
   usageMode: UsageMode;
   pluginId: string | null;
   shape: RequestShape | null;
+  /** 仅 all_failed：503 响应的候选失败摘要，写库前会再脱敏截断 */
+  failureCandidates?: FailureCandidateSummary[] | null;
 }
 
 /** 499 = 本项目自定义的「客户端提前断开」（`client_aborted`），非 HTTP 标准码。 */
@@ -193,6 +215,9 @@ export async function writeRequestLog(db: Database, input: LogInput): Promise<vo
       usageMode: input.usageMode,
       pluginId: input.pluginId,
       requestShape: input.shape ? capShape(input.shape) : null,
+      failureCandidates: input.failureCandidates
+        ? capFailureCandidates(input.failureCandidates)
+        : null,
     })
     .onConflictDoNothing({ target: requestLogs.traceId });
 }
@@ -202,9 +227,25 @@ export interface LogFilter {
   toUtc?: Date;
   statusCode?: number;
   errorSource?: string;
+  /** 投递到的账户，精确匹配（UUID） */
+  accountPk?: string;
+  /** 模型关键字：匹配别名或真实模型名，大小写不敏感的子串 */
+  model?: string;
   limit?: number;
   /** 跳过前 N 条（分页用）。不带时从第一条开始 */
   offset?: number;
+}
+
+/**
+ * LIKE 的通配符转义。
+ *
+ * 不加这层的话，用户搜 `50%` 会变成 `50%` 通配符，把一半日志都捞出来；
+ * 搜 `_` 同理。模型名里确实带这几种字符（`gpt-4o-mini` 的连字符没事，
+ * 但 `claude_3` 的下划线有），必须当字面量处理。
+ * PG 的 LIKE/ILIKE 默认转义符就是反斜杠，不必额外写 ESCAPE 子句。
+ */
+function escapeLike(v: string): string {
+  return v.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 /** 把筛选条件编译成 SQL 片段，读列表与计数**必须共用同一份** */
@@ -214,6 +255,15 @@ function logConditions(filter: LogFilter) {
   if (filter.toUtc) conditions.push(lt(requestLogs.startedAt, filter.toUtc));
   if (filter.statusCode !== undefined) conditions.push(eq(requestLogs.statusCode, filter.statusCode));
   if (filter.errorSource) conditions.push(eq(requestLogs.errorSource, filter.errorSource));
+  if (filter.accountPk) conditions.push(eq(requestLogs.accountPk, filter.accountPk));
+  if (filter.model) {
+    const pattern = `%${escapeLike(filter.model)}%`;
+    /*
+     * 别名或真实模型任一命中即可。降级时两者会分离（请求 A 实际打 B），
+     * 只查其中一列会让"我上次用的那个模型"在日志里查不到。
+     */
+    conditions.push(or(ilike(requestLogs.model, pattern), ilike(requestLogs.realModel, pattern))!);
+  }
   return conditions;
 }
 
@@ -404,4 +454,103 @@ export async function readSuccessTimeline(
     const d = s + f;
     return { minute: r.minute, success: s, failed: f, successRate: d > 0 ? s / d : null };
   });
+}
+
+/**
+ * 按**模型别名**聚合 token 消耗（D-67）。
+ *
+ * ── 为什么走明细表而不是分钟聚合表 ──
+ * 聚合表有 `model`，但那是**真实模型名**，且失败请求根本不进聚合表
+ * （`account_pk` / `key_pk` 是 NOT NULL，`all_failed` 时没有单一账户可归属）。
+ * 而"这个别名花了多少"必须包含失败的尝试 —— 否则路由配错导致的
+ * 反复失败会显示成零消耗，看起来像"没在用"。
+ *
+ * `model` 为 null 的行（D-54 之前的历史数据）归到 `(unknown)` 而不是丢弃：
+ * 丢掉会让各行之和小于总量，而人对着两处数字对不上无从判断谁错了。
+ */
+export async function aggregateByAlias(
+  db: Database,
+  opts: { fromUtc: Date; toUtc: Date },
+): Promise<Array<{
+  alias: string;
+  requests: number;
+  success: number;
+  failed: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+}>> {
+  const rows = await db
+    .select({
+      alias: sql<string>`coalesce(${requestLogs.model}, '(unknown)')`,
+      requests: sql<number>`count(*)::int`,
+      success: sql<number>`count(*) filter (where ${requestLogs.isSuccess} is true)::int`,
+      failed: sql<number>`count(*) filter (where ${requestLogs.isSuccess} is false)::int`,
+      inputTokens: sql<number>`coalesce(sum(${requestLogs.inputTokens}), 0)::bigint`,
+      outputTokens: sql<number>`coalesce(sum(${requestLogs.outputTokens}), 0)::bigint`,
+      cachedTokens: sql<number>`coalesce(sum(${requestLogs.cachedTokens}), 0)::bigint`,
+    })
+    .from(requestLogs)
+    .where(and(
+      gte(requestLogs.startedAt, opts.fromUtc),
+      lt(requestLogs.startedAt, opts.toUtc),
+    ))
+    .groupBy(sql`coalesce(${requestLogs.model}, '(unknown)')`)
+    /** 按总 token 降序：消耗最多的排最前，这才是看这张表的目的 */
+    .orderBy(sql`(coalesce(sum(${requestLogs.inputTokens}), 0) + coalesce(sum(${requestLogs.outputTokens}), 0)) desc`);
+
+  return rows.map((r) => ({
+    alias: String(r.alias),
+    requests: Number(r.requests),
+    success: Number(r.success),
+    failed: Number(r.failed),
+    inputTokens: Number(r.inputTokens),
+    outputTokens: Number(r.outputTokens),
+    cachedTokens: Number(r.cachedTokens),
+  }));
+}
+
+/**
+ * 按**客户端 Key** 聚合 token 消耗（D-67）。
+ *
+ * `clientKeyPk` 为 null 的行归到 `(未归属)`：`all_failed` 时请求还没
+ * 落到具体 Key 上就失败了，或者历史数据没有这一列。
+ * 与别名聚合同理，丢掉会让总数对不上。
+ */
+export async function aggregateByClientKey(
+  db: Database,
+  opts: { fromUtc: Date; toUtc: Date },
+): Promise<Array<{
+  clientKeyPk: string | null;
+  requests: number;
+  success: number;
+  failed: number;
+  inputTokens: number;
+  outputTokens: number;
+}>> {
+  const rows = await db
+    .select({
+      clientKeyPk: requestLogs.clientKeyPk,
+      requests: sql<number>`count(*)::int`,
+      success: sql<number>`count(*) filter (where ${requestLogs.isSuccess} is true)::int`,
+      failed: sql<number>`count(*) filter (where ${requestLogs.isSuccess} is false)::int`,
+      inputTokens: sql<number>`coalesce(sum(${requestLogs.inputTokens}), 0)::bigint`,
+      outputTokens: sql<number>`coalesce(sum(${requestLogs.outputTokens}), 0)::bigint`,
+    })
+    .from(requestLogs)
+    .where(and(
+      gte(requestLogs.startedAt, opts.fromUtc),
+      lt(requestLogs.startedAt, opts.toUtc),
+    ))
+    .groupBy(requestLogs.clientKeyPk)
+    .orderBy(sql`(coalesce(sum(${requestLogs.inputTokens}), 0) + coalesce(sum(${requestLogs.outputTokens}), 0)) desc`);
+
+  return rows.map((r) => ({
+    clientKeyPk: r.clientKeyPk,
+    requests: Number(r.requests),
+    success: Number(r.success),
+    failed: Number(r.failed),
+    inputTokens: Number(r.inputTokens),
+    outputTokens: Number(r.outputTokens),
+  }));
 }

@@ -14,7 +14,7 @@ import {
   readRetentionStatus,
   countRequestLogsFiltered,
   listRequestLogs,
-  listOperationTraces,
+  listOperationTracesPaged,
   countByErrorSource,
   countByStatus,
   loadRateLimitStrategies,
@@ -22,6 +22,8 @@ import {
   findDuplicateForwarding,
   readSuccessRate,
   readSuccessTimeline,
+  aggregateByAlias,
+  aggregateByClientKey,
   DEFAULT_RETENTION_DAYS,
   MAX_RETENTION_DAYS,
   type CleanupOptions,
@@ -61,6 +63,7 @@ export function registerObservabilityRoutes(
   app.get<{
     Querystring: {
       from?: string; to?: string; status?: string; errorSource?: string;
+      accountPk?: string; model?: string;
       limit?: string; offset?: string;
     };
   }>(`${P}/logs`, async (req, reply) => {
@@ -76,6 +79,22 @@ export function registerObservabilityRoutes(
     const status = req.query.status === undefined ? undefined : Number(req.query.status);
     if (req.query.status !== undefined && (!Number.isInteger(status) || status! < 100 || status! > 599)) {
       return reply.code(400).send(errorBody(ERROR_CODES.INVALID_REQUEST, 'invalid `status`', traceIdFor(req)));
+    }
+
+    /**
+     * 供应商按 accountPk 精确匹配而不是按显示名：日志里的 `account_name`
+     * 是写入时的快照，账户后来改名会让"按当前名字筛"漏掉历史记录。
+     * 下拉展示名字、提交 UUID，正好对上这个口径。
+     */
+    const accountPk = req.query.accountPk;
+    if (accountPk && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(accountPk)) {
+      return reply.code(400).send(errorBody(ERROR_CODES.INVALID_REQUEST, 'invalid `accountPk`', traceIdFor(req)));
+    }
+
+    /** 上限挡住超长 LIKE pattern —— 它不是搜索词，是一条会扫全表的正则式 */
+    const model = req.query.model?.trim();
+    if (model && model.length > 200) {
+      return reply.code(400).send(errorBody(ERROR_CODES.INVALID_REQUEST, '`model` must be at most 200 chars', traceIdFor(req)));
     }
 
     const limit = req.query.limit === undefined ? 200 : Number(req.query.limit);
@@ -100,6 +119,8 @@ export function registerObservabilityRoutes(
       ...(to ? { toUtc: to } : {}),
       ...(status !== undefined ? { statusCode: status } : {}),
       ...(req.query.errorSource ? { errorSource: req.query.errorSource } : {}),
+      ...(accountPk ? { accountPk } : {}),
+      ...(model ? { model } : {}),
     };
 
     /**
@@ -198,6 +219,19 @@ export function registerObservabilityRoutes(
         // 成功率在没有请求时是 null 而不是 0：0% 会被看成"全挂了"
         successRate: rate.successRate,
         byUsageMode: byMode.filter((m) => m.requests > 0),
+        /**
+         * 按别名 / 按 Key 的消耗（D-67）。
+         *
+         * 两者都从**明细表**算，与 `byUsageMode`（聚合表）不是一个来源 ——
+         * 所以它们包含失败请求，而 `byUsageMode` 不包含。这个差异是刻意的：
+         * 「这个别名花了多少」必须算上失败尝试，否则路由配错导致的反复失败
+         * 会显示成零消耗，看起来像"这个别名没人用"。
+         *
+         * 放在同一个响应里而不是两个端点：看板一次刷新要同时用到
+         * KPI、分项、按别名、按 Key 四块，多两次往返只会让首屏更慢。
+         */
+        byAlias: await aggregateByAlias(db, { fromUtc: from, toUtc: to }),
+        byClientKey: await aggregateByClientKey(db, { fromUtc: from, toUtc: to }),
       };
     }
   );
@@ -496,17 +530,42 @@ export function registerObservabilityRoutes(
    * 上限 200 与仓储默认值一致：留痕是排查用的短列表，不是分析数据源，
    * 不提供"翻到第 500 页"的能力，也不接受任意放大。
    */
-  app.get<{ Querystring: { limit?: string } }>(`${P}/operation-traces`, async (req, reply) => {
-    const raw = req.query.limit;
-    const limit = raw === undefined ? 200 : Number(raw);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
-      return reply.code(400).send(errorBody(
-        ERROR_CODES.INVALID_REQUEST,
-        '`limit` must be an integer in 1..200',
-        traceIdFor(req)
-      ));
-    }
-    // 与其它列表端点保持一致的 { data } 包装
-    return { data: await listOperationTraces(db, limit) };
-  });
+  app.get<{ Querystring: { limit?: string; offset?: string } }>(
+    `${P}/operation-traces`,
+    async (req, reply) => {
+      const rawLimit = req.query.limit;
+      const rawOffset = req.query.offset;
+      const limit = rawLimit === undefined ? 200 : Number(rawLimit);
+      const offset = rawOffset === undefined ? 0 : Number(rawOffset);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST,
+          '`limit` must be an integer in 1..200',
+          traceIdFor(req)
+        ));
+      }
+      if (!Number.isInteger(offset) || offset < 0) {
+        return reply.code(400).send(errorBody(
+          ERROR_CODES.INVALID_REQUEST,
+          '`offset` must be a non-negative integer',
+          traceIdFor(req)
+        ));
+      }
+      /**
+       * 分页信封（D-67）。`total` 是**全量条数**而不是本页条数 ——
+       * 少了它前端只能靠"本页是否满"猜还有没有下一页，
+       * 而最后一页恰好满时就会多出一个空页。
+       */
+      const { rows, total } = await listOperationTracesPaged(db, { limit, offset });
+      return {
+        data: rows,
+        meta: {
+          total,
+          limit,
+          offset,
+          hasMore: offset + rows.length < total,
+        },
+      };
+    },
+  );
 }

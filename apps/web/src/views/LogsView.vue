@@ -9,9 +9,10 @@
  * 这一点必须在使用者面前说清楚，否则他会以为"日志功能不完整"。
  * 页面顶部那句提示就是干这个用的。
  */
-import { onMounted, ref, computed } from 'vue';
-import { api, ApiError, type RequestLogRow } from '../api/client';
+import { onMounted, onBeforeUnmount, ref, computed, watch } from 'vue';
+import { api, ApiError, type RequestLogRow, type AccountRow } from '../api/client';
 import AppButton from '../components/AppButton.vue';
+import AppSelect from '../components/AppSelect.vue';
 import DataTable, { type Column } from '../components/DataTable.vue';
 
 const rows = ref<RequestLogRow[]>([]);
@@ -20,6 +21,41 @@ const error = ref<string | null>(null);
 
 const filterStatus = ref('');
 const filterError = ref('');
+/** 供应商筛选用账户 UUID：日志里的显示名是写入快照，账户改名后按名字筛会漏历史 */
+const filterAccount = ref('');
+/** 模型关键字：匹配别名或真实模型，交给后端做大小写不敏感的模糊查询 */
+const filterModel = ref('');
+const suppliers = ref<AccountRow[]>([]);
+
+/**
+ * 供应商下拉。用名字展示、UUID 提交 —— 使用者认得名字，
+ * 而日志里的 account_name 是历史快照，拿它当筛选键会在账户改名后失效。
+ */
+const accountOptions = computed(() => [
+  { value: '', label: '全部供应商' },
+  ...suppliers.value.map((s) => ({ value: s.accountPk, label: s.name })),
+]);
+
+/**
+ * 筛选项提成常量而不是散在模板里的 `<option>`：
+ * 非原生下拉需要 `{ value, label }` 结构，而模板里的 option 是
+ * 子节点形式 —— 两者无法共用。放这里还有一个好处：
+ * 将来加状态码只需改一处，不会漏掉某个视图。
+ */
+const STATUS_OPTIONS = [
+  { value: '', label: '全部' },
+  ...[200, 400, 401, 404, 429, 499, 502, 503].map((n) => ({ value: String(n), label: String(n) })),
+];
+
+const ERROR_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: 'all_failed', label: 'all_failed' },
+  { value: 'model_not_found', label: 'model_not_found' },
+  { value: 'no_candidate', label: 'no_candidate' },
+  { value: 'bad_request', label: 'bad_request' },
+  { value: 'client_aborted', label: 'client_aborted' },
+  { value: 'upstream_error', label: 'upstream_error' },
+];
 const detail = ref<RequestLogRow | null>(null);
 
 /**
@@ -65,6 +101,8 @@ async function load(): Promise<void> {
     const res = await api.listLogs({
       ...(filterStatus.value ? { status: filterStatus.value } : {}),
       ...(filterError.value ? { errorSource: filterError.value } : {}),
+      ...(filterAccount.value ? { accountPk: filterAccount.value } : {}),
+      ...(filterModel.value.trim() ? { model: filterModel.value.trim() } : {}),
       limit: PAGE_SIZE,
       offset: (page.value - 1) * PAGE_SIZE,
     });
@@ -83,9 +121,38 @@ async function load(): Promise<void> {
  * 不重置页码会得到一个空列表：比如先翻到第 5 页，再筛一个只有 3 条结果的
  * 状态码 —— offset 仍是 200，服务器诚实地返回空数组，界面看起来像"没有记录"。
  */
+let lastModelQuery = '';
 function reload(): void {
   page.value = 1;
+  lastModelQuery = filterModel.value.trim();
   void load();
+}
+
+/**
+ * 模型关键字防抖。每敲一个字符就打一次 /logs，输入 12 个字符就是 12 次全表
+ * 计数查询 —— 这个端点带 count(*)，比普通列表重。300ms 足够跟上打字节奏，
+ * 又不会把数据库当输入法用。
+ */
+let modelTimer: ReturnType<typeof setTimeout> | undefined;
+watch(filterModel, () => {
+  page.value = 1;
+  const q = filterModel.value.trim();
+  // 清除筛选时 clearFilters 已经带着空关键字请求过，别再重复打一次
+  if (q === lastModelQuery) return;
+  if (modelTimer) clearTimeout(modelTimer);
+  modelTimer = setTimeout(() => reload(), 300);
+});
+onBeforeUnmount(() => {
+  if (modelTimer) clearTimeout(modelTimer);
+});
+
+/** 供应商列表只用于筛选下拉；取不到时日志照常显示，下拉退化成只有"全部" */
+async function loadSuppliers(): Promise<void> {
+  try {
+    suppliers.value = await api.listSuppliers();
+  } catch {
+    suppliers.value = [];
+  }
 }
 
 function goPage(next: number): void {
@@ -95,7 +162,10 @@ function goPage(next: number): void {
   void load();
 }
 
-onMounted(load);
+onMounted(() => {
+  void load();
+  void loadSuppliers();
+});
 
 function fmtTime(iso: string): string {
   // 库里全是 UTC（NFR-07），展示层按时区渲染 —— 这里是唯一做转换的地方
@@ -118,7 +188,9 @@ function shapeOf(r: RequestLogRow): Record<string, unknown> {
   return (r.requestShape ?? {}) as Record<string, unknown>;
 }
 
-const hasFilters = computed(() => Boolean(filterStatus.value || filterError.value));
+const hasFilters = computed(() => Boolean(
+  filterStatus.value || filterError.value || filterAccount.value || filterModel.value.trim(),
+));
 
 /** 状态码配色：区分"正常 / 客户端错 / 服务端错"，比统一灰色有用得多 */
 function statusClass(code: number | null): string {
@@ -131,6 +203,9 @@ function statusClass(code: number | null): string {
 function clearFilters(): void {
   filterStatus.value = '';
   filterError.value = '';
+  filterAccount.value = '';
+  filterModel.value = '';
+  if (modelTimer) clearTimeout(modelTimer);
   reload();
 }
 </script>
@@ -150,31 +225,48 @@ function clearFilters(): void {
 
     <div class="filters">
       <label class="filter">
+        <span class="filter__label">供应商</span>
+        <AppSelect
+          v-model="filterAccount"
+          size="sm"
+          aria-label="按供应商筛选"
+          :options="accountOptions"
+          @update:model-value="reload"
+        />
+      </label>
+
+      <label class="filter">
+        <span class="filter__label">模型</span>
+        <input
+          v-model="filterModel"
+          class="input input--sm filter__search"
+          type="search"
+          placeholder="模型 ID（模糊）…"
+          aria-label="按模型 ID 模糊筛选"
+          @keyup.enter="reload"
+        />
+      </label>
+
+      <label class="filter">
         <span class="filter__label">状态码</span>
-        <select v-model="filterStatus" class="input input--sm" @change="reload">
-          <option value="">全部</option>
-          <option value="200">200</option>
-          <option value="400">400</option>
-          <option value="401">401</option>
-          <option value="404">404</option>
-          <option value="429">429</option>
-          <option value="499">499</option>
-          <option value="502">502</option>
-          <option value="503">503</option>
-        </select>
+        <AppSelect
+          v-model="filterStatus"
+          size="sm"
+          aria-label="按状态码筛选"
+          :options="STATUS_OPTIONS"
+          @update:model-value="reload"
+        />
       </label>
 
       <label class="filter">
         <span class="filter__label">错误来源</span>
-        <select v-model="filterError" class="input input--sm" @change="reload">
-          <option value="">全部</option>
-          <option value="all_failed">all_failed</option>
-          <option value="model_not_found">model_not_found</option>
-          <option value="no_candidate">no_candidate</option>
-          <option value="bad_request">bad_request</option>
-          <option value="client_aborted">client_aborted</option>
-          <option value="upstream_error">upstream_error</option>
-        </select>
+        <AppSelect
+          v-model="filterError"
+          size="sm"
+          aria-label="按错误来源筛选"
+          :options="ERROR_OPTIONS"
+          @update:model-value="reload"
+        />
       </label>
 
       <AppButton v-if="hasFilters" variant="subtle" @click="clearFilters">清除筛选</AppButton>
@@ -195,8 +287,10 @@ function clearFilters(): void {
       row-key="traceId"
       :loading="loading"
       :error="error"
-      empty-text="还没有请求"
-      empty-hint="用客户端的 Key 发一次请求，这里就会出现记录。"
+      :empty-text="hasFilters ? '没有匹配的请求' : '还没有请求'"
+      :empty-hint="hasFilters
+        ? '试试放宽筛选条件，或点「清除筛选」。'
+        : '用客户端的 Key 发一次请求，这里就会出现记录。'"
       @retry="load"
     >
       <template #startedAt="{ row }">
@@ -329,6 +423,20 @@ function clearFilters(): void {
             <dt>缓存命中</dt><dd class="mono">{{ detail.cachedTokens }}</dd>
           </dl>
 
+          <template v-if="detail.failureCandidates?.length">
+            <h3 class="drawer__section">候选失败摘要</h3>
+            <p class="hint">全部候选都没能交付首块内容。这里是每个候选的失败原因，已脱敏。</p>
+            <dl class="kv">
+              <template v-for="(c, i) in detail.failureCandidates" :key="i">
+                <dt>#{{ i + 1 }}</dt>
+                <dd class="mono">
+                  {{ c.account ?? '—' }} / {{ c.model ?? '—' }} / {{ c.kind }}<template v-if="c.status"> / {{ c.status }}</template>
+                  <br><span class="muted">{{ c.reason }}</span>
+                </dd>
+              </template>
+            </dl>
+          </template>
+
           <h3 class="drawer__section">请求画像</h3>
           <p class="hint">
             只记结构与体积，不记内容。想复现问题需要在客户端重发一次。
@@ -363,25 +471,17 @@ function clearFilters(): void {
 
 .filters {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: var(--s-4);
   margin-bottom: var(--s-5);
 }
 .filter { display: flex; flex-direction: column; gap: var(--s-2); }
 .filter__label { font-size: var(--t-2xs); color: var(--fg-4); letter-spacing: 0.06em; }
+/* 模型名长短不一，固定宽度给常用的前缀留够空间，又不至于挤掉状态码 */
+.filter__search { width: 180px; }
+.filters :deep(.sel) { width: 150px; }
 
-.input {
-  height: 32px;
-  padding: 0 var(--s-4);
-  border-radius: var(--r-md);
-  border: 1px solid var(--border-light);
-  background: var(--elevated);
-  color: var(--fg);
-  font-family: inherit;
-  font-size: var(--t-sm);
-}
-.input--sm { height: 30px; font-size: var(--t-sm); }
-.input:focus-visible { outline: 2px solid var(--neon); outline-offset: -1px; }
 
 .filters__count { margin-left: auto; font-size: var(--t-sm); color: var(--fg-4); }
 

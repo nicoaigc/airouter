@@ -208,6 +208,32 @@ describe('C. 快过期：先续期再投递', () => {
     }
   });
 
+  it('续期抛错且已过期 → reason 带上真实错误，且不超过落库上限', async () => {
+    /**
+     * 过去这里写 `.catch(() => undefined)`，插件抛的错被整个吞掉，
+     * 日志只剩"log in again"。根因是一次性 token 作废还是网络不通，
+     * 事后完全查不出来。cause 必须进 reason —— 它随 failureCandidates 落库。
+     */
+    const r = await preparePluginDispatch({
+      store: store({
+        accessToken: 'expired', refreshToken: 'rt',
+        expiresAt: Date.now() - 1000, accountId: null, meta: null,
+      }),
+      plugin: pluginWithLoader({
+        refresh: async () => { throw new Error('STS5.1806 refresh token has been used'); },
+      }),
+      ...baseInput,
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.kind).toBe('refresh_failed');
+      expect(r.reason).toContain('STS5.1806');
+      expect(r.reason).toContain('log in again');
+      /* capFailureCandidates 截到 120：真实原因不能被自己的前缀切掉 */
+      expect(r.reason.length).toBeLessThanOrEqual(120);
+    }
+  });
+
   /**
    * ── D-50：`expiresAt: 0` 不能被当成"1970 年就过期了" ──
    *

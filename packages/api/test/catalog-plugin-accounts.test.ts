@@ -116,6 +116,104 @@ describe('A. modelsFromPlugin（纯函数，不碰库也不碰网络）', () => 
   });
 });
 
+/**
+ * D-69：实时能力优先。插件的 `models(provider, { auth })` 把静态表作为
+ * `provider.models` 传入，在它之上增补；没凭据 / 钩子抛错都回退静态表。
+ */
+describe('A2. modelsFromPlugin 实时优先（D-69）', () => {
+  const staticInst = fakeInstance({ p: ['static-a', 'static-b'] });
+
+  it('有凭据且插件返回实时清单 → 用实时清单', async () => {
+    const inst = {
+      ...staticInst,
+      models: (provider: { models: Record<string, unknown> }, { auth }: { auth?: unknown }) => {
+        expect(Object.keys(provider.models)).toEqual(['static-a', 'static-b']);
+        expect(auth).toEqual({ type: 'oauth', access: 'tok' });
+        return { ...provider.models, 'live-new': { name: 'live-new' } };
+      },
+    };
+    const ids = await modelsFromPlugin(
+      { instanceFor: () => inst, authFor: () => ({ type: 'oauth', access: 'tok' }) },
+      'p',
+    );
+    expect(ids).toEqual(['live-new', 'static-a', 'static-b']);
+  });
+
+  it('models 嵌在 provider 子对象（真实 magpie 形状）→ 同样能读到实时清单', async () => {
+    const inst = {
+      config: staticInst.config,
+      provider: {
+        models: (provider: { models: Record<string, unknown> }) => ({
+          ...provider.models,
+          'nested-live': { name: 'nested-live' },
+        }),
+      },
+    };
+    const ids = await modelsFromPlugin(
+      { instanceFor: () => inst, authFor: () => ({ type: 'oauth', access: 'tok' }) },
+      'p',
+    );
+    expect(ids).toEqual(['nested-live', 'static-a', 'static-b']);
+  });
+
+  it('没有凭据 → 不外呼，用静态表', async () => {
+    let called = false;
+    const inst = {
+      ...staticInst,
+      models: () => { called = true; return { 'live-new': {} }; },
+    };
+    const ids = await modelsFromPlugin(
+      { instanceFor: () => inst, authFor: () => null },
+      'p',
+    );
+    expect(called).toBe(false);
+    expect(ids).toEqual(['static-a', 'static-b']);
+  });
+
+  it('没有 authFor 端口 → 不外呼，用静态表', async () => {
+    let called = false;
+    const inst = {
+      ...staticInst,
+      models: () => { called = true; return { 'live-new': {} }; },
+    };
+    expect(await modelsFromPlugin({ instanceFor: () => inst }, 'p'))
+      .toEqual(['static-a', 'static-b']);
+    expect(called).toBe(false);
+  });
+
+  it('插件 models() 抛错 → 回退静态表，不清空目录', async () => {
+    const inst = {
+      ...staticInst,
+      models: () => { throw new Error('upstream down'); },
+    };
+    expect(await modelsFromPlugin(
+      { instanceFor: () => inst, authFor: () => ({ type: 'oauth', access: 'tok' }) },
+      'p',
+    )).toEqual(['static-a', 'static-b']);
+  });
+
+  it('插件 models() 返回 null → 回退静态表', async () => {
+    const inst = { ...staticInst, models: () => null };
+    expect(await modelsFromPlugin(
+      { instanceFor: () => inst, authFor: () => ({ type: 'oauth', access: 'tok' }) },
+      'p',
+    )).toEqual(['static-a', 'static-b']);
+  });
+
+  it('authFor 抛错 → 当作未登录，不外呼', async () => {
+    let called = false;
+    const inst = {
+      ...staticInst,
+      models: () => { called = true; return { 'live-new': {} }; },
+    };
+    expect(await modelsFromPlugin(
+      { instanceFor: () => inst, authFor: () => { throw new Error('db gone'); } },
+      'p',
+    )).toEqual(['static-a', 'static-b']);
+    expect(called).toBe(false);
+  });
+});
+
 /** 建一个插件账户：providerType=plugin:<id>、绑定 provider、占位 base_url */
 async function pluginAccount(
   provider = 'demo',

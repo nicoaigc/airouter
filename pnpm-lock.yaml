@@ -81,6 +81,9 @@ importers:
       '@airouter/admin':
         specifier: workspace:*
         version: link:../admin
+      '@airouter/catalog':
+        specifier: workspace:*
+        version: link:../catalog
       '@airouter/contracts':
         specifier: workspace:*
         version: link:../contracts
@@ -90,6 +93,9 @@ importers:
       '@airouter/plugins':
         specifier: workspace:*
         version: link:../plugins
+      '@airouter/protocols':
+        specifier: workspace:*
+        version: link:../protocols
       '@airouter/storage':
         specifier: workspace:*
         version: link:../storage

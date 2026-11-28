@@ -57,13 +57,16 @@ export interface StreamOpenFailure {
 export type StreamOpenResult = StreamOpenSuccess | StreamOpenFailure;
 
 /**
- * 默认首 chunk 超时 20 秒。
+ * 默认首 chunk 超时 5 分钟。
  *
- * 为什么不是 30s（非流式默认）：流式请求的使用者期待"马上开始看到字"，
- * 20 秒还没吐第一个字，多半是上游排队或模型在长思考 —— 此时切到备用候选
- * 比继续等更符合使用者的实际诉求。这个数值是估算，需按真实上游校准。
+ * 2026-11-24 调整，理由：单候选别名（ai/glm-5.3-flash 仅 1 个绑定）没有冗余，
+ * 阈值过紧会把唯一通路冻死。历史成功请求首块 p99 为 13.5 秒、最大 79 秒，
+ * 5 分钟能完全覆盖慢上游抖动，避免误杀。
+ *
+ * 代价：上游真挂时，单候选要等满 5 分钟才判失败并返回 503。
+ * 根治仍是增加绑定冗余，而不是继续放大阈值。
  */
-const DEFAULT_FIRST_CHUNK_TIMEOUT_MS = 20_000;
+const DEFAULT_FIRST_CHUNK_TIMEOUT_MS = 300_000;
 
 /** 逐行解析 SSE，产出 data 字段的值 */
 async function* parseStream(

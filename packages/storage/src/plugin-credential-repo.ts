@@ -53,8 +53,25 @@ export interface PluginCredentialSummary {
   hasAccess: boolean;
   hasRefresh: boolean;
   expiresAt: string | null;
-  /** 已过期 / 未过期。`null` 表示没有过期信息，谈不上"是否过期" */
+  /**
+   * 已过期 / 未过期。`null` 表示没有过期信息，谈不上"是否过期"。
+   *
+   * ⚠️ 这是**静态时间点判定**，不代表"能不能用"：有 refresh token 的凭据
+   * 到期后会在下次请求时自动续期（投递前 60s / 插件内 30min），界面须配合
+   * `autoRenewable` 区分「过期但会自愈」与「过期且必须重登」。
+   */
   expired: boolean | null;
+  /**
+   * 该凭据是否具备自愈能力：有 refresh token，下次投递会自动续期。
+   *
+   * ── 为什么单独给这个字段 ──
+   * `expired=true` 本身是个**误导性**的信号：codearts 这类短命 token
+   * 到期后只要 refresh token 还在，下一次请求会被宿主/插件静默续上，
+   * 使用者什么都没做。若界面据此显示「已过期，请重新登录」，人就会去
+   * 重复登录 —— 而华为云的 refresh token 是一次性的，重复登录反而把
+   * 自己挤下线。存量 IDE 登录没有 refresh token，才是真的要重新登录。
+   */
+  autoRenewable: boolean;
   accountId: string | null;
   updatedAt: string;
 }
@@ -281,6 +298,8 @@ function toSummary(r: typeof pluginCredentials.$inferSelect): PluginCredentialSu
      * 而真实原因是 token 早就失效了但插件没告诉我们时间。
      */
     expired: expiresAt === null ? null : expiresAt <= Date.now(),
+    /** 有 refresh token = 到期会自动续；这是与 `expired` 正交的能力判定 */
+    autoRenewable: Boolean(r.refreshToken),
     accountId: r.accountId,
     updatedAt: r.updatedAt.toISOString(),
   };

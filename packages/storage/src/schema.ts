@@ -4,11 +4,24 @@
  */
 import {
   bigint, boolean, doublePrecision, index, integer, jsonb,
-  pgTable, text, timestamp, uniqueIndex, uuid,
+  pgTable, primaryKey, text, timestamp, uniqueIndex, uuid,
 } from 'drizzle-orm/pg-core';
 
 // schema.ts 会被 drizzle-kit 单独打包，故不引入任何 workspace 运行时/类型依赖。
 type UsageMode = 'native' | 'estimated' | 'unknown';
+
+/**
+ * 账户级熔断配置。与 core 的 CircuitPolicyConfig 字段保持一致，但不 import ——
+ * schema.ts 会被 drizzle-kit 单独打包，引入 workspace 类型会破坏那条边界。
+ * contracts 层的 zod 会再做一次独立校验，两处结构靠测试对齐。
+ */
+type CircuitPolicyConfig = {
+  enabled: boolean;
+  transientFreezeSeconds: number;
+  failureThreshold: number;
+  escalationFreezeSeconds: number;
+  successThreshold: number;
+};
 
 const utc = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
 
@@ -45,6 +58,12 @@ export const accounts = pgTable('accounts', {
    */
   pluginSlot: text('plugin_slot'),
   status: text('status').notNull().default('active'),
+  /**
+   * 账户级熔断策略。null = 用全局默认策略；不配的账户行为完全不变。
+   * 用 jsonb 而不是五列标量：这是一组"一起读写"的参数，拆列会让
+   * PATCH 的"不改 vs 清空"语义很难表达，也徒增迁移次数。
+   */
+  circuitPolicy: jsonb('circuit_policy').$type<CircuitPolicyConfig>(),
 });
 
 export const accountApiKeys = pgTable('account_api_keys', {
@@ -76,6 +95,24 @@ export const clientApiKeys = pgTable('client_api_keys', {
   name: text('name').notNull(),
   // 评审 RV-20：哈希必须唯一，否则同一明文可登记成多条，用量归属会产生歧义。
   secretHash: text('secret_hash').notNull(),
+  /**
+   * 明文（D-61）。**保留 `secret_hash` 并继续用它做鉴权**，这一列只为展示。
+   *
+   * ── 为什么改回存明文 ──
+   * 原设计是"明文只在创建时返回一次"，理由是单人本机应用最怕的
+   * "密钥被别的进程读走"在本地并不成立 —— 能读这个库的进程，
+   * 同样能读 `.env` 里的上游 Key，而后者一直就是明文（D-17 已裁定）。
+   * 实际代价却是每换一个客户端（Claude Code / Cursor / 脚本）就得
+   * 重新创建 Key 并把旧的作废，而使用者只是想"再看一眼"。
+   *
+   * ── 为什么不干脆删掉哈希、直接用明文比对 ──
+   * 哈希那列有唯一索引，是"同一明文不能登记两条"这条约束的载体；
+   * 而且鉴权路径（`findClientKeyByHash`）只按哈希查，改成明文比对
+   * 就得动数据面热路径。多存 45 字节换"鉴权一行不改"是划算的。
+   *
+   * 可空：迁移前的历史行没有这一列的值，前端要能显示"不可查看（旧 Key）"。
+   */
+  secretPlain: text('secret_plain'),
   status: text('status').notNull().default('active'),
   scopes: jsonb('scopes').$type<string[]>().notNull().default([]),
 }, (t) => [uniqueIndex('client_api_keys_secret_hash_unique').on(t.secretHash)]);
@@ -123,6 +160,22 @@ export const schemaMigrations = pgTable('schema_migrations', {
   name: text('name').primaryKey(),
   appliedAt: utc('applied_at').notNull().defaultNow(),
 });
+
+/**
+ * all_failed 时每个候选的失败摘要。
+ *
+ * 只放结构化字段：Key 前缀、账户名、真实模型、失败类型、状态码与短原因。
+ * 不记完整密钥、请求正文或响应正文 —— 它回答"哪些候选为什么没成"，
+ * 不回答"请求说了什么"。写库前还有一次截断兜底（capFailureCandidates）。
+ */
+export type FailureCandidateSummary = {
+  key?: string;
+  account?: string;
+  model?: string;
+  kind: string;
+  status?: number;
+  reason: string;
+};
 
 export const requestLogs = pgTable('request_logs', {
   traceId: text('trace_id').primaryKey(),
@@ -187,6 +240,11 @@ export const requestLogs = pgTable('request_logs', {
    * 全表也刻意不提供 request_body / response_body 列，且不预留。
    */
   requestShape: jsonb('request_shape').$type<Record<string, unknown>>(),
+  /**
+   * all_failed 专属：503 响应 details.candidates 的落库副本。
+   * 非 all_failed 请求为 null；历史行为 null，不回填、不猜。
+   */
+  failureCandidates: jsonb('failure_candidates').$type<FailureCandidateSummary[]>(),
 }, (t) => [
   index('request_logs_started_idx').on(t.startedAt),
   /**
@@ -335,6 +393,45 @@ export const pluginCredentials = pgTable('plugin_credentials', {
   updatedAt: utc('updated_at').notNull(),
 }, (t) => [uniqueIndex('plugin_credentials_unique').on(t.pluginId, t.provider, t.slot)]);
 
+/**
+ * 插件更新检查的最近一次结论（D-62 每日自动检查）。
+ *
+ * 不挂在 plugin_registry 下：检查结果对**磁盘上装了什么**负责，
+ * 而 registry 是授权表，老插件/声明式插件可能没有行。
+ * 一个插件一行，覆盖写；卸载时由清理逻辑删除。
+ */
+/**
+ * 插件签到结果的当日快照（D-65 的可观测补充）。
+ *
+ * 签到改的是**上游**状态，网关自己没有"今天签没签"的权威信息；
+ * 唯一可靠的来源是那次签到调用的返回。所以每次签到（自动/手动）都把
+ * outcome 落一行，管理面只读这张表 —— 打开总览不会触发任何上游请求。
+ *
+ * day 用 Asia/Shanghai 的日历日：签到活动按使用者本地日重置，
+ * UTC 日会在每天早上 8 点前把"昨天已签"错记成"今天未签"。
+ */
+export const pluginCheckinResults = pgTable('plugin_checkin_results', {
+  pluginId: text('plugin_id').notNull(),
+  accountPk: text('account_pk').notNull(),
+  day: text('day').notNull(),
+  ok: boolean('ok').notNull(),
+  /** 插件原始 outcome（claimed / done / already / …），原样保留供核对 */
+  outcome: text('outcome'),
+  /** classifyOutcome 的归类，前端按它判定"今天算不算签过" */
+  checkinClass: text('checkin_class').notNull(),
+  credit: integer('credit'),
+  message: text('message'),
+  checkedAt: utc('checked_at').notNull(),
+}, (t) => [primaryKey({ columns: [t.pluginId, t.accountPk, t.day] })]);
+
+export const pluginUpdateChecks = pgTable('plugin_update_checks', {
+  pluginId: text('plugin_id').primaryKey(),
+  verdict: text('verdict').notNull(),
+  /** 完整的 PluginUpdateInfo，原样存：状态端点直接回给前端，不再拼装 */
+  info: jsonb('info').$type<Record<string, unknown>>().notNull(),
+  checkedAt: utc('checked_at').notNull(),
+});
+
 export const schema = {
   accounts,
   accountApiKeys,
@@ -347,6 +444,8 @@ export const schema = {
   operationTraces,
   pluginRegistry,
   pluginCredentials,
+  pluginCheckinResults,
+  pluginUpdateChecks,
   modelCatalog,
   modelCatalogSyncRuns,
   /**

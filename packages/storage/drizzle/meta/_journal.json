@@ -57,6 +57,41 @@
       "when": 1794554800599,
       "tag": "0007_illegal_bedlam",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1794634952126,
+      "tag": "0008_colossal_talisman",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1795428668081,
+      "tag": "0009_failure_candidates",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1795834739048,
+      "tag": "0010_mixed_harrier",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1795836448218,
+      "tag": "0011_curly_dakota_north",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1795839141061,
+      "tag": "0012_checkin_results",
+      "breakpoints": true
     }
   ]
 }

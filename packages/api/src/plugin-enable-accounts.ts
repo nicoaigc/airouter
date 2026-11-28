@@ -20,7 +20,7 @@
  *   · 声明式插件：没有"选哪个通道"这个问题（凭据来自本机文件），
  *     自动建一条仍然是对的，与旧行为逐字一致。
  */
-import { addExternalKey, createSupplier, listSuppliers, patchSupplier } from '@airouter/admin';
+import { addExternalKey, changeSupplierStatus, createSupplier, listSuppliers, patchSupplier } from '@airouter/admin';
 import {
   DEFAULT_PLUGIN_SLOT,
   listAccountKeys,
@@ -87,12 +87,28 @@ export async function prepareEnableAccounts(input: EnableAccountInput): Promise<
       /**
        * 复用时刷新 base_url 与状态 —— 插件可能升级后换了地址。
        * 但**不动 Key**：token 可能仍然有效，重写一遍若读取失败会把原本能用的 Key 清掉。
+       *
+       * ── `status` 必须走 `changeSupplierStatus`，不能塞进 patchSupplier（D-66）──
+       *
+       * `accountPatch = accountInput.omit({ status: true }).partial()` ——
+       * `status` 被 schema **明确剔除**（启停是独立端点，见 `changeSupplierStatus`
+       * 的注释：它直接改变选路候选集合，不该被"顺手改个名字"连带改掉）。
+       *
+       * 于是旧写法 `patchSupplier(db, pk, { ..., status: 'active' })` 里的 status
+       * 被 zod 静默剥掉，一个字节都没写，也不报错。症状是：
+       * **插件启用着、账号登录着、供应商却是停用** —— 选路时整批跳过，
+       * 而界面上两处显示互相矛盾，无从判断该信哪个。
+       *
+       * 这类"字段被 schema 丢掉"的错最难发现，因为调用点看上去完全正确。
        */
       await patchSupplier(db, pk, {
         openaiBaseUrl: protocol === 'openai_chat' ? baseUrl : null,
         anthropicBaseUrl: protocol === 'anthropic_messages' ? baseUrl : null,
-        status: 'active',
       });
+      /** 启用一个插件，就意味着它的账号应当可被选路 —— 显式置回 active */
+      if (existing.status !== 'active') {
+        await changeSupplierStatus(db, pk, { status: 'active' });
+      }
     } else {
       /**
        * 只可能是声明式插件：运行时插件的 channels 全部来自 `runtimeOwned`，

@@ -53,6 +53,13 @@ const app = await buildApp({
    */
   runtimePluginEnvIds: config.enabledRuntimePlugins,
   /**
+   * Responses 通道（D-58）：显式点名要桥接的插件。
+   * 传 Set 而非数组，因为下游只做 `has()` 判断，不需要顺序与重复。
+   */
+  ...(config.responsesChannels.length > 0
+    ? { responsesChannels: new Set(config.responsesChannels) }
+    : {}),
+  /**
    * 请求体上限。**必须显式传**：不传就用 buildApp 的兜底 16 MiB，
    * 而 `.env` 里的 `BODY_LIMIT_BYTES` 会变成纯装饰 ——
    * 与 `ROUTE_STRATEGY` 同理，"配了却没生效"是最难发现的一类失效。

@@ -428,6 +428,10 @@ describe('D-38 多文件包：市场下载依赖闭包（minimax 场景）', () 
         id: fetched.id,
         sha256: pv.sha256,
         providers: pv.providers,
+        /** 来源回传（D-62）：服务端据此写 `origin`，更新检查才知道比对哪个上游 */
+        package: fetched.package,
+        channel: fetched.provenance.channel,
+        npmVersion: fetched.version,
       },
     });
     expect(commit.statusCode).toBe(200);
@@ -440,6 +444,18 @@ describe('D-38 多文件包：市场下载依赖闭包（minimax 场景）', () 
       { name: 'data.json', sha256: hashOf(MULTI_DATA) },
       { name: 'helper.mjs', sha256: hashOf(MULTI_HELPER) },
     ]);
+    /**
+     * 来源必须落进清单（D-62）。
+     *
+     * 少了它，更新检查只能靠"目录反查"去猜这个目录对应哪个包 ——
+     * 而反查规则一旦调整就会指向不相干的插件。装的那一刻知道答案，
+     * 就该存下来。
+     */
+    expect(manifest.origin).toMatchObject({
+      package: PKG,
+      channel: expect.stringMatching(/^(npm|github)$/),
+    });
+    expect(typeof manifest.origin.installedAt).toBe('string');
   });
 
   it('依赖下载失败就整包 502，不返回一份"看起来装得上"的残包', async () => {

@@ -45,11 +45,6 @@ import {
 } from '@airouter/plugins';
 import { changeSupplierStatus, listSuppliers } from '@airouter/admin';
 import {
-  clearPluginCredential,
-  countAccountBindings,
-  deletePluginRegistry,
-  listPluginCredentials,
-  listPluginRegistry,
   recordOperation,
   upsertPluginRegistry,
   type Database,
@@ -61,8 +56,7 @@ import {
   removePluginDir,
   runtimeRootOf,
   writeStaged,
-} from './plugin-disk';
-import {
+} from './plugin-disk';import {
   checkDependencyClosure,
   decodePackageFiles,
   MAX_PLUGIN_FILE_BYTES,
@@ -70,6 +64,7 @@ import {
   type PackageFileIssue,
 } from './plugin-package';
 import { traceIdFor } from './trace';
+import { parseOrigin } from './plugin-origin';
 
 const P = '/api/v1/admin';
 
@@ -251,7 +246,8 @@ export function registerPluginInstallRoutes(
   app: FastifyInstance,
   opts: PluginInstallRoutesOptions,
 ): void {
-  const { database: db, runtimeRegistry, loginSessions, guard } = opts;
+  /* 卸载（D-68）已拆到 plugin-uninstall-routes.ts，本文件不再用 loginSessions */
+  const { database: db, runtimeRegistry, guard } = opts;
   /** 落盘根：`<pluginDir>/runtime` —— 与 `loadRuntimePluginsFromDir` 读的位置必须同一个 */
   const root = runtimeRootOf(opts.pluginDir);
 
@@ -488,6 +484,9 @@ export function registerPluginInstallRoutes(
         ? body.version.trim().slice(0, 64)
         : '1.0.0';
 
+      /** 安装来源（D-62）：合法性判定与字段收敛都在 `parseOrigin` 里，见那段注释 */
+      const origin = parseOrigin(body, new Date().toISOString());
+
       /**
        * 清单里 `providers` / 白名单域名都取**本次重算**的结果，绝不取 preview 回传值。
        * 那份值可以被人改（客户端持有 base64 也就能改 JSON），而清单决定闸门④的白名单。
@@ -513,6 +512,7 @@ export function registerPluginInstallRoutes(
         bytes: facts.bytes,
         /** 每个依赖的 sha256 都是本次请求体解码后的实测值，不取客户端声明 */
         files: decodedFiles.files.map((f) => ({ name: f.name, sha256: f.sha256 })),
+        ...(origin ? { origin } : {}),
       });
       const manifestJson = JSON.stringify(
         /**
@@ -650,129 +650,6 @@ export function registerPluginInstallRoutes(
         message: overwrite && exists
           ? `已安装 ${id}。覆盖安装撤销了此前的执行授权；内存中仍是旧版代码，必须重启服务才能换成新代码`
           : `已安装 ${id}。现在就可以在列表里启用：启用会就地加载代码，无需重启服务`,
-      };
-    }),
-  );
-
-  /**
-   * 卸载（REQ-13 / REQ-14 / E1）。
-   *
-   * ── 顺序有意：先删目录，成功后再动库 ──
-   * 目录删不掉（EACCES / 被占用）就直接 500 且**库保持原样**。
-   * 反过来先删库再删目录，会出现"库里没有、目录还在"的状态：那份代码
-   * 不会再被任何一次启动加载（它不在 registry 里），但文件确实躺在那里，
-   * 而界面已经宣称卸载完成 —— 使用者再也不会去检查。
-   */
-  app.delete<{ Params: { id: string } }>(`${P}/plugins/:id`, (req, reply) =>
-    guard(req, reply, async () => {
-      const pluginId = req.params.id;
-
-      /**
-       * ── E4：这里**尤其**要过路径校验 ──
-       * 这是唯一做递归删除的入口，也是唯一能毁数据的入口。
-       * 正则 + `resolve` 后比对父目录，两道都要（理由见 plugin-disk.ts）。
-       */
-      const safe = assertSafePluginDir(root, pluginId);
-      if (!safe.ok) {
-        return reply.code(400).send(errorBody(
-          ERROR_CODES.INVALID_REQUEST,
-          `插件 id "${pluginId}" 不合法，拒绝执行删除`,
-          traceIdFor(req),
-          { reason: safe.reason },
-        ));
-      }
-
-      const entry = runtimeRegistry.get(pluginId);
-      const acc = (await listSuppliers(db)).find(
-        (s) => s.providerType === pluginProviderType(pluginId),
-      ) ?? null;
-      const credentials = await listPluginCredentials(db, pluginId);
-      const bindingsBefore = acc ? await countAccountBindings(db, acc.accountPk) : 0;
-
-      /**
-       * `codeStillLoaded` 必须在删目录**之前**取：删完之后 entry 还在
-       * （E1 刻意保留），但语义上真正要回答的是"此刻代码是否还在进程里"。
-       */
-      const codeStillLoaded = Boolean(entry?.plugin);
-
-      let removed = false;
-      try {
-        removed = await removePluginDir(root, pluginId);
-      } catch (err) {
-        req.log.error({ error: (err as Error).message, id: pluginId }, '[plugins] uninstall dir failed');
-        return reply.code(500).send(errorBody(
-          ERROR_CODES.INTERNAL_ERROR,
-          `删除 plugins/runtime/${pluginId}/ 失败：${(err as Error).message}。数据库未改动，可修正后重试`,
-          traceIdFor(req),
-          { reason: 'uninstall_dir_failed', id: pluginId },
-        ));
-      }
-
-      /* 什么都没有 —— 既无目录、无账户、无凭据、无 entry、也无库行，才是真的 404 */
-      const registryRow = (await listPluginRegistry(db)).find((r) => r.pluginId === pluginId);
-      if (!removed && !acc && credentials.length === 0 && !entry && !registryRow) {
-        return reply.code(404).send(errorBody(
-          ERROR_CODES.NOT_FOUND,
-          `插件 "${pluginId}" 不存在（目录、账户、库记录都没有）`,
-          traceIdFor(req),
-        ));
-      }
-
-      let accountDisabled = false;
-      if (acc) {
-        await changeSupplierStatus(db, acc.accountPk, { status: 'disabled' });
-        accountDisabled = true;
-      }
-
-      /**
-       * ── Q-3：凭据全部删除，不保留 ──
-       * 插件代码没了就无法续期，留着的 token 是纯风险面、零用途。
-       * 代价是重装后要重新登录 —— 这一条必须写在确认文案里（REQ-15）。
-       */
-      let credentialsCleared = 0;
-      for (const c of credentials) {
-        credentialsCleared += await clearPluginCredential(db, pluginId, c.provider);
-      }
-
-      /* ── Q-2：删行而不是留 enabled=false ── */
-      await deletePluginRegistry(db, pluginId);
-
-      await recordOperation(db, {
-        action: 'plugin.uninstall',
-        target: `plugin:${pluginId}`,
-        result: 'ok',
-      });
-
-      /**
-       * ── E1：entry 保留，只打标记 ──
-       * REQ-14 要求列表里**不消失**（消失会让人以为彻底清掉了）。
-       * 代价是插件实例与闭包（含 token 引用）继续驻留到下次重启 ——
-       * 这是"如实告知"的代价，用 `codeResident` 显式说出来。
-       */
-      runtimeRegistry.markUninstalled(pluginId);
-
-      /**
-       * 清掉挂起登录会话：否则用户刚好在那一刻完成浏览器授权，
-       * 凭据会被写回一个已卸载的插件名下（表现为"卸载了却出现登录成功的账号"）。
-       */
-      const sessionsDiscarded = loginSessions.discardByPlugin(pluginId);
-
-      const bindingsAfter = acc ? await countAccountBindings(db, acc.accountPk) : 0;
-
-      return {
-        id: pluginId,
-        removed,
-        accountDisabled,
-        credentialsCleared,
-        /** REQ-13：绑定行数前后必须不变（账户保留，绑定就还在） */
-        bindingsKept: bindingsAfter,
-        bindingsUnchanged: bindingsBefore === bindingsAfter,
-        codeStillLoaded,
-        requiresRestart: true as const,
-        sessionsDiscarded,
-        message: codeStillLoaded
-          ? `已卸载 ${pluginId}：目录已删除、账户已停用、凭据已清除。代码仍在内存中，重启后才彻底撤销执行权限`
-          : `已卸载 ${pluginId}：目录已删除、账户已停用、凭据已清除、别名绑定保留`,
       };
     }),
   );

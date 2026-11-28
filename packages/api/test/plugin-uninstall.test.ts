@@ -350,8 +350,12 @@ describe('C. 六个状态标签各有来源（PRD §3.1）', () => {
   });
 });
 
-describe('D. 卸载后的绑定与账户语义（REQ-13 / REQ-15）', () => {
-  it('卸载保留账户与绑定（只停用），并把凭据清空', async () => {
+describe('D. 卸载后的绑定与账户语义（REQ-13 / REQ-15 / D-68）', () => {
+  it('显式 removeAccounts=false 时保留账户与绑定（只停用），凭据照样清空', async () => {
+    /**
+     * 这条验的是"我要重装，别动我的路由配置"那一路。
+     * D-68 之前这是**唯一**行为（强制保留）；现在它需要显式要求。
+     */
     const { app, loginSessions } = await appWith();
     try {
       /* 启用（D-43 不再建号）+ 使用者自己建一个账户 */
@@ -370,9 +374,13 @@ describe('D. 卸载后的绑定与账户语义（REQ-13 / REQ-15）', () => {
 
       const res = await app.inject({
         method: 'DELETE', url: '/api/v1/admin/plugins/demo-runtime', headers: ADMIN,
+        payload: { removeAccounts: false },
       });
       const r = res.json();
       expect(r.credentialsCleared).toBe(1);
+      expect(r.removeAccounts).toBe(false);
+      expect(r.accountsDisabled).toBe(1);
+      expect(r.accountsRemoved).toBe(0);
       expect(r.bindingsUnchanged).toBe(true);
 
       /* 账户留存（status=disabled）：删账户会 cascade 掉使用者的绑定 */

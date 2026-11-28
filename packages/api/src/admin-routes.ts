@@ -103,8 +103,23 @@ async function requireEditableKey(db: Database, keyPk: string): Promise<void> {
   if (found) await requireEditableSupplier(db, found.accountPk);
 }
 
-export function registerAdminRoutes(app: FastifyInstance, db: Database): void {
+export function registerAdminRoutes(
+  app: FastifyInstance,
+  db: Database,
+  opts: { onCircuitPolicyChanged?: () => Promise<void> } = {},
+): void {
   const P = '/api/v1/admin';
+
+  /**
+   * 账户/Key 增删或策略改动后刷新熔断器的策略快照。
+   *
+   * 只在写成功后调用：写失败还刷新只会白读一次库。
+   * 启停账户不刷新 —— 停用的账户本就不会进候选，它的 Key 是否留在
+   * 策略 Map 里对选路没有影响。
+   */
+  const refreshPolicies = async (): Promise<void> => {
+    if (opts.onCircuitPolicyChanged) await opts.onCircuitPolicyChanged();
+  };
 
   /* ── 供应商账户 ────────────────────────────────────────── */
 
@@ -133,7 +148,9 @@ export function registerAdminRoutes(app: FastifyInstance, db: Database): void {
     guard(req, reply, async () => {
       const id = requireUuid(req.params.id);
       await requireEditableSupplier(db, id);
-      return patchSupplier(db, id, req.body);
+      const row = await patchSupplier(db, id, req.body);
+      await refreshPolicies();
+      return row;
     })
   );
 
@@ -165,7 +182,9 @@ export function registerAdminRoutes(app: FastifyInstance, db: Database): void {
     guard(req, reply, async () => {
       const id = requireUuid(req.params.id);
       await requireEditableSupplier(db, id);
-      return removeSupplier(db, id);
+      const row = await removeSupplier(db, id);
+      await refreshPolicies();
+      return row;
     })
   );
 
@@ -181,6 +200,7 @@ export function registerAdminRoutes(app: FastifyInstance, db: Database): void {
       const id = requireUuid(req.params.id);
       await requireEditableSupplier(db, id);
       const row = await addKey(db, id, req.body);
+      await refreshPolicies();
       return reply.code(201).send(row);
     })
   );
@@ -213,7 +233,9 @@ export function registerAdminRoutes(app: FastifyInstance, db: Database): void {
     guard(req, reply, async () => {
       const id = requireUuid(req.params.id);
       await requireEditableKey(db, id);
-      return removeKey(db, id);
+      const row = await removeKey(db, id);
+      await refreshPolicies();
+      return row;
     })
   );
 

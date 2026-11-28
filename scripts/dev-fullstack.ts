@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { PGlite } from '@electric-sql/pglite';
 import { buildApp } from '@airouter/api';
 import { loadConfig, createRetentionJanitor } from '@airouter/app';
 import {
@@ -32,6 +33,8 @@ import {
   countPublicTables,
   createPgliteDatabase,
   loadMigrationSql,
+  recoverIfCorrupted,
+  startSnapshotScheduler,
 } from '@airouter/storage';
 
 // 注意：本文件在 scripts/ 下，迁移目录在仓库根的 packages/ 下。
@@ -50,7 +53,46 @@ const dataDir = withPersist
   : undefined;
 if (dataDir) mkdirSync(dataDir, { recursive: true });
 
+/**
+ * 落盘库启动前先探测。异常关机留下的半截 WAL 会让 PG 启动时 PANIC，
+ * PGlite 只抛一句 `Aborted()`，Drizzle 再包成看不出所以然的
+ * `CREATE TABLE ... Failed query`。自愈把坏库改名隔离，优先用快照恢复，
+ * 没有快照就新建空库 —— 服务先起来，数据留着人工抢救。
+ *
+ * 内存库（dev:full / dev:demo）没有持久化目录，不需要这一步。
+ */
+if (dataDir) {
+  const recovery = await recoverIfCorrupted({
+    dataDir,
+    create: (dir, load) => new PGlite(dir, load ? { loadDataDir: load } : {}),
+    logger: {
+      warn: (msg) => console.warn(msg),
+      info: (msg) => console.log(msg),
+    },
+  });
+  if (recovery.outcome.kind !== 'opened') {
+    console.warn(`[db] 自愈完成：${recovery.outcome.message}`);
+  }
+}
+
 const h = createPgliteDatabase(dataDir ? { dataDir } : {});
+
+/**
+ * 快照调度只在落盘模式启动。异常关机最多丢一个间隔（默认 5 分钟）的写入。
+ * 首次延迟给迁移留出时间，避免把「还没建表的空库」当成基线快照。
+ */
+const snapshotScheduler = dataDir && h.snapshot
+  ? startSnapshotScheduler({
+      dump: h.snapshot,
+      snapshotDir: `${dataDir}-snapshots`,
+      initialDelayMs: 30_000,
+      logger: {
+        info: (msg) => console.log(msg),
+        warn: (msg) => console.warn(msg),
+      },
+    })
+  : undefined;
+
 const { files } = loadMigrationSql(DIR);
 
 /**
@@ -194,6 +236,9 @@ web.stderr.on('data', (d) => process.stderr.write('[web] ' + String(d)));
 
 const shutdown = async () => {
   janitor.stop();
+  // 优雅退出前留一份最新快照，把异常关机时的数据损失压到最小。
+  snapshotScheduler?.stop();
+  await snapshotScheduler?.runNow();
   web.kill();
   await app.close();
   await h.close();

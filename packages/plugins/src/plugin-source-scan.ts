@@ -513,6 +513,11 @@ export function buildRuntimeManifest(input: {
    * sha256 —— 用客户端声明值等于让人给一份没审过的代码背书。
    */
   files?: Array<{ name: string; sha256: string }>;
+  /**
+   * 安装来源（D-62）。只有**从市场装的**才传；手动上传的文件没有上游可查，
+   * 更新检查对它只能回答"未知"而不是"最新"。
+   */
+  origin?: PluginManifest['origin'];
 }): PluginManifest {
   const { id, version, facts } = input;
   if (input.bytes !== undefined && input.bytes !== facts.bytes) {
@@ -525,6 +530,8 @@ export function buildRuntimeManifest(input: {
     version,
     description: input.description ?? `本地安装的运行时插件（${id}）`,
     protocols: ['openai_chat', 'anthropic_messages'],
+    /** `undefined` 时整个字段不出现 —— 手装的清单与以前逐字一致 */
+    ...(input.origin ? { origin: input.origin } : {}),
     permissions: {
       /**
        * 运行时插件**不声明可读路径**：它自己管凭据（登录流程写进

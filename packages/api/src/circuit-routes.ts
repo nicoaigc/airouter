@@ -7,12 +7,17 @@
  * 用户只看到"又断了"，运维翻日志只能看到一串 `all_failed`，
  * 无法回答"是没配 Key、配置错了、还是全被冻了、还要等多久"。
  *
- * 这个端点把「哪些 Key 被冻、连续失败几次、剩余多少秒」直接暴露出来。
+ * 这个端点把「哪个供应商的哪个模型被冻、因为什么、还要等多久」直接暴露出来。
  * 它是本轮策略改造的配套 —— 没有它，策略变严之后排障反而更难。
+ *
+ * 失败原因分两层：`lastErrorClass` 是冻结决策用的分类，`lastErrorKind` /
+ * `lastStatusCode` 是投递时的原始归因。只给前者仍答不出「是没积分还是限流」，
+ * 因为 402 与 429 在分类上分别落在 bad_request 与 transient。
  */
 import type { FastifyInstance } from 'fastify';
 import { errorBody, ERROR_CODES } from '@airouter/contracts';
 import type { CircuitBreaker, InflightTracker } from '@airouter/core';
+import { listKeyOwners, type Database } from '@airouter/storage';
 import { traceIdFor } from './trace';
 
 export function registerCircuitRoutes(
@@ -25,6 +30,8 @@ export function registerCircuitRoutes(
      */
     inflight?: InflightTracker;
     strategy?: string;
+    /** 有库时把 keyPk 翻译成供应商账户名；没有则只给 UUID */
+    database?: Database;
   } = {},
 ): void {
   const P = '/api/v1/admin';
@@ -40,6 +47,17 @@ export function registerCircuitRoutes(
    */
   app.get(`${P}/circuits`, async () => {
     const open = breaker.listOpen();
+    const splitKey = (key: string): [string, string] => {
+      const sep = key.indexOf('::');
+      return sep >= 0 ? [key.slice(0, sep), key.slice(sep + 2)] : [key, ''];
+    };
+
+    /** 一次批量查完，避免 N 个冻结候选打 N 次库 */
+    const keyPks = [...new Set(open.map((o) => splitKey(o.key)[0]))];
+    const owners = opts.database
+      ? await listKeyOwners(opts.database, keyPks)
+      : new Map<string, { accountName: string; providerType: string }>();
+
     /**
      * 按剩余时间升序：最快能恢复的排前面。
      *
@@ -50,15 +68,35 @@ export function registerCircuitRoutes(
 
     return {
       data: open.map((o) => {
-        const sep = o.key.indexOf('::');
-        const keyPk = sep >= 0 ? o.key.slice(0, sep) : o.key;
-        const model = sep >= 0 ? o.key.slice(sep + 2) : '';
+        const [keyPk, model] = splitKey(o.key);
+        const owner = owners.get(keyPk) ?? null;
+        /** 该 Key 当前生效的策略，便于核对"冻这么久是因为按了哪套配置" */
+        const p = breaker.policyFor(keyPk);
         return {
           keyPk,
           model,
+          /** 供应商账户名 —— 让人一眼看出是哪家的模型，而不是对着 UUID 猜 */
+          accountName: owner?.accountName ?? null,
+          providerType: owner?.providerType ?? null,
           status: o.status,
           consecutiveFailures: o.failures,
           retryAfterSeconds: Math.ceil(o.retryAfterMs / 1000),
+          /** 冻结决策用的分类：transient / auth / bad_request / client */
+          lastErrorClass: o.lastErrorClass,
+          /** 原始归因：http_5xx / timeout / rate_limited / empty_stream ... */
+          lastErrorKind: o.lastErrorKind,
+          /** 402、401、429、503 这类状态码 —— 判断"是不是没积分"的关键 */
+          lastStatusCode: o.lastStatusCode,
+          /** 本次冻结的开始时间（ISO），与 lastFailedAt 一起说明"冻了多久" */
+          frozenAt: o.frozenAt === null ? null : new Date(o.frozenAt).toISOString(),
+          lastFailedAt: o.lastFailedAt === null ? null : new Date(o.lastFailedAt).toISOString(),
+          circuitPolicy: {
+            enabled: p.enabled,
+            transientFreezeSeconds: p.freezeDurations.transient / 1000,
+            failureThreshold: p.failureThreshold,
+            escalationFreezeSeconds: p.escalationFreezeMs / 1000,
+            successThreshold: p.successThreshold,
+          },
         };
       }),
       /** 处于冻结或半开的候选总数，便于前端做"有 N 个候选暂不可用"提示 */

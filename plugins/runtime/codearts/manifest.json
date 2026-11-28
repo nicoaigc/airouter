@@ -1,0 +1,46 @@
+{
+  "id": "codearts",
+  "version": "1.0.0",
+  "description": "本地安装的运行时插件（codearts）",
+  "protocols": [
+    "openai_chat",
+    "anthropic_messages"
+  ],
+  "origin": {
+    "package": "@magpie-community/opencode-codearts-auth",
+    "channel": "github",
+    "npmVersion": "1.0.0",
+    "installedAt": "2026-11-28T05:56:55.276Z"
+  },
+  "permissions": {
+    "readablePaths": [],
+    "allowedOutboundHosts": [
+      "agentarts.cn-southwest-2.myhuaweicloud.com",
+      "api.modelarts-maas.com",
+      "auth.huaweicloud.com",
+      "codearts.ap-southeast-1.huaweicloud.com",
+      "codearts.huaweicloud.com",
+      "console-intl.huaweicloud.com",
+      "iam.cn-north-4.myhuaweicloud.com",
+      "officeace.cn-southwest-2.huaweicloud-agentarts.com",
+      "opengw.developer.huaweicloud.com",
+      "snap-access.ap-southeast-1.myhuaweicloud.com",
+      "snap-access.cn-north-4.myhuaweicloud.com",
+      "sts.cn-north-4.myhuaweicloud.com"
+    ],
+    "mayDecryptSecrets": false,
+    "mayReadSystemCredentials": false
+  },
+  "runtime": {
+    "kind": "esm",
+    "entry": "index.mjs",
+    "sha256": "c4fd2d9e6966c37dc61e227738befab3056e34b8e5d9444c2b0e0ed613bcfc35",
+    "providers": [
+      "codearts",
+      "officeace"
+    ],
+    "loginHints": [],
+    "files": []
+  },
+  "originalFilename": "codearts.mjs"
+}

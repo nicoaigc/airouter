@@ -77,6 +77,14 @@ export const ESCALATION_FREEZE_MS = 60 * 60_000;
 
 export interface CircuitPolicy {
   /**
+   * 是否启用熔断。按供应商配置，默认开启。
+   *
+   * 关闭时 `decide()` 一律放行、`recordFailure()` 不冻结，等价于这个账户
+   * 退出熔断保护。用于「上游抽风但还能用、宁可多试几次」的场景。
+   * 注意关闭时已有的冻结条目会被清掉，避免重新开启后残留旧状态。
+   */
+  enabled: boolean;
+  /**
    * 连续失败多少次后升级为长冻结。
    *
    * 注意这里**不是**「失败多少次才熔断」—— 熔断从第 1 次失败就开始了，
@@ -94,12 +102,68 @@ export interface CircuitPolicy {
 }
 
 export const DEFAULT_CIRCUIT_POLICY: CircuitPolicy = {
+  enabled: true,
   failureThreshold: DEFAULT_FAILURE_THRESHOLD,
   freezeDurations: FREEZE_DURATIONS,
   backoffScheduleMs: BACKOFF_SCHEDULE_MS,
   escalationFreezeMs: ESCALATION_FREEZE_MS,
   successThreshold: 1,
 };
+
+/**
+ * 管理面配置的熔断策略（秒制）。
+ *
+ * ── 为什么只暴露这五个参数，而不是整个 CircuitPolicy ──
+ * 完整策略还包含四类错误各自的冻结时长与 5 档退避阶梯。把它们全暴露给
+ * 使用者，等于要求使用者理解「auth 与 bad_request 分别冻多久」「第 3 次
+ * 失败该退避多少秒」—— 配错了比不配更糟，而且排查时没人记得自己改过哪档。
+ * 这里只留真正会被调优的五个旋钮，其余保持全局设计值。
+ */
+export interface CircuitPolicyConfig {
+  enabled: boolean;
+  /** 瞬时故障的首次冻结秒数；退避阶梯按它等比放大 */
+  transientFreezeSeconds: number;
+  /** 连续失败达到该次数后升级为长冻结 */
+  failureThreshold: number;
+  /** 升级后的冻结秒数（封顶） */
+  escalationFreezeSeconds: number;
+  /** 半开探测成功后连续多少次成功才回 Closed */
+  successThreshold: number;
+}
+
+export const DEFAULT_CIRCUIT_CONFIG: CircuitPolicyConfig = {
+  enabled: DEFAULT_CIRCUIT_POLICY.enabled,
+  transientFreezeSeconds: FREEZE_DURATIONS.transient / 1000,
+  failureThreshold: DEFAULT_FAILURE_THRESHOLD,
+  escalationFreezeSeconds: ESCALATION_FREEZE_MS / 1000,
+  successThreshold: DEFAULT_CIRCUIT_POLICY.successThreshold,
+};
+
+/**
+ * 把管理面的秒制配置展开成运行时策略。
+ *
+ * ── 退避阶梯为什么按 base 等比生成 ──
+ * 全局默认阶梯 `[60, 120, 240, 480, 480]` 是按 base=60s 给的。
+ * 如果只改 base 却沿用这套固定阶梯，把 base 调到 300s 的使用者会发现
+ * 第 2 次失败只冻 60s —— 比第 1 次还短，完全违背"指数退避"。
+ * 所以按 `base × [1,2,4,8,8]` 重新生成，base=60s 时结果与默认值一致。
+ *
+ * 末档还要与升级封顶取 min：配了「升级后冻 120s」就不该在第 6 次
+ * 失败后冻 8 小时。
+ */
+export function circuitPolicyFromConfig(config: CircuitPolicyConfig): CircuitPolicy {
+  const base = config.transientFreezeSeconds * 1000;
+  const cap = config.escalationFreezeSeconds * 1000;
+  const schedule = [1, 2, 4, 8, 8].map((m) => Math.min(base * m, cap));
+  return {
+    enabled: config.enabled,
+    failureThreshold: config.failureThreshold,
+    freezeDurations: { ...FREEZE_DURATIONS, transient: base },
+    backoffScheduleMs: schedule,
+    escalationFreezeMs: cap,
+    successThreshold: config.successThreshold,
+  };
+}
 
 /**
  * 错误分级。
@@ -148,6 +212,13 @@ export function freezeMsFor(
   const base = policy.freezeDurations[errorClass];
   if (engine_isPermanent(errorClass)) return base;
   if (base === 0) return 0;
+  /**
+   * 升级阈值：连续失败达标后直接跳到封顶冻结，不再逐档退避。
+   *
+   * 这个阈值原先只在类型里声明、从未参与计算 —— 于是"配了 threshold=3"
+   * 完全不生效，是个骗人的旋钮。放在退避阶梯之前判断，语义才与字段名一致。
+   */
+  if (consecutiveFailures >= policy.failureThreshold) return policy.escalationFreezeMs;
   if (consecutiveFailures <= 1) return base;
 
   const idx = consecutiveFailures - 2;
@@ -172,9 +243,36 @@ interface Entry {
   successes: number;
   /** 冻结到什么时候（毫秒时间戳）；null 表示不在冻结中 */
   frozenUntil: number | null;
+  /** 本次冻结从什么时候开始（毫秒时间戳） */
+  frozenAt: number | null;
   /** 最近一次失败的错误类型，用于决定冻结时长 */
   lastErrorClass: ErrorClass;
+  /** 最近一次失败的原始错误 kind（如 http_5xx / timeout / rate_limited） */
+  lastErrorKind: string | null;
+  /** 最近一次失败的上游 HTTP 状态码；网络/超时类为 null */
+  lastStatusCode: number | null;
+  /** 最近一次失败发生时间（毫秒时间戳） */
+  lastFailedAt: number | null;
   probeInFlight: boolean;
+}
+
+/** 失败详情：可选的原始错误归因，仅用于可观测性，不参与冻结决策 */
+export interface CircuitFailureDetail {
+  kind?: string;
+  statusCode?: number;
+}
+
+/** listOpen 的条目：带上可观测字段，管理面才能解释"为什么被冻" */
+export interface CircuitOpenEntry {
+  key: string;
+  status: CircuitStatus;
+  failures: number;
+  retryAfterMs: number;
+  lastErrorClass: ErrorClass;
+  lastErrorKind: string | null;
+  lastStatusCode: number | null;
+  frozenAt: number | null;
+  lastFailedAt: number | null;
 }
 
 function keyOf(keyPk: string, model: string): string {
@@ -196,9 +294,29 @@ export interface CircuitDecision {
  * 不需要继承与多态；一个明确的 map 让所有转移点集中在一处，
  * 比分散在类的各个方法里更容易核对是否正确。
  */
+/**
+ * 按 keyPk 解析策略的回调。返回 undefined 表示"该 Key 没有专属配置"，
+ * 回退到创建熔断器时传入的默认策略。
+ *
+ * 必须是同步函数：`decide()` 的半开探测闸门依赖"判断与置位之间无 await"。
+ * 因此策略由调用方预先加载成内存快照，这里不做任何 IO。
+ */
+export type CircuitPolicyResolver = (keyPk: string) => CircuitPolicy | undefined;
+
 export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POLICY) {
   const entries = new Map<string, Entry>();
   const now = () => Date.now();
+  let resolvePolicy: CircuitPolicyResolver = () => undefined;
+
+  /** 清空单个条目的冻结状态（禁用熔断时用） */
+  function clearEntry(e: Entry): void {
+    e.status = 'closed';
+    e.failures = 0;
+    e.successes = 0;
+    e.frozenUntil = null;
+    e.frozenAt = null;
+    e.probeInFlight = false;
+  }
 
   function entryOf(keyPk: string, model: string): Entry {
     const k = keyOf(keyPk, model);
@@ -209,7 +327,11 @@ export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POL
         failures: 0,
         successes: 0,
         frozenUntil: null,
+        frozenAt: null,
         lastErrorClass: 'transient',
+        lastErrorKind: null,
+        lastStatusCode: null,
+        lastFailedAt: null,
         probeInFlight: false,
       };
       entries.set(k, e);
@@ -235,7 +357,18 @@ export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POL
      * 并发请求会全部放行探测，半开态的意义就没了。
      */
     decide(keyPk: string, model: string): CircuitDecision {
+      const p = resolvePolicy(keyPk) ?? policy;
       const e = entryOf(keyPk, model);
+      /**
+       * 禁用熔断必须在这里就短路 —— 不能只在 recordFailure 里不冻结：
+       * 若账户是在冻结期间改成禁用的，decide 仍会按旧状态拒绝请求，
+       * 表现为"已经关掉熔断了却还是 503"。
+       * 顺手清掉旧冻结条目，避免以后重新启用时残留旧状态。
+       */
+      if (!p.enabled) {
+        clearEntry(e);
+        return { allow: true, status: 'closed' };
+      }
       refresh(e);
 
       if (e.status === 'closed') return { allow: true, status: 'closed' };
@@ -272,8 +405,10 @@ export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POL
      * 所以 `open` 态收到成功直接回 closed：成功是比失败更新的事实。
      */
     recordSuccess(keyPk: string, model: string): void {
+      const p = resolvePolicy(keyPk) ?? policy;
       const e = entryOf(keyPk, model);
       refresh(e);
+      if (!p.enabled) return;
 
       if (e.status === 'open') {
         // 熔断前发出的在途请求成功了 → 上游其实是好的，立即恢复
@@ -281,6 +416,7 @@ export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POL
         e.failures = 0;
         e.successes = 0;
         e.frozenUntil = null;
+        e.frozenAt = null;
         e.probeInFlight = false;
         return;
       }
@@ -288,11 +424,12 @@ export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POL
       if (e.status === 'half_open') {
         e.successes += 1;
         e.probeInFlight = false;
-        if (e.successes >= policy.successThreshold) {
+        if (e.successes >= p.successThreshold) {
           e.status = 'closed';
           e.failures = 0;
           e.successes = 0;
           e.frozenUntil = null;
+          e.frozenAt = null;
         }
         return;
       }
@@ -308,28 +445,41 @@ export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POL
      * 非瞬时错误（auth / bad_request）同样冻结，但时长按类型给
      * （1 小时 / 30 分钟），因为它们**重试也不会好**。
      */
-    recordFailure(keyPk: string, model: string, errorClass: ErrorClass): void {
+    recordFailure(
+      keyPk: string,
+      model: string,
+      errorClass: ErrorClass,
+      detail: CircuitFailureDetail = {},
+    ): void {
+      const p = resolvePolicy(keyPk) ?? policy;
       const e = entryOf(keyPk, model);
       refresh(e);
+      /** 账户级关闭熔断后，失败不再计数也不冻结 */
+      if (!p.enabled) return;
 
       // 无法归因的错误不冻结，否则会把正常 Key 误关
-      const freeze = policy.freezeDurations[errorClass];
+      const freeze = p.freezeDurations[errorClass];
       if (freeze === 0 && errorClass === 'client') return;
 
-      if (e.status === 'half_open') {
-        // 探测失败：立刻回到 Open，按新的连续失败次数重新计时
-        e.probeInFlight = false;
+      const at = now();
+      /** 半开探测失败与新失败走同一套置位，差别只在探测权的释放 */
+      const applyFailure = (): void => {
         e.lastErrorClass = errorClass;
+        e.lastErrorKind = detail.kind ?? null;
+        e.lastStatusCode = detail.statusCode ?? null;
+        e.lastFailedAt = at;
         e.failures += 1;
+        e.frozenAt = at;
         e.status = 'open';
-        e.frozenUntil = now() + freezeMsFor(errorClass, e.failures, policy);
+        e.frozenUntil = at + freezeMsFor(errorClass, e.failures, p);
+      };
+
+      if (e.status === 'half_open') {
+        e.probeInFlight = false;
+        applyFailure();
         return;
       }
-
-      e.lastErrorClass = errorClass;
-      e.failures += 1;
-      e.status = 'open';
-      e.frozenUntil = now() + freezeMsFor(errorClass, e.failures, policy);
+      applyFailure();
     },
 
     /** 供测试与调试观察状态，不参与决策 */
@@ -362,13 +512,29 @@ export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POL
       entries.delete(keyOf(keyPk, model));
     },
 
+    /**
+     * 注入账户级策略解析器。
+     *
+     * 由 app 装配层在启动时用数据库快照设置；管理面改完策略后刷新同一份
+     * 快照即可生效，不需要重建 breaker（重建会丢掉所有正在冻结的状态）。
+     * 传 undefined 恢复"全部用默认策略"。
+     */
+    setPolicyResolver(resolver: CircuitPolicyResolver | undefined): void {
+      resolvePolicy = resolver ?? (() => undefined);
+    },
+
+    /** 查询某 Key 当前生效的策略，供管理面回显 */
+    policyFor(keyPk: string): CircuitPolicy {
+      return resolvePolicy(keyPk) ?? policy;
+    },
+
     size(): number {
       return entries.size;
     },
 
-    /** 全部处于 open / half_open 的条目，供管理面展示"哪些 Key 被冻了" */
-    listOpen(): Array<{ key: string; status: CircuitStatus; failures: number; retryAfterMs: number }> {
-      const out: Array<{ key: string; status: CircuitStatus; failures: number; retryAfterMs: number }> = [];
+    /** 全部处于 open / half_open 的条目，供管理面展示"哪些 Key 被冻了、为什么" */
+    listOpen(): CircuitOpenEntry[] {
+      const out: CircuitOpenEntry[] = [];
       for (const [k, e] of entries) {
         refresh(e);
         if (e.status === 'closed') continue;
@@ -377,6 +543,11 @@ export function createCircuitBreaker(policy: CircuitPolicy = DEFAULT_CIRCUIT_POL
           status: e.status,
           failures: e.failures,
           retryAfterMs: e.frozenUntil === null ? 0 : Math.max(0, e.frozenUntil - now()),
+          lastErrorClass: e.lastErrorClass,
+          lastErrorKind: e.lastErrorKind,
+          lastStatusCode: e.lastStatusCode,
+          frozenAt: e.frozenAt,
+          lastFailedAt: e.lastFailedAt,
         });
       }
       return out;

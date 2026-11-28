@@ -107,6 +107,28 @@ export const pluginManifestSchema = z.object({
   protocols: z.array(pluginProtocolSchema).min(1),
   description: z.string().optional(),
   /**
+   * 安装来源（D-62）。**从市场装的才会写**，手动上传的文件没有来源可查。
+   *
+   * ── 为什么必须落进清单而不是只存在库里 ──
+   * 更新检查要回答"哪个上游对应这个目录"。目录名（`astudio`）与包名
+   * （`@magpie-community/opencode-astudio-auth`）之间的推导规则属于
+   * 安装端实现，靠 `idFromPackage` 反查目录是可能的，但那是**用今天的
+   * 规则去猜昨天的安装**：规则一旦调整（比如新增一个前缀剥离），
+   * 老插件的来源就会被算错，而错的方向是"检查一个不相干的包"。
+   *
+   * 装的那一刻知道答案，就存下来 —— 这是唯一不需要猜的做法。
+   */
+  origin: z.object({
+    /** 市场包名，如 `@magpie-community/opencode-astudio-auth` */
+    package: z.string().regex(/^@magpie-community\/[a-z0-9][a-z0-9._-]{0,80}$/),
+    /** 下载通道：npm 有版本号可比，github 只有内容哈希 */
+    channel: z.enum(['npm', 'github']).default('npm'),
+    /** 安装时的 npm 版本号；github 通道或取不到时为 null */
+    npmVersion: z.string().max(64).nullish(),
+    /** ISO 时间，仅用于界面显示"装于何时"，不参与判定 */
+    installedAt: z.string().max(40).nullish(),
+  }).optional(),
+  /**
    * 订阅配置。**必须显式声明在这个 schema 里** ——
    * zod 默认会剥掉未声明的字段，踩过一次：
    * 清单 JSON 里有 `subscription`，但 parse 之后它消失了，

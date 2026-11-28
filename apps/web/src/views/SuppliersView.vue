@@ -7,7 +7,9 @@
  * 抽屉让"账户 → 它的 Key"这个从属关系在界面上就成立。
  */
 import { onMounted, ref, computed } from 'vue';
-import { api, ApiError, type AccountRow, type AccountKeyView } from '../api/client';
+import {
+  api, ApiError, type AccountRow, type AccountKeyView, type AccountCircuitPolicy,
+} from '../api/client';
 import { confirm, toast } from '../state/ui';
 import AppButton from '../components/AppButton.vue';
 import DataTable, { type Column } from '../components/DataTable.vue';
@@ -19,7 +21,23 @@ const error = ref<string | null>(null);
 /* 新建/编辑弹窗 */
 const formOpen = ref(false);
 const editing = ref<AccountRow | null>(null);
-const form = ref({ name: '', providerType: 'openai_compatible', openaiBaseUrl: '', anthropicBaseUrl: '' });
+
+/** 全局默认值的展示副本；真正的"使用默认"由 customCircuit=false 表达 */
+const DEFAULT_CIRCUIT: AccountCircuitPolicy = {
+  enabled: true,
+  transientFreezeSeconds: 60,
+  failureThreshold: 10,
+  escalationFreezeSeconds: 3600,
+  successThreshold: 1,
+};
+const form = ref({
+  name: '',
+  providerType: 'openai_compatible',
+  openaiBaseUrl: '',
+  anthropicBaseUrl: '',
+  customCircuit: false,
+  circuit: { ...DEFAULT_CIRCUIT },
+});
 const saving = ref(false);
 const formError = ref<string | null>(null);
 
@@ -37,6 +55,7 @@ const columns: Column[] = [
   { key: 'providerType', label: '类型', width: '1.3fr' },
   { key: 'openaiBaseUrl', label: 'Base URL', width: '2fr' },
   { key: 'keyCount', label: 'KEY', width: '70px', align: 'right' },
+  { key: 'circuitPolicy', label: '熔断', width: '90px' },
   { key: 'status', label: '状态', width: '90px' },
   { key: 'actions', label: '操作', width: '220px', align: 'right' },
 ];
@@ -69,7 +88,10 @@ onMounted(load);
 
 function openCreate(): void {
   editing.value = null;
-  form.value = { name: '', providerType: 'openai_compatible', openaiBaseUrl: '', anthropicBaseUrl: '' };
+  form.value = {
+    name: '', providerType: 'openai_compatible', openaiBaseUrl: '', anthropicBaseUrl: '',
+    customCircuit: false, circuit: { ...DEFAULT_CIRCUIT },
+  };
   formError.value = null;
   formOpen.value = true;
 }
@@ -81,6 +103,8 @@ function openEdit(row: AccountRow): void {
     providerType: row.providerType,
     openaiBaseUrl: row.openaiBaseUrl ?? '',
     anthropicBaseUrl: row.anthropicBaseUrl ?? '',
+    customCircuit: row.circuitPolicy !== null,
+    circuit: { ...DEFAULT_CIRCUIT, ...(row.circuitPolicy ?? {}) },
   };
   formError.value = null;
   formOpen.value = true;
@@ -97,6 +121,33 @@ async function submitForm(): Promise<void> {
     // 空字符串要转成 null，而不是传 '' —— 后端会把 '' 当非法 URL 拒掉
     payload.openaiBaseUrl = form.value.openaiBaseUrl.trim() || null;
     payload.anthropicBaseUrl = form.value.anthropicBaseUrl.trim() || null;
+
+    /**
+     * null = 清除配置回到全局默认；对象 = 整组覆盖。
+     * 不做逐字段 patch：五个参数是一组策略，只改其中一个却沿用旧值
+     * 最容易造成"我以为改了、其实没生效"的错觉。
+     */
+    if (form.value.customCircuit) {
+      const c = form.value.circuit;
+      type NumericKey = 'transientFreezeSeconds' | 'failureThreshold'
+        | 'escalationFreezeSeconds' | 'successThreshold';
+      const fields: Array<[NumericKey, number, number]> = [
+        ['transientFreezeSeconds', 1, 86400],
+        ['failureThreshold', 1, 1000],
+        ['escalationFreezeSeconds', 1, 86400],
+        ['successThreshold', 1, 100],
+      ];
+      for (const [key, min, max] of fields) {
+        const v = c[key];
+        if (!Number.isInteger(v) || v < min || v > max) {
+          formError.value = `熔断参数「${key}」需为 ${min}–${max} 之间的整数`;
+          return;
+        }
+      }
+      payload.circuitPolicy = { ...c };
+    } else {
+      payload.circuitPolicy = null;
+    }
 
     if (editing.value) {
       await api.patchSupplier(editing.value.accountPk, payload);
@@ -259,6 +310,14 @@ const drawerKeyCount = computed(() => keys.value.filter((k) => k.status === 'act
       empty-hint="点右上角「新建账户」开始。至少配一个 base URL 才能使用。"
       @retry="load"
     >
+      <template #circuitPolicy="{ row }">
+        <span v-if="(row as unknown as AccountRow).circuitPolicy === null" class="muted">默认</span>
+        <span v-else-if="!(row as unknown as AccountRow).circuitPolicy!.enabled" class="badge badge--off">
+          已关闭
+        </span>
+        <span v-else class="badge badge--custom">自定义</span>
+      </template>
+
       <template #status="{ row }">
         <span :class="['badge', (row as unknown as AccountRow).status === 'active' ? 'badge--ok' : 'badge--off']">
           {{ (row as unknown as AccountRow).status === 'active' ? '启用' : '停用' }}
@@ -324,6 +383,48 @@ const drawerKeyCount = computed(() => keys.value.filter((k) => k.status === 'act
           <input v-model="form.anthropicBaseUrl" class="input" placeholder="（可选）" />
           <span class="field__hint">两个都填时，同一账户可同时服务两种协议</span>
         </label>
+
+        <label class="field check-field">
+          <input v-model="form.customCircuit" type="checkbox" />
+          <span class="field__label">为此账户自定义熔断策略</span>
+        </label>
+        <p v-if="!form.customCircuit" class="field__hint">
+          不勾选则使用全局默认：首次失败冻结 60 秒，连续 10 次升级为 1 小时。
+        </p>
+
+        <div v-if="form.customCircuit" class="circuit-box">
+          <label class="field check-field">
+            <input v-model="form.circuit.enabled" type="checkbox" />
+            <span class="field__label">启用熔断</span>
+          </label>
+          <p v-if="!form.circuit.enabled" class="field__hint">
+            关闭后该账户的 Key 不再因失败被冻结，上游故障时会持续重试。
+            仅适合"宁可多试几次"的供应商。
+          </p>
+
+          <div class="circuit-grid">
+            <label class="field">
+              <span class="field__label">瞬时故障冻结（秒）</span>
+              <input v-model.number="form.circuit.transientFreezeSeconds" class="input" type="number" min="1" max="86400" step="1" />
+              <span class="field__hint">首次失败冻结时长，退避按 1/2/4/8 倍递增</span>
+            </label>
+            <label class="field">
+              <span class="field__label">升级阈值（次）</span>
+              <input v-model.number="form.circuit.failureThreshold" class="input" type="number" min="1" max="1000" step="1" />
+              <span class="field__hint">连续失败达到后直接按封顶时长冻结</span>
+            </label>
+            <label class="field">
+              <span class="field__label">升级后冻结（秒）</span>
+              <input v-model.number="form.circuit.escalationFreezeSeconds" class="input" type="number" min="1" max="86400" step="1" />
+              <span class="field__hint">退避上限，最长 24 小时</span>
+            </label>
+            <label class="field">
+              <span class="field__label">恢复所需成功（次）</span>
+              <input v-model.number="form.circuit.successThreshold" class="input" type="number" min="1" max="100" step="1" />
+              <span class="field__hint">半开探测连续成功这么多次才完全恢复</span>
+            </label>
+          </div>
+        </div>
 
         <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
 
@@ -419,6 +520,19 @@ const drawerKeyCount = computed(() => keys.value.filter((k) => k.status === 'act
 }
 .badge--off { color: var(--fg-3); border-color: var(--border-light); }
 .badge--plugin { color: var(--neon); border-color: var(--neon); white-space: nowrap; }
+.badge--custom { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); white-space: nowrap; }
+.muted { color: var(--fg-4); font-size: var(--t-sm); }
+
+.check-field { display: flex; align-items: center; gap: var(--s-3); }
+.check-field .field__label { margin: 0; }
+.check-field input { accent-color: var(--neon); }
+.circuit-box {
+  padding: var(--s-5); margin-bottom: var(--s-5);
+  border: 1px solid var(--border); border-radius: var(--r-md); background: var(--elevated);
+}
+.circuit-box > .field:first-child { margin-bottom: var(--s-2); }
+.circuit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-4); margin-top: var(--s-5); }
+.circuit-grid .field { margin: 0; }
 .type-cell { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-1); }
 .type-cell__channel { font-size: var(--t-xs); color: var(--fg-4); }
 .readonly-hint { font-size: var(--t-sm); color: var(--fg-4); text-align: right; }
@@ -455,18 +569,6 @@ const drawerKeyCount = computed(() => keys.value.filter((k) => k.status === 'act
 .field__label { display: block; font-size: var(--t-sm); color: var(--fg-2); margin-bottom: var(--s-3); }
 .field__hint { display: block; font-size: var(--t-xs); color: var(--fg-4); margin-top: var(--s-2); }
 
-.input {
-  width: 100%;
-  height: 34px;
-  padding: 0 var(--s-4);
-  border-radius: var(--r-md);
-  border: 1px solid var(--border-light);
-  background: var(--elevated);
-  color: var(--fg);
-  font-family: inherit;
-  font-size: var(--t-sm);
-}
-.input:focus-visible { outline: 2px solid var(--neon); outline-offset: -1px; }
 
 .form-error {
   font-size: var(--t-sm);

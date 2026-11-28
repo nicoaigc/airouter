@@ -32,8 +32,53 @@
   --neon:        #00FFFF;
   --neon-hover:  #00b4d8;
   --neon-dim:    #00ffff99;
-  --fuchsia:     #FF00FF;
-  --fuchsia-dim: #ff00ff99;
+  /**
+   * 品红收一档饱和度：纯 #FF00FF 只在"装饰性霓虹"里成立，
+   * 用于**文字**时（侧栏选中项、SYSTEM 分组标签）会因为亮度极高
+   * 而在近黑底上产生轻微光晕，连读几个字眼睛就累。
+   * #E040D0 是同一族里把亮度压下来、仍能一眼认出"这是品红"的取值。
+   */
+  --fuchsia:     #E040D0;
+  --fuchsia-dim: #e040d099;
+
+  /**
+   * 主色的**半透明层级**（wash）。
+   *
+   * 为什么必须有这一组，而不是直接在规则里写 `rgba(0,255,255,.12)`：
+   * 那个写法把"青色"这个语义和"多大透明度"绑死在一条规则里，
+   * 换主题时无法整体替换 —— 亮底上 `rgba(0,255,255,.12)` 是一片灰白，
+   * 完全不是"淡青色"。历史上这些值散落在 nav / btn / tag / note 各处，
+   * 亮色主题只能靠 `[data-theme="light"] .xxx` 逐条打补丁，
+   * 而漏掉一处就是一块在亮色下读不清的区域。
+   *
+   * 收敛成令牌后，一个主题只改这一组，规则体只引用令牌。
+   * 四档按"面积越大、透明度越低"排：wash-1 用于大片底，wash-4 用于描边强调。
+   */
+  --wash-1: rgba(0, 255, 255, .04);   /* 大面积底：note 块 */
+  --wash-2: rgba(0, 255, 255, .12);   /* 选中态 / 主按钮底 */
+  --wash-3: rgba(0, 255, 255, .20);   /* hover 加深 */
+  --wash-4: rgba(0, 255, 255, .35);   /* 描边强调 */
+  --glow:   0 0 12px rgba(0, 255, 255, .3);
+
+  /**
+   * 品红同级的四档。侧栏 SYSTEM 分组用它对区分层级，
+   * 但形状必须与青色那组同构 —— 否则两组选中态看起来像两种交互。
+   *
+   * ⚠️ 不用纯 `#FF00FF`（255,0,255）：它是全色域里"最发光"的颜色之一，
+   * 即便只叠 14% 透明度，在近黑底上也会亮成一条荧光带 —— 实测截图里
+   * 侧栏那一行比正文抢眼得多，读起来像告警而不是"当前页"。
+   * 改用 (210,0,190)：仍是品红族，但绿通道给了 0、蓝通道收一点，
+   * 观感是紫红而不是荧光粉，与青色的视觉重量才对等。
+   */
+  --fxwash-1: rgba(210, 0, 190, .05);
+  --fxwash-2: rgba(210, 0, 190, .16);
+  --fxwash-3: rgba(210, 0, 190, .24);
+  --fxwash-4: rgba(210, 0, 190, .40);
+
+  /** 行 hover 底色：暗色下是"比卡片稍亮"，亮色下要是"比白稍灰" */
+  --row-hover: rgba(26, 26, 36, .6);
+  /** 遮罩：亮色下纯黑 55% 太重，压到 32% 才不闷 */
+  --scrim: rgba(0, 0, 0, .55);
 
   /* 状态色：与旧系统一致，且在原色上压暗一档避免刺眼 */
   --ok:   #3ecf75;
@@ -96,6 +141,34 @@
   --fuchsia:     #d600d6;
   --fuchsia-dim: #d600d699;
 
+  /**
+   * 亮色下的 wash 必须换成**偏深的青**（0,180,216 即 --neon 的 RGB），
+   * 并把透明度整体压一档：
+   *   · 亮底上同透明度的纯青（0,255,255）几乎不可见，看着像脏白；
+   *   · 压得太重的深青又会把白底染成蓝灰，读文字发闷。
+   * 下面这组是在白底上肉眼可分辨、且不干扰正文的最低限度。
+   */
+  --wash-1: rgba(0, 180, 216, .05);
+  --wash-2: rgba(0, 180, 216, .10);
+  --wash-3: rgba(0, 180, 216, .16);
+  --wash-4: rgba(0, 180, 216, .40);
+  /* 亮底上的发光要弱：强 glow 在白色上会糊成一片雾 */
+  --glow:   0 0 8px rgba(0, 180, 216, .18);
+
+  /**
+   * 亮色下的品红必须大幅降饱和。
+   * 纯 #FF00FF 在白底上是最刺眼的一组配色之一（对比度虽高，但视觉重量过大，
+   * 会让整行文字被背景压住）。降到 200,0,200 并压透明度。
+   */
+  --fxwash-1: rgba(200, 0, 200, .05);
+  --fxwash-2: rgba(200, 0, 200, .09);
+  --fxwash-3: rgba(200, 0, 200, .14);
+  --fxwash-4: rgba(200, 0, 200, .30);
+
+  --row-hover: rgba(0, 180, 216, .06);
+  /* 白底 + 55% 黑遮罩 = 一片死灰，看不到下面的内容层次 */
+  --scrim: rgba(0, 0, 0, .32);
+
   --ok:   #16a34a;
   --warn: #ca8a04;
   --bad:  #dc2626;
@@ -137,7 +210,8 @@ html:not([data-theme="light"]) body::after {
   );
 }
 
-::selection { background: rgba(0, 255, 255, 0.25); color: #fff; }
+/* 选中色跟随 wash：亮底上用白字会完全看不清，所以文字色也要跟主题 */
+::selection { background: var(--wash-3); color: var(--fg); }
 
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--border-light); border-radius: 4px; }
@@ -246,13 +320,13 @@ nav { flex: 1; overflow-y: auto; padding: var(--s-4) var(--s-3) var(--s-6); }
   position: relative;
 }
 .navitem svg { flex: 0 0 15px; opacity: .7; }
-.navitem:hover { color: var(--neon); background: rgba(0, 255, 255, .05); }
+.navitem:hover { color: var(--neon); background: var(--wash-1); }
 .navitem:hover svg { opacity: 1; }
 /* 管理类用 fuchsia hover，与旧系统一致 */
 .navitem.fx:hover { color: var(--fuchsia); background: rgba(255, 0, 255, .05); }
 
 .navitem.on {
-  background: rgba(0, 255, 255, .12);
+  background: var(--wash-2);
   color: var(--neon);
 }
 .navitem.on svg { opacity: 1; }
@@ -339,6 +413,145 @@ nav { flex: 1; overflow-y: auto; padding: var(--s-4) var(--s-3) var(--s-6); }
 
 /* ---------- 5. Components ------------------------------------------------ */
 
+/* ── 表单控件基类（非原生外观的唯一来源）─────────────────────────────────
+
+   为什么统一放在这里，而不是各组件自己写 `.input { ... }`：
+   历史上 `.input` 在 10 个组件里各定义了一遍，尺寸、圆角、焦点样式
+   互相有小差异；更要命的是**没人处理 `appearance`**，于是
+   `<select>` 右侧的箭头、`<input type=file>` 的"选择文件"按钮、
+   `<textarea>` 的右下角缩放手柄，全部由操作系统按自己的语言绘制 ——
+   暗色主题下是一块白，亮色主题下是一套系统蓝。这就是"原生 UI"的来源。
+
+   本节的职责：把浏览器默认外观**彻底关掉**，换上本站的描边/填充/字体。
+   真正需要浮层的控件（select 的选项列表）无法靠 CSS 收敛，
+   由 `AppSelect.vue` 自绘组件承担。
+   ---------------------------------------------------------------------- */
+
+/**
+ * `color-scheme` 决定**浏览器自绘部分**的配色：
+ * 滚动条、日期选择器、自动填充背景、以及 form 控件在未覆盖样式时的默认色。
+ * 不声明它，暗色主题下滚动条仍是一条亮灰、自填充会出现刺眼的黄底。
+ */
+:root { color-scheme: dark; }
+[data-theme="light"] { color-scheme: light; }
+
+.input,
+.textarea,
+.select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-light);
+  border-radius: var(--r-md);
+  background: var(--elevated);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: var(--t-sm);
+  /* 关掉系统外观：iOS/Safari 尤其需要 -webkit-appearance */
+  appearance: none;
+  -webkit-appearance: none;
+  transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+/**
+ * 高度取 34px，不是 32。
+ *
+ * 历史上各组件自己写 `.input`，高度在 30/32/34 之间飘 —— 其中
+ * 抽屉里的表单（登录、安装、市场）用 34，列表页的筛选条用 30/32。
+ * 统一到 34 是取"多数派 + 表单舒适度"：32 在有多行表单的抽屉里偏挤。
+ * 紧凑场景用 `.input--sm`（30），只给筛选条这类横向排列的地方。
+ */
+.input { height: 34px; padding: 0 var(--s-4); }
+.input--sm { height: 30px; }
+
+/**
+ * textarea 必须显式声明 resize。
+ *
+ * 原生右下角的拖拽手柄是**系统绘制**的（几条斜线），关不掉外观也换不了颜色，
+ * 在暗色下是白底小三角。`resize: vertical` 保留纵向调整（这是真实需求：
+ * 贴长 JSON 时要能拉高），但没有那块手柄 —— 用户仍可拖动下边框。
+ * 想彻底去掉就用 `resize: none`，但那样长文本编辑会很难受，不取。
+ */
+.textarea {
+  display: block;
+  padding: var(--s-4);
+  line-height: 1.6;
+  resize: vertical;
+  max-height: 40vh;
+}
+
+/**
+ * select 的兜底样式。AppSelect 已接管全部下拉，这条只为将来
+ * 万一有人再写原生 `<select>` 时不至于完全裸奔 —— 箭头用背景图画。
+ */
+.select {
+  height: 32px;
+  padding: 0 var(--s-9) 0 var(--s-4);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6' width='9' height='6' fill='none' stroke='%238a8aa6' stroke-width='1.4'%3E%3Cpath d='M1 1l4 4 4-4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right var(--s-5) center;
+  cursor: pointer;
+}
+
+.input::placeholder,
+.textarea::placeholder { color: var(--fg-3); }
+
+.input:hover:not(:disabled),
+.textarea:hover:not(:disabled),
+.select:hover:not(:disabled) { border-color: var(--fg-3); }
+
+/**
+ * 焦点态用 outline 而不是 border-color：
+ * border 会改变盒模型宽度（1px→2px 时内容跳动），
+ * 而 outline 不影响布局。`outline-offset: -1px` 让它画在边框内侧。
+ */
+.input:focus-visible,
+.textarea:focus-visible,
+.select:focus-visible {
+  outline: 2px solid var(--neon);
+  outline-offset: -1px;
+  border-color: var(--neon);
+}
+
+.input:disabled,
+.textarea:disabled,
+.select:disabled {
+  color: var(--fg-4);
+  cursor: not-allowed;
+  opacity: .6;
+}
+
+/**
+ * 文件选择：原生 `<input type="file">` 的"选择文件 / 未选择文件"
+ * 是系统控件的内部结构，CSS 只能改按钮的颜色，改不了它的布局语言，
+ * 且在暗色主题下那块按钮恒为系统浅灰。
+ *
+ * 这里把控件**压成透明覆盖层**：外观由使用方的按钮负责，
+ * 点击事件仍落在真正的 input 上（`showPicker()` 不必要 —— 直接点覆盖层
+ * 就会打开系统文件对话框，这是原生行为，不要自己再实现一遍）。
+ */
+.file {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/**
+ * 打印与高对比度兜底：强制系统色时不要把控件画成看不见。
+ * `forced-colors` 下浏览器会忽略自绘背景，必须让它至少能辨认。
+ */
+@media (forced-colors: active) {
+  .input, .textarea, .select { border: 1px solid ButtonBorder; }
+  .input:focus-visible, .textarea:focus-visible, .select:focus-visible {
+    outline: 2px solid Highlight;
+  }
+}
+
 /* 卡片：旧系统的签名——卡片描边 + hover 时描边转霓虹 */
 .card {
   background: var(--card);
@@ -347,7 +560,7 @@ nav { flex: 1; overflow-y: auto; padding: var(--s-4) var(--s-3) var(--s-6); }
   overflow: hidden;
   transition: border-color .3s var(--ease);
 }
-.card:hover { border-color: rgba(0, 255, 255, .35); }
+.card:hover { border-color: var(--wash-4); }
 [data-theme="light"] .card:hover { border-color: rgba(0, 180, 216, .4); }
 
 .card > .hd {
@@ -442,13 +655,13 @@ nav { flex: 1; overflow-y: auto; padding: var(--s-4) var(--s-3) var(--s-6); }
   color: var(--neon);
 }
 .btn.pri {
-  background: rgba(0, 255, 255, .12);
+  background: var(--wash-2);
   border-color: var(--neon);
   color: var(--neon);
 }
 .btn.pri:hover {
-  background: rgba(0, 255, 255, .2);
-  box-shadow: 0 0 12px rgba(0, 255, 255, .3);
+  background: var(--wash-3);
+  box-shadow: var(--glow);
 }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--fg-2); }
 .btn.ghost:hover { background: var(--elevated); color: var(--neon); }
@@ -478,7 +691,7 @@ tbody td {
 }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr { transition: background var(--dur) var(--ease); }
-tbody tr:hover { background: rgba(26, 26, 36, .6); }
+tbody tr:hover { background: var(--row-hover); }
 [data-theme="light"] tbody tr:hover { background: rgba(0, 180, 216, .06); }
 .num { text-align: right; }
 
@@ -500,7 +713,7 @@ tbody tr:hover { background: rgba(26, 26, 36, .6); }
 .tag.warn { color: var(--warn); border-color: rgba(250, 204, 21, .35); background: rgba(250, 204, 21, .08); }
 .tag.bad  { color: var(--bad);  border-color: rgba(243, 139, 168, .35); background: rgba(243, 139, 168, .1); }
 .tag.info { color: var(--info); border-color: rgba(96, 165, 250, .35); background: rgba(96, 165, 250, .08); }
-.tag.neon { color: var(--neon); border-color: var(--neon-dim); background: rgba(0, 255, 255, .1); }
+.tag.neon { color: var(--neon); border-color: var(--neon-dim); background: var(--wash-2); }
 .tag.fx   { color: var(--fuchsia); border-color: var(--fuchsia-dim); background: rgba(255, 0, 255, .1); }
 
 /* KPI 卡 */
@@ -562,7 +775,7 @@ tbody tr:hover { background: rgba(26, 26, 36, .6); }
   border: 1px solid var(--border-light);
   border-left: 2px solid var(--neon);
   border-radius: var(--r-sm);
-  background: rgba(0, 255, 255, .04);
+  background: var(--wash-1);
   padding: var(--s-4) var(--s-5);
   font-size: var(--t-sm);
   color: var(--fg-2);
@@ -672,7 +885,7 @@ tbody tr:hover { background: rgba(26, 26, 36, .6); }
   gap: var(--s-4);
   justify-content: flex-end;
 }
-.scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); backdrop-filter: blur(4px); z-index: 55; }
+.scrim { position: fixed; inset: 0; background: var(--scrim); backdrop-filter: blur(4px); z-index: 55; }
 
 /* 页脚状态条 */
 .statusbar {

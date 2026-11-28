@@ -15,6 +15,7 @@
 
 export interface CatalogRowView {
   catalogPk: string;
+  accountPk: string;
   realModel: string;
   displayName: string;
   source: string;
@@ -41,6 +42,8 @@ export interface CatalogRefreshItem {
   accountPk: string;
   accountName?: string;
   ok: boolean;
+  /** 纯人工目录（如火山）被有意跳过，不算成功也不算失败。 */
+  skipped?: boolean;
   added?: number;
   unavailable?: number;
   unchanged?: number;
@@ -53,7 +56,7 @@ export interface CatalogRefreshItem {
 
 export interface CatalogRefreshResponse {
   results: CatalogRefreshItem[];
-  summary: { total: number; ok: number; failed: number };
+  summary: { total: number; ok: number; skipped: number; failed: number };
 }
 
 export interface SyncRunView {

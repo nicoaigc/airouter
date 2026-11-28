@@ -19,7 +19,7 @@ import {
   type EnabledResolution,
   type RetentionPolicy,
 } from '@airouter/storage';
-import { IdempotencyCache, RateLimiter, createCircuitBreaker, createInflightTracker, createRoundRobinCursor } from '@airouter/core';
+import { createInflightTracker, createRoundRobinCursor, IdempotencyCache, RateLimiter } from '@airouter/core';
 import type { CircuitBreaker, InflightTracker, RouteOrdering, RoundRobinCursor } from '@airouter/core';
 import type { deliver, StreamOpenOptions, StreamOpenResult } from '@airouter/upstream';
 import { registerAdminRoutes } from './admin-routes';
@@ -30,9 +30,11 @@ import { registerObservabilityRoutes } from './observability-routes';
 import { registerCircuitRoutes } from './circuit-routes';
 import { registerPortabilityRoutes } from './portability-routes';
 import { registerCatalogRoutes } from './catalog-routes';
+import { setupCircuitBreaker } from './circuit-policy';
 import { registerPluginRoutes } from './plugin-routes';
-import { createPluginHotLoader, type PluginHotLoader } from './plugin-hot-load';
+import { backfillAuthTypesFor, createPluginHotLoader, type PluginHotLoader } from './plugin-hot-load';
 import { createPluginAuthHost } from './plugin-auth-host';
+import { healSupplierStatusOfEnabledPlugins } from './plugin-supplier-heal';
 import { traceIdFor, markRequestStart } from './trace';
 import { createLegacyMarker } from './legacy-paths';
 import { hasBodyMethod, logPayloadTooLarge, payloadTooLargeBody } from './body-limit';
@@ -138,6 +140,13 @@ export interface BuildAppOptions {
    * 但运行时插件的安装/卸载必须知道落盘根目录，两个默认值写两遍迟早分叉。
    */
   runtimePlugins?: RuntimePluginRegistry;
+  /**
+   * 数据面说 OpenAI **Responses** 的插件 id（D-58）。
+   *
+   * 由服务入口从 `RESPONSES_PLUGINS` 解析后注入。不传 = 不桥接任何插件，
+   * 行为与改动前完全一致 —— 这样"没配这一项"绝不会改变既有通道的行为。
+   */
+  responsesChannels?: ReadonlySet<string>;
   /** 登录会话管理器；不传则每进程一个（进程重启后需重新登录） */
   loginSessions?: LoginSessionManager;
   /**
@@ -221,22 +230,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       disableRequestLogging: options.logRequests !== true,
     }),
   });
-  /**
-   * 熔断器与 round_robin 游标：**必须全进程共用同一实例**。
-   *
-   * 原先只在 options 传入时才共用，不传时两个 register* 各自 new 一个 ——
-   * 而 Anthropic 入口的注释明确写着「必须共用」。实际行为与注释相反：
-   * OpenAI 侧熔断了，Anthropic 侧还在打同一个 Key，熔断形同虚设。
-   *
-   * 定义在 buildApp 顶层（而非 if(options.database) 分支内），
-   * 是为了让数据面注入与 /circuits 只读端点引用同一份实例。
-   */
-  const sharedBreaker = options.breaker ?? createCircuitBreaker();
+  /** 熔断器全进程共用，并把账户级策略快照接进去（细节见 circuit-policy.ts） */
+  const { breaker: sharedBreaker, refresh: refreshCircuitPolicies } =
+    setupCircuitBreaker(app, options.breaker, options.database);
+  await refreshCircuitPolicies();
+
   const sharedRrCursor = options.rrCursor ?? createRoundRobinCursor();
   /** 在途计数同理：两条协议共用，least_conn 看到的才是真实负载 */
   const sharedInflight = options.inflight ?? createInflightTracker();
-  /** 暴露给管理面：策略变严后必须能看出「哪些 Key 被冻、还要等多久」 */
-  app.decorate('circuitBreaker', sharedBreaker);
 
   const registry = options.plugins ?? createPluginRegistry();
 
@@ -343,6 +344,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       host: pluginAuthHost,
       log: app.log,
     });
+    /* D-58 / D-66：启动期数据自愈（authType 补写、供应商误停用回滚）。
+       必须在启动后立刻做 —— 额度接口只读注册表、不触发热加载。 */
+    await backfillAuthTypesFor(options.database, rtLoad.loaded, app.log);
+    await healSupplierStatusOfEnabledPlugins(options.database, rtLoad.loaded, app.log);
     if (rtLoad.loaded.length > 0) {
       app.log.info({ loaded: rtLoad.loaded }, '[plugins] 运行时插件已加载');
     }
@@ -687,6 +692,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       rrCursor: sharedRrCursor,
       inflight: sharedInflight,
       runtimePlugins: runtimeRegistry,
+      ...(options.responsesChannels ? { responsesChannels: options.responsesChannels } : {}),
       ...(options.quota ? { quota: options.quota } : {}),
       limiter,
       idempotency: idemCache,
@@ -709,6 +715,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       rrCursor: sharedRrCursor,
       inflight: sharedInflight,
       runtimePlugins: runtimeRegistry,
+      ...(options.responsesChannels ? { responsesChannels: options.responsesChannels } : {}),
       ...(options.quota ? { quota: options.quota } : {}),
       limiter,
       idempotency: idemCache,
@@ -744,12 +751,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 无库时不注册，改由统一的 503 兜底回答，原因见 BuildAppOptions.database 的注释。
    */
   if (options.database) {
-    registerAdminRoutes(app, options.database);
+    registerAdminRoutes(app, options.database, { onCircuitPolicyChanged: refreshCircuitPolicies });
     registerObservabilityRoutes(app, options.database, options.retention);
     /** 熔断状态可观测性：策略变严后，必须能看出"哪些 Key 被冻、还要等多久" */
     registerCircuitRoutes(app, sharedBreaker, {
-      inflight: sharedInflight,
-      strategy: options.strategy ?? 'priority',
+      inflight: sharedInflight, strategy: options.strategy ?? 'priority', database: options.database,
     });
     registerPortabilityRoutes(app, options.database);
     registerCatalogRoutes(app, {

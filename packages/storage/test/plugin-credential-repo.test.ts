@@ -181,6 +181,35 @@ describe('C. 摘要不含任何 token', () => {
   });
 
   /**
+   * `expired=true` 不等于"要重新登录"：有 refresh token 的凭据会在下次
+   * 投递时自动续期。界面必须能拿到这个能力判定，否则会把人引去重复登录，
+   * 而一次性 refresh token 被新登录挤掉，反而真的登出。
+   */
+  it('autoRenewable 只看有没有 refresh token，与 expired 正交', async () => {
+    await setPluginCredential(db, {
+      pluginId: 'p', provider: 'with-refresh', accessToken: 'at',
+      refreshToken: 'rt', expiresAt: Date.now() - 1000,
+    } as never);
+    await setPluginCredential(db, {
+      pluginId: 'p', provider: 'without-refresh', accessToken: 'at',
+      expiresAt: Date.now() - 1000,
+    } as never);
+    await setPluginCredential(db, {
+      pluginId: 'p', provider: 'future', accessToken: 'at',
+      refreshToken: 'rt', expiresAt: Date.now() + 3600_000,
+    } as never);
+
+    const list = await listPluginCredentials(db, 'p');
+    const byProvider = Object.fromEntries(list.map((c) => [c.provider, c]));
+    expect(byProvider['with-refresh']!.expired).toBe(true);
+    expect(byProvider['with-refresh']!.autoRenewable).toBe(true);
+    expect(byProvider['without-refresh']!.expired).toBe(true);
+    expect(byProvider['without-refresh']!.autoRenewable).toBe(false);
+    expect(byProvider['future']!.expired).toBe(false);
+    expect(byProvider['future']!.autoRenewable).toBe(true);
+  });
+
+  /**
    * ── D-50：`expires: 0` 是"没有过期时间"的哨兵值，不是 1970 年 ──
    *
    * 社区插件（catpaw 三种登录方式、loomy 的手动粘贴分支）都用

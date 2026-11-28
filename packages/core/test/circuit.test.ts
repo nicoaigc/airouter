@@ -24,6 +24,9 @@ import {
   DEFAULT_CIRCUIT_POLICY,
   FREEZE_DURATIONS,
   BACKOFF_SCHEDULE_MS,
+  circuitPolicyFromConfig,
+  DEFAULT_CIRCUIT_CONFIG,
+  type CircuitPolicyConfig,
 } from '@airouter/core';
 
 const KEY = 'key-1';
@@ -259,6 +262,17 @@ describe('E. 运维可见性与重置', () => {
     expect(authOne.retryAfterMs).toBeGreaterThan(transientOne.retryAfterMs);
   });
 
+  it('listOpen 带上失败原因与冻结时间，供管理面解释"为什么被冻"', () => {
+    breaker.recordFailure(KEY, MODEL, 'bad_request', { kind: 'http_4xx', statusCode: 402 });
+    const [entry] = breaker.listOpen();
+    expect(entry!.lastErrorClass).toBe('bad_request');
+    expect(entry!.lastErrorKind).toBe('http_4xx');
+    expect(entry!.lastStatusCode).toBe(402);
+    expect(entry!.frozenAt).not.toBeNull();
+    expect(entry!.lastFailedAt).not.toBeNull();
+    expect(entry!.frozenAt).toBe(entry!.lastFailedAt);
+  });
+
   it('reset 单个 (key, model) 只清那一个', () => {
     breaker.recordFailure(KEY, MODEL, 'transient');
     breaker.recordFailure(KEY, 'model-b', 'transient');
@@ -279,5 +293,86 @@ describe('E. 运维可见性与重置', () => {
     breaker.recordFailure(KEY, MODEL, 'transient');
     breaker.reset();
     expect(breaker.size()).toBe(0);
+  });
+});
+
+describe('G. 账户级熔断策略配置', () => {
+  const config = (over: Partial<CircuitPolicyConfig> = {}): CircuitPolicyConfig => ({
+    ...DEFAULT_CIRCUIT_CONFIG, ...over,
+  });
+
+  it('默认秒制配置展开后与全局默认策略等价', () => {
+    const p = circuitPolicyFromConfig(DEFAULT_CIRCUIT_CONFIG);
+    expect(p.enabled).toBe(true);
+    expect(p.freezeDurations.transient).toBe(FREEZE_DURATIONS.transient);
+    expect([...p.backoffScheduleMs]).toEqual([...BACKOFF_SCHEDULE_MS]);
+    expect(p.escalationFreezeMs).toBe(DEFAULT_CIRCUIT_POLICY.escalationFreezeMs);
+    expect(freezeMsFor('transient', 3, p)).toBe(freezeMsFor('transient', 3));
+  });
+
+  it('改了基础冻结秒数，退避阶梯按同一基数等比放大', () => {
+    const p = circuitPolicyFromConfig(config({
+      transientFreezeSeconds: 300, failureThreshold: 100, escalationFreezeSeconds: 3600,
+    }));
+    expect([...p.backoffScheduleMs]).toEqual([300_000, 600_000, 1_200_000, 2_400_000, 2_400_000]);
+    // 若沿用默认阶梯，第 2 次会比第 1 次还短 —— 这里必须单调不减
+    expect(freezeMsFor('transient', 2, p)).toBeGreaterThanOrEqual(freezeMsFor('transient', 1, p));
+  });
+
+  it('升级阈值真正生效：达到阈值后直接跳到封顶冻结', () => {
+    const p = circuitPolicyFromConfig(config({
+      transientFreezeSeconds: 60, failureThreshold: 3, escalationFreezeSeconds: 600,
+    }));
+    // 第 1、2 次都是 60s（阶梯索引从 failures-2 开始），第 3 次达到阈值直接封顶
+    expect(freezeMsFor('transient', 2, p)).toBe(60_000);
+    expect(freezeMsFor('transient', 3, p)).toBe(600_000);
+    expect(freezeMsFor('transient', 8, p)).toBe(600_000);
+  });
+
+  it('不同 Key 用不同策略：A 关闭熔断，B 用 300 秒冻结', () => {
+    const b = createCircuitBreaker();
+    const policies = new Map([
+      ['a', circuitPolicyFromConfig(config({ enabled: false }))],
+      ['b', circuitPolicyFromConfig(config({ transientFreezeSeconds: 300 }))],
+    ]);
+    b.setPolicyResolver((keyPk) => policies.get(keyPk));
+
+    b.recordFailure('a', MODEL, 'transient');
+    expect(b.decide('a', MODEL)).toMatchObject({ allow: true, status: 'closed' });
+    expect(b.snapshot('a', MODEL).failures).toBe(0);
+
+    b.recordFailure('b', MODEL, 'transient');
+    const d = b.decide('b', MODEL);
+    expect(d.allow).toBe(false);
+    expect(d.retryAfterMs).toBeGreaterThan(290_000);
+    expect(b.policyFor('b').freezeDurations.transient).toBe(300_000);
+    // 没配的 Key 回退默认策略
+    expect(b.policyFor('c').freezeDurations.transient).toBe(FREEZE_DURATIONS.transient);
+  });
+
+  it('冻结期间改成禁用：下一次 decide 立即放行并清掉旧状态', () => {
+    const b = createCircuitBreaker();
+    b.recordFailure(KEY, MODEL, 'transient');
+    expect(b.decide(KEY, MODEL).allow).toBe(false);
+
+    b.setPolicyResolver(() => circuitPolicyFromConfig(config({ enabled: false })));
+    expect(b.decide(KEY, MODEL)).toMatchObject({ allow: true, status: 'closed' });
+    expect(b.snapshot(KEY, MODEL).frozenForMs).toBeNull();
+    expect(b.snapshot(KEY, MODEL).failures).toBe(0);
+  });
+
+  it('半开恢复阈值按账户策略取值', () => {
+    const b = createCircuitBreaker();
+    b.setPolicyResolver(() => circuitPolicyFromConfig(config({ successThreshold: 2 })));
+    b.recordFailure(KEY, MODEL, 'transient');
+    // 快进到半开
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 120_000);
+    expect(b.decide(KEY, MODEL).status).toBe('half_open');
+    b.recordSuccess(KEY, MODEL);
+    expect(b.snapshot(KEY, MODEL).status).toBe('half_open');
+    b.recordSuccess(KEY, MODEL);
+    expect(b.snapshot(KEY, MODEL).status).toBe('closed');
+    vi.useRealTimers();
   });
 });

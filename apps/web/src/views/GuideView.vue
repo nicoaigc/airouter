@@ -127,7 +127,7 @@ msg = client.messages.create(
         <div>
           <h3 class="step__title">创建客户端 Key</h3>
           <p class="step__body">
-            到 <a href="#/client-keys" class="link">API Keys</a> 新建。
+            到 <a href="/client-keys" class="link" data-route>API Keys</a> 新建。
             <strong>明文只在创建时显示一次</strong>，之后只能看到掩码，请立即保存。
           </p>
         </div>
@@ -137,8 +137,8 @@ msg = client.messages.create(
         <div>
           <h3 class="step__title">配置上游与别名</h3>
           <p class="step__body">
-            在 <a href="#/suppliers" class="link">供应商</a> 填 base URL 与上游 Key，
-            再到 <a href="#/routing" class="link">智能路由</a> 建立「别名 → 真实模型」绑定。
+            在 <a href="/suppliers" class="link" data-route>供应商</a> 填 base URL 与上游 Key，
+            再到 <a href="/routing" class="link" data-route>智能路由</a> 建立「别名 → 真实模型」绑定。
             <strong>选路只认绑定</strong>，模型目录只用于展示与下拉选择。
           </p>
         </div>
@@ -175,10 +175,10 @@ msg = client.messages.create(
 
     <h2 class="section-title">4 · 排障入口</h2>
     <div class="links">
-      <a href="#/overview" class="link-card">总览 · 成功率与用量 <span>→</span></a>
-      <a href="#/logs" class="link-card">请求日志 · 请求画像 <span>→</span></a>
-      <a href="#/alerts" class="link-card">告警 · 派生规则 <span>→</span></a>
-      <a href="#/config" class="link-card">系统配置 · 导入导出 <span>→</span></a>
+      <a href="/overview" class="link-card" data-route>总览 · 成功率与用量 <span>→</span></a>
+      <a href="/logs" class="link-card" data-route>请求日志 · 请求画像 <span>→</span></a>
+      <a href="/alerts" class="link-card" data-route>告警 · 派生规则 <span>→</span></a>
+      <a href="/config" class="link-card" data-route>系统配置 · 导入导出 <span>→</span></a>
     </div>
     <p class="note">
       请求与响应<strong>正文从不落库</strong>（D-14）。日志里只有请求画像（消息条数、体积、是否含图），

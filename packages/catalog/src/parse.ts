@@ -49,7 +49,7 @@ export function assertCatalogPath(baseUrl: string): string {
   const path = M0_DEFAULT_OUTBOUND_POLICY.allowedPath;
   if (!path.endsWith('/v1/models')) throw new CatalogParseError('invalid_catalog_path');
 
-  // 与 upstream 的 buildUpstreamUrl 同源规则：base 已含 /v1 时不再重复加
-  if (base.endsWith('/v1')) return base + path.slice('/v1'.length);
+  // 与 upstream 的 buildUpstreamUrl 同源规则：base 以 /v\d+ 结尾（版本已填）时不再重复加
+  if (/\/v\d+$/.test(base)) return base + path.slice('/v1'.length);
   return base + path;
 }

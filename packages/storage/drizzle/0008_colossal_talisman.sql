@@ -1,0 +1,1 @@
+ALTER TABLE "client_api_keys" ADD COLUMN "secret_plain" text;

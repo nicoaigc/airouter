@@ -1,0 +1,59 @@
+{
+  "id": "minimax",
+  "version": "0.2.10",
+  "description": "本地安装的运行时插件（minimax）",
+  "protocols": [
+    "openai_chat",
+    "anthropic_messages"
+  ],
+  "origin": {
+    "package": "@magpie-community/opencode-minimax-auth",
+    "channel": "npm",
+    "npmVersion": "0.2.10",
+    "installedAt": "2026-11-28T05:57:08.362Z"
+  },
+  "permissions": {
+    "readablePaths": [],
+    "allowedOutboundHosts": [
+      "account.minimax.cn",
+      "account.minimax.io",
+      "agent.minimax.cn",
+      "agent.minimax.io",
+      "agent.minimaxi.com",
+      "local",
+      "platform.minimax.io",
+      "www.minimaxi.com"
+    ],
+    "mayDecryptSecrets": false,
+    "mayReadSystemCredentials": false
+  },
+  "runtime": {
+    "kind": "esm",
+    "entry": "index.mjs",
+    "sha256": "f03c35942e4b0f6b6549e06e0f03a28f05f9cd8f60dbfd5a21e98ca674173a09",
+    "providers": [
+      "minimax-code",
+      "minimax-code-global"
+    ],
+    "loginHints": [],
+    "files": [
+      {
+        "name": "connector-tools.mjs",
+        "sha256": "18460bc35304421729791ef35991932dc1fa76440c69293957aa6eba8600bf03"
+      },
+      {
+        "name": "matrix-tools.json",
+        "sha256": "1650b31dcd168343c89a0455d3766d0fc10a4bb75e5a035d35a2ae539d366bfd"
+      },
+      {
+        "name": "native.mjs",
+        "sha256": "f4cd190a3dd825b120952f30ae6d81ad7ddcafcc81ab220b5e678f2bbb5f3120"
+      },
+      {
+        "name": "web-tools.mjs",
+        "sha256": "552428499b1d96ab71d4e62846280b13c781faac58a526329112439e87892a52"
+      }
+    ]
+  },
+  "originalFilename": "minimax.mjs"
+}

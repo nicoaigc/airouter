@@ -9,12 +9,21 @@
 import { onMounted, ref, computed } from 'vue';
 import { api, ApiError, type AlertsResponse, type AlertSeverity } from '../api/client';
 import AppButton from '../components/AppButton.vue';
+import AppSelect from '../components/AppSelect.vue';
 
 const data = ref<AlertsResponse | null>(null);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const windowKey = ref<'1h' | '24h' | '7d'>('24h');
 const severityFilter = ref<'all' | AlertSeverity>('all');
+
+/** 级别选项：非原生下拉需要 value/label 结构，与模板里的 option 子节点不能共用 */
+const SEVERITY_OPTIONS = [
+  { value: 'all', label: '全部' },
+  { value: 'critical', label: '严重' },
+  { value: 'warning', label: '警告' },
+  { value: 'info', label: '提示' },
+];
 
 const WINDOWS: Record<'1h' | '24h' | '7d', { label: string; ms: number }> = {
   '1h': { label: '1 小时', ms: 3600_000 },
@@ -118,12 +127,7 @@ function fmtRate(v: number | null): string {
       <div class="toolbar">
         <label class="filter">
           <span class="filter__label">级别</span>
-          <select v-model="severityFilter" class="input input--sm">
-            <option value="all">全部</option>
-            <option value="critical">严重</option>
-            <option value="warning">警告</option>
-            <option value="info">提示</option>
-          </select>
+          <AppSelect v-model="severityFilter" size="sm" aria-label="按告警级别筛选" :options="SEVERITY_OPTIONS" />
         </label>
         <span class="toolbar__count">{{ visible.length }} 条</span>
         <span class="toolbar__range mono">{{ fmtTime(data.from) }} — {{ fmtTime(data.to) }}</span>
@@ -194,12 +198,6 @@ function fmtRate(v: number | null): string {
 .toolbar { display: flex; align-items: flex-end; gap: var(--s-5); margin-bottom: var(--s-5); }
 .filter { display: flex; flex-direction: column; gap: var(--s-2); }
 .filter__label { font-size: var(--t-2xs); color: var(--fg-4); letter-spacing: 0.06em; }
-.input {
-  height: 30px; padding: 0 var(--s-4); border-radius: var(--r-md);
-  border: 1px solid var(--border-light); background: var(--elevated);
-  color: var(--fg); font-family: inherit; font-size: var(--t-sm);
-}
-.input:focus-visible { outline: 2px solid var(--neon); outline-offset: -1px; }
 .toolbar__count { font-size: var(--t-sm); color: var(--fg-3); }
 .toolbar__range { margin-left: auto; font-size: var(--t-sm); color: var(--fg-4); }
 .mono { font-family: var(--font); }

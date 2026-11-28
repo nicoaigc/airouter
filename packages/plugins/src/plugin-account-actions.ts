@@ -24,7 +24,9 @@
  */
 
 import type { LoadedRuntimePlugin, RuntimeAuth } from './runtime';
-import { refreshRuntimeAuth } from './runtime-adapter';
+import {
+  refreshRuntimeAuth, refreshFailureDetail, expiredCredentialReason,
+} from './runtime-adapter';
 import type { CredentialStorePort } from './runtime-dispatch';
 import { toRuntimeAuth, normalizeExpires } from './runtime-dispatch';
 
@@ -115,7 +117,9 @@ async function credentialFor(
   let refreshed = false;
 
   if (needsRefresh) {
-    const next = await refreshRuntimeAuth(input.plugin, auth, provider).catch(() => undefined);
+    let refreshError: unknown;
+    const next = await refreshRuntimeAuth(input.plugin, auth, provider)
+      .catch((err: unknown) => { refreshError = err; return undefined; });
     if (next) {
       auth = next;
       refreshed = true;
@@ -136,9 +140,9 @@ async function credentialFor(
       return {
         ok: false,
         kind: 'refresh_failed',
-        message:
-          `credential for "${provider}" expired at ${new Date(expires).toISOString()} `
-          + 'and could not be refreshed; log in again',
+        message: expiredCredentialReason(
+          provider, expires, refreshError === undefined ? undefined : refreshFailureDetail(refreshError),
+        ),
       };
     }
   }

@@ -103,6 +103,19 @@ interface SessionRecord {
   /** 本次登录要写入哪个凭据槽位（D-37），成功落库时由调用方读取 */
   slot: string;
   methodLabel: string;
+  /**
+   * 登录方式的类型（`oauth` / `api`），**不是**结果状态。
+   *
+   * 这两个词在这套插件里极易混淆，记一处就够：
+   *   · `method.type`      = 登录方式：`oauth`（浏览器/桌面端换 token）
+   *                         还是 `api`（粘贴 API key / 长期 JWT）
+   *   · `AuthorizeResult.type` = 结果状态：`success` / `failed`
+   *
+   * 凭据归一时要用的是**前者**：插件在 `loader()` / `usage()` 里判
+   * `auth.type === 'api'`，判的正是这个。拿结果状态去顶，
+   * 会得到"登录成功但一查额度就是空"的错位。
+   */
+  methodType: string | undefined;
   state: LoginState;
   url: string | null;
   instructions: string | null;
@@ -234,6 +247,7 @@ export class LoginSessionManager {
       provider,
       slot,
       methodLabel: method.label ?? `method #${methodIndex}`,
+      methodType: typeof method.type === 'string' ? method.type : undefined,
       /**
        * 初始状态看 `method`：
        *  - `code`  → 等用户填验证码
@@ -327,13 +341,19 @@ export class LoginSessionManager {
    *
    * 单独一个方法而不是让路由自己读 `auth`：凭据只应被取用一次，
    * 取完即从会话里抹掉，避免它在内存里比需要的活得更久。
+   *
+   * 返回前把 `methodType` 并进 `auth`（D-58）：落库方需要知道"这次登录
+   * 走的是 `oauth` 还是 `api` 方式"，那是唯一可靠的鉴权类型来源 ——
+   * 插件返回的 `type` 是结果状态（恒为 `'success'`），token 长相也不能判
+   * （autoclaw 的 OAuth token 同样是 JWT）。并进去而不是改方法签名，
+   * 是为了让既有调用点与测试替身一行不用改。
    */
   consumeAuth(sessionId: string): RuntimeAuth | null {
     const rec = this.sessions.get(sessionId);
     if (!rec || rec.state !== 'success' || !rec.auth) return null;
     const auth = rec.auth;
     rec.auth = null;
-    return auth;
+    return rec.methodType ? { ...auth, methodType: rec.methodType } : auth;
   }
 
   discard(sessionId: string): boolean {

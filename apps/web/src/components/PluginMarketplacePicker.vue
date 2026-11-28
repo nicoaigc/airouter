@@ -14,6 +14,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { api, ApiError, type MarketplaceEntry, type MarketplaceList } from '../api/client';
 import AppButton from '../components/AppButton.vue';
+import AppCheckbox from './AppCheckbox.vue';
 
 const emit = defineEmits<{ select: [entry: MarketplaceEntry] }>();
 defineProps<{ busy?: boolean }>();
@@ -86,10 +87,9 @@ const staleHint = computed<string | null>(() => {
       <AppButton variant="ghost" :loading="refreshing" @click="load(true)">刷新目录</AppButton>
     </div>
 
-    <label class="market__filter">
-      <input v-model="onlyNotInstalled" type="checkbox" />
-      <span>只看未安装</span>
-    </label>
+    <div class="market__filter">
+      <AppCheckbox v-model="onlyNotInstalled" label="只看未安装" />
+    </div>
 
     <p v-if="staleHint" class="market__stale">! {{ staleHint }}</p>
     <div v-if="error" class="err" role="alert">{{ error }}</div>
@@ -137,12 +137,6 @@ const staleHint = computed<string | null>(() => {
 .market { display: flex; flex-direction: column; gap: var(--s-4); }
 .market__bar { display: flex; gap: var(--s-3); align-items: center; }
 .market__bar .input { flex: 1; }
-.input {
-  height: 34px; padding: 0 var(--s-4);
-  background: var(--elevated); border: 1px solid var(--border-light); border-radius: var(--r-md);
-  color: var(--fg); font-family: inherit; font-size: var(--t-sm);
-}
-.input:focus-visible { outline: 2px solid var(--neon); outline-offset: 1px; }
 .market__filter {
   display: flex; align-items: center; gap: var(--s-3);
   font-size: var(--t-sm); color: var(--fg-3); cursor: pointer;

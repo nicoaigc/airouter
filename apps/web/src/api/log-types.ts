@@ -50,6 +50,18 @@ export interface RequestLogRow {
   errorSource: string | null;
   usageMode: string;
   requestShape: Record<string, unknown> | null;
+  /**
+   * 仅 all_failed：每个候选的失败摘要（与 503 响应 details.candidates 同源）。
+   * 成功请求与其它失败类型为 null。
+   */
+  failureCandidates?: Array<{
+    key?: string;
+    account?: string;
+    model?: string;
+    kind: string;
+    status?: number;
+    reason: string;
+  }> | null;
 }
 
 export interface StatsResponse {
@@ -75,4 +87,31 @@ export interface StatsResponse {
   avgLatencyMs: number | null;
   successRate: number | null;
   byUsageMode: Array<{ mode: string; requests: number; inputTokens: number; outputTokens: number }>;
+  /**
+   * 按模型别名的消耗（D-67）。
+   *
+   * 来自**明细表**，所以含失败请求 —— 与 `byUsageMode`（聚合表，不含失败）
+   * 不是一个口径。「这个别名花了多少」必须算上失败尝试，否则路由配错
+   * 导致的反复失败会显示成零消耗，看起来像"没人用"。
+   *
+   * `alias` 为 `(unknown)` 表示 D-54 之前的历史行（那时没记 model 列）。
+   */
+  byAlias: Array<{
+    alias: string;
+    requests: number;
+    success: number;
+    failed: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+  }>;
+  /** 按客户端 Key 的消耗，`clientKeyPk` 为 null 表示请求没落到具体 Key */
+  byClientKey: Array<{
+    clientKeyPk: string | null;
+    requests: number;
+    success: number;
+    failed: number;
+    inputTokens: number;
+    outputTokens: number;
+  }>;
 }

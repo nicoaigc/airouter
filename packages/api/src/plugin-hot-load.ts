@@ -265,6 +265,96 @@ export async function ensurePluginAccounts(
   return created;
 }
 
+/**
+ * 给"修复前登录"的凭据补 `authType` 标记（D-58）。
+ *
+ * ── 为什么需要这一步 ──
+ * `authType` 决定 `toRuntimeAuth` 给插件的 `auth.type` 是 `'oauth'` 还是
+ * `'api'`。API-key 系插件（当前只有 astudio）的 `loader()` / `usage()` /
+ * `models()` 第一行都是 `if (auth?.type !== "api" || !auth.key) return {}` ——
+ * 标记缺失时它们把自己判成未登录，额度恒为空对象、投递恒 `no_fetch`。
+ *
+ * 而 `authType` 是从**登录时的 `method.type`** 记下来的，所以在这个字段
+ * 存在之前登录的账号，库里永远没有它 —— 重新登录才能补。
+ * 让使用者为了一个内部标记去重登一次，是把实现细节的代价转嫁给他。
+ *
+ * ── 判据为什么是 `metadata` 而不是别的 ──
+ * 只有 API-key 系插件会用 `metadata` 承载"凭据之外的账号面材料"
+ * （astudio 在里面放 Cookie 会话，供 usage / checkin 用）。
+ * OAuth 系插件的附加字段一律平铺（`device_id` / `source` / `userId`），
+ * 从不嵌套 `metadata`。所以：
+ *
+ *   meta.metadata 存在 + authType 缺失  →  来自一次旧版登录的 API-key 凭据
+ *
+ * ⚠️ 这个判据是**约定**，不是类型约束。所以只在两个条件同时成立时才补，
+ * 且**只补不删**：任何已有 `authType` 的行原样不动。判错的后果是某个
+ * OAuth 插件被当成 api 型（它会因为 `!auth.key` 守卫仍然拿到 token，
+ * 行为退化但不崩），比"额度永远查不到"轻。
+ */
+export async function backfillAuthType(
+  db: Database,
+  pluginId: string,
+  log?: { info: (obj: Record<string, unknown>, msg: string) => void },
+): Promise<number> {
+  const creds = await listPluginCredentials(db, pluginId);
+  let patched = 0;
+  for (const c of creds) {
+    const slot = c.slot ?? DEFAULT_PLUGIN_SLOT;
+    const full = await getPluginCredential(db, pluginId, c.provider, slot);
+    if (!full) continue;
+    const meta = full.meta ?? null;
+    /* 已有标记（无论值是什么）一律不动 —— 自愈只能补，不能改写既有判断 */
+    if (!meta || meta.authType !== undefined) continue;
+    /* 没有任何 metadata 的行不动：那是 OAuth 系插件的正常形状 */
+    if (meta.metadata === undefined || meta.metadata === null) continue;
+    await setPluginCredential(db, {
+      pluginId,
+      provider: c.provider,
+      slot,
+      accessToken: full.accessToken,
+      refreshToken: full.refreshToken,
+      expiresAt: full.expiresAt,
+      accountId: full.accountId,
+      meta: { ...meta, authType: 'api' },
+    });
+    patched += 1;
+  }
+  if (patched > 0) {
+    log?.info(
+      { pluginId, patched },
+      '[plugins] 已给旧版登录的 API-key 凭据补 authType 标记（否则额度/投递会判成未登录）',
+    );
+  }
+  return patched;
+}
+
+/**
+ * 批量补写：启动加载完成后对全部已加载插件跑一遍。
+ *
+ * 独立成一个入口而不是让 `app.ts` 自己写 for 循环 + try/catch：
+ * `app.ts` 已经 800 行贴顶（门禁硬限），而这段逻辑与 `backfillAuthType`
+ * 同属"存量数据修补"，放一起才找得到。逐个插件吞掉异常 ——
+ * 一个插件的凭据行有问题，不该让其它插件的修补也停掉。
+ */
+export async function backfillAuthTypesFor(
+  db: Database,
+  pluginIds: readonly string[],
+  log?: {
+    info: (obj: Record<string, unknown>, msg: string) => void;
+    warn: (obj: Record<string, unknown>, msg: string) => void;
+  },
+): Promise<number> {
+  let total = 0;
+  for (const id of pluginIds) {
+    try {
+      total += await backfillAuthType(db, id, log);
+    } catch (err) {
+      log?.warn({ pluginId: id, err: (err as Error).message }, '[plugins] authType 补写失败（不影响启动）');
+    }
+  }
+  return total;
+}
+
 export function createPluginHotLoader(opts: HotLoaderOptions): PluginHotLoader {
   const { db, runtimeRegistry, pluginDir, host, log } = opts;
   const root = runtimeRootOf(pluginDir);
@@ -353,6 +443,8 @@ export function createPluginHotLoader(opts: HotLoaderOptions): PluginHotLoader {
        * 相比"有一份可用 token 却永远用不上"，这个成本可以接受。
        */
       const accountsCreated = await ensurePluginAccounts(db, pluginId, entry.manifest, log);
+      /* D-58：顺带补齐旧版登录缺的 authType（只补不改，见函数注释） */
+      await backfillAuthType(db, pluginId, log);
       return accountsCreated > 0
         ? { ok: true, status: 'already_loaded', accountsCreated }
         : { ok: true, status: 'already_loaded' };
@@ -410,6 +502,8 @@ export function createPluginHotLoader(opts: HotLoaderOptions): PluginHotLoader {
     log?.info({ pluginId, providers }, '[plugins] 插件已热加载，无需重启即可登录/投递');
 
     const accountsCreated = await ensurePluginAccounts(db, pluginId, disk.manifest, log);
+    /* D-58：同上，补齐旧版登录缺的 authType */
+    await backfillAuthType(db, pluginId, log);
     return { ok: true, status: 'loaded', accountsCreated };
   }
 

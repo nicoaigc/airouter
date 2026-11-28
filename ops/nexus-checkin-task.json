@@ -1,0 +1,23 @@
+{
+  "name": "AIRouter 插件每日签到",
+  "type": "http",
+  "enabled": true,
+  "schedule": "10 9 * * *",
+  "timezone": "Asia/Shanghai",
+  "config": {
+    "method": "POST",
+    "url": "http://127.0.0.1:39000/api/v1/admin/plugins/checkin-all",
+    "headers": {
+      "X-Airouter-Local": "1",
+      "Content-Type": "application/json"
+    },
+    "json_body": {},
+    "timeout": 120,
+    "expected_status": [200]
+  },
+  "timeout": 180,
+  "retries": 0,
+  "retry_backoff": 0,
+  "description": "调用 AIRouter 的 POST /api/v1/admin/plugins/checkin-all，一次签完全部已登录的插件账号。网关串行执行（避上游限流），部分失败仍返回 200，需看返回体 counts.failed / allOk。不重试。",
+  "tags": ["aiRouter", "plugin", "checkin", "daily"]
+}

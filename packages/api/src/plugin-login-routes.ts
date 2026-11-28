@@ -31,6 +31,7 @@ import {
 } from '@airouter/storage';
 import { traceIdFor } from './trace';
 import { pluginSlotContext } from './plugin-slot-context';
+import { refreshCapable } from './plugin-refresh-capability';
 import type { PluginHotLoader } from './plugin-hot-load';
 
 /** 管理面前缀（与 plugin-routes.ts 保持一致） */
@@ -267,6 +268,38 @@ export function registerPluginLoginRoutes(
         ));
       }
 
+      /**
+       * ── `start` 直接 success 时也必须落库（`api` 型插件的唯一路径）──
+       *
+       * 落库原先只发生在 poll 端点里（「成功时顺手落库」），那对
+       * `oauth` / `code` 型是够的：它们 start 只会返回 `pending` /
+       * `awaiting_input`，前端必然轮询，poll 那一趟就把凭据写进去了。
+       *
+       * 但 `api` 型（粘贴 key / 长期 token）的 `authorize` **同步**返回
+       * `{ type: 'success' }`，于是 `started.view.state === 'success'`。
+       * 前端在 `startLogin` 里看到 success 就直接
+       * 「toast → emit('changed') → load()」，**不启动轮询** ——
+       * 所以 poll 端点永远不会被调用，凭据永远不会落库。
+       *
+       * 表现是：界面提示「登录成功」，回到账号列表仍然「未登录」。
+       * 这个 bug 只影响 api 型插件，oauth 型的登录流程看起来完全正常，
+       * 因此很容易被当成"插件自己的问题"去查。
+       *
+       * 立即落库也顺手去掉了一个隐含假设：会话内存里的凭据必须
+       * 活到前端来 poll 为止（进程重启就丢）。
+       */
+      if (started.view.state === 'success') {
+        /**
+         * 与 poll 端点同一条路径、同一个 `consumeAuth`。
+         * 它会把 `rec.auth` 置空，所以紧接着的 poll 再取是 null，
+         * **不会写第二遍** —— 幂等性由会话层保证，这里不需要额外去重。
+         */
+        const auth = sessions.consumeAuth(started.view.sessionId);
+        if (auth) {
+          await persistLoginAuth(db, started.view.pluginId, started.view.provider, started.view.slot, auth);
+        }
+      }
+
       return started.view;
     })
   );
@@ -384,9 +417,19 @@ export function registerPluginLoginRoutes(
     })
   );
 
-  /** 当前全部运行时插件的凭据状态（总览页用，不含 token） */
+  /** 当前全部运行时插件的凭据状态（登录抽屉用，不含 token） */
   app.get(`${P}/plugin-credentials`, (req, reply) =>
-    guard(req, reply, async () => ({ data: await listAllPluginCredentials(db) }))
+    guard(req, reply, async () => ({
+      data: (await listAllPluginCredentials(db)).map((c) => ({
+        ...c,
+        /**
+         * 有 refresh token 不等于续得回来：插件没实现 auth.refresh 时
+         * 投递只会得到 refresh_failed，界面不能说「下次请求自动续期」。
+         */
+        canAutoRefresh: c.autoRenewable
+          && refreshCapable(opts.runtimeRegistry, c.pluginId, c.provider),
+      })),
+    }))
   );
 
   return sessions;
@@ -398,6 +441,28 @@ export function registerPluginLoginRoutes(
  * `meta` 只保留**插件自己给的**附加字段（`device_id` / `uid` 等），
  * 但要把 access/refresh/expires/accountId 剔掉 —— 它们有专用列，
  * 混进 meta 会产生两份可能不一致的真相。
+ *
+ * ── 为什么同时认 `key` 与 `metadata`（D-58）──
+ * 插件生态有两套登录结果契约，凭据字段名不同：
+ *
+ *   · OAuth 系（autoclaw / codearts / loomy / minimax / catpaw / workbuddy）
+ *     返回 `{ type: "success", access, refresh, expires }`
+ *   · API-key 系（magpie/OpenCode 的 API-key 插件，当前只有 astudio）
+ *     返回 `{ type: "success", key, metadata }`
+ *
+ * ⚠️ 两族的 `type` **都是** `"success"` —— 它是**结果状态**，不是鉴权方式。
+ * 插件在 `loader()` / `usage()` 里判的 `auth.type === "api"` 是另一件事，
+ * 两者同名不同义。第一版把登录结果的 `type` 当成鉴权类型记下来，
+ * 结果什么都记不到（值恒为 `'success'`），表现为"登录成功、查额度却为空"。
+ *
+ * 宿主此前只读 `access`，于是 API-key 系插件**登录显示成功、token 却落成
+ * 空串**（`hasAccess` 的判据是 `accessToken.length > 0`，立刻暴露成
+ * "登录成功了但没登录上"）。这不是插件写错 —— `key` 是 magpie 的既有约定，
+ * 由本层做归一化才符合"宿主适配生态"的分层。
+ *
+ * `metadata` 不展开、原样进 meta：它是插件自定义的附加数据
+ * （astudio 在此放账号面的 Cookie 会话），投递时 `toRuntimeAuth`
+ * 会把它摊回顶层供插件自己读。
  */
 export async function persistLoginAuth(
   db: Database,
@@ -406,19 +471,48 @@ export async function persistLoginAuth(
   slot: string,
   auth: Record<string, unknown>,
 ): Promise<void> {
-  const { access, refresh, expires, accountId, email, account_id, uid, type, ...rest } = auth;
+  const { access, key, refresh, expires, accountId, email, account_id, uid, type, metadata, methodType, ...rest } = auth;
   void email;
   void account_id;
-  void type;
+  void type; /* 结果状态（'success'/'failed'），不是鉴权类型，见下方注释 */
+
+  /**
+   * ── 凭据的鉴权类型：认 `methodType`，不认 `type` ──
+   *
+   * 这里踩过一次坑，值得写清楚。同一个词在插件生态里有两个意思：
+   *
+   *   `auth.type`       登录**结果状态**：`'success'` / `'failed'`（恒为 success）
+   *   `method.type`     登录**方式**：`'oauth'`（浏览器/桌面端换 token）
+   *                     还是 `'api'`（粘贴 API key / 长期 JWT）
+   *
+   * 插件在 `loader()` / `usage()` / `models()` 里判的是**后者**：
+   *   `if (auth?.type !== "api" || !auth.key) return {}`
+   *
+   * 第一版拿登录结果的 `type` 当鉴权类型记下来，结果一个都记不到
+   * （值恒为 `'success'`），表现为"登录成功、但一查额度就是空对象"。
+   *
+   * 也不能靠 token 长相猜：autoclaw 的 OAuth access token **同样是 JWT**
+   * （实测 377 字符、三段式），猜错会让 6 个正常插件集体失效。
+   * `methodType` 由会话层从 `methods[i].type` 原样带下来，这是唯一可靠的来源。
+   *
+   * 只在 `'api'` 时落库：`'oauth'` 是缺省（`toRuntimeAuth` 缺省即 oauth），
+   * 写进去只会改变既有凭据行的形状，没有收益。
+   */
+  const authType = methodType === 'api' ? ('api' as const) : undefined;
+
+  const extra: Record<string, unknown> = { ...rest };
+  if (authType) extra.authType = authType;
+  if (metadata !== undefined && metadata !== null) extra.metadata = metadata;
 
   await setPluginCredential(db, {
     pluginId,
     provider,
     slot,
-    accessToken: String(access ?? ''),
+    /* api 系用 `key`，oauth 系用 `access`；两者都有时以 `access` 为准 */
+    accessToken: String(access ?? key ?? ''),
     refreshToken: (refresh as string | undefined) ?? null,
     expiresAt: typeof expires === 'number' ? expires : null,
     accountId: (accountId as string | undefined) ?? (uid as string | undefined) ?? null,
-    meta: Object.keys(rest).length > 0 ? rest : null,
+    meta: Object.keys(extra).length > 0 ? extra : null,
   });
 }

@@ -20,6 +20,11 @@ import {
   incrementRequestStats,
   readStatsWindow,
   truncateToMinute,
+  createClientKey,
+  listClientKeys,
+  writeRequestLog,
+  listRequestLogs,
+  capFailureCandidates,
 } from '@airouter/storage';
 
 const DRIZZLE_DIR = fileURLToPath(new URL('../drizzle/', import.meta.url));
@@ -238,5 +243,105 @@ describe('原子计数（FR-12）', () => {
     const rows = await readStatsWindow(db, new Date('2026-11-06T02:00:00Z'), new Date('2026-11-06T02:01:00Z'));
     expect(rows[0]!.latencyCount).toBe(0);
     expect(rows[0]!.latencySum).toBe(0);
+  });
+});
+
+describe('客户端 Key 明文存储（D-61）', () => {
+  /**
+   * 迁移前创建的 Key 没有明文（`secret_plain` 列当时还不存在）。
+   *
+   * 界面靠 `secretPlain === null` 判断"这是旧 Key，取不回来"，
+   * 而不是当成空字符串 —— 空串会被画成空白单元格，
+   * 让人以为 Key 坏了，实际只需重建一把。
+   */
+  it('旧行（secret_plain 为 NULL）读出来是 null，不是空串', async () => {
+    const created = await createClientKey(db, {
+      name: 'legacy',
+      secretHash: 'hash-for-legacy',
+      secret: 'sk-airouter-legacy',
+    });
+    expect(created.secretPlain).toBe('sk-airouter-legacy');
+
+    /* 抹成 NULL，等价于迁移前的历史行 */
+    await db.execute(sql`update client_api_keys set secret_plain = null where client_key_pk = ${created.clientKeyPk}::uuid`);
+
+    const rows = await listClientKeys(db);
+    const row = rows.find((r) => r.clientKeyPk === created.clientKeyPk);
+    expect(row).toBeTruthy();
+    expect(row!.secretPlain).toBeNull();
+    /* 明确：不是空串。两者语义不同，前端分支不同 */
+    expect(row!.secretPlain).not.toBe('');
+  });
+
+  it('列表带明文，但永不返回哈希', async () => {
+    const secret = 'sk-airouter-abcdef123456';
+    const hash = 'deadbeef'.repeat(8);
+    await createClientKey(db, { name: 'visible', secretHash: hash, secret });
+
+    const rows = await listClientKeys(db);
+    const row = rows.find((r) => r.name === 'visible');
+    expect(row!.secretPlain).toBe(secret);
+    /* 哈希不出现在返回值里：它对使用者无用，外泄反而是额外情报 */
+    expect(JSON.stringify(rows)).not.toContain(hash);
+  });
+});
+
+describe('all_failed 候选摘要落库', () => {
+  const baseLog = {
+    traceId: 'trace-failure-candidates',
+    startedAt: new Date('2026-11-23T09:00:00Z'),
+    endedAt: new Date('2026-11-23T09:00:01Z'),
+    statusCode: 503,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    keyPk: null,
+    clientKeyPk: null,
+    fallbackCount: 2,
+    errorSource: 'all_failed',
+    converterVersion: null,
+    idempotencyKey: null,
+    usageMode: 'unknown' as const,
+    pluginId: null,
+    shape: null,
+  };
+
+  it('写库前截断 Key 前缀与原因长度，且限制条目数', () => {
+    const capped = capFailureCandidates(
+      Array.from({ length: 50 }, (_, i) => ({
+        key: `key-secret-${i}`,
+        account: 'acc',
+        model: 'm',
+        kind: 'http_5xx',
+        status: 503,
+        reason: 'x'.repeat(300),
+      })),
+    );
+    expect(capped).toHaveLength(40);
+    expect(capped[0]!.key).toBe('key-secr');
+    expect(capped[0]!.reason).toHaveLength(120);
+  });
+
+  it('listRequestLogs 能读回候选摘要，非 all_failed 为 null', async () => {
+    await writeRequestLog(db, {
+      ...baseLog,
+      failureCandidates: [
+        { key: 'abcdef123456', account: 'acc-a', model: 'm-1', kind: 'http_5xx', status: 503, reason: 'upstream 503' },
+      ],
+    });
+    await writeRequestLog(db, {
+      ...baseLog,
+      traceId: 'trace-ok-no-candidates',
+      statusCode: 200,
+      errorSource: null,
+    });
+
+    const rows = await listRequestLogs(db);
+    const failed = rows.find((r) => r.traceId === baseLog.traceId);
+    const ok = rows.find((r) => r.traceId === 'trace-ok-no-candidates');
+    expect(failed?.failureCandidates).toEqual([
+      { key: 'abcdef12', account: 'acc-a', model: 'm-1', kind: 'http_5xx', status: 503, reason: 'upstream 503' },
+    ]);
+    expect(ok?.failureCandidates).toBeNull();
   });
 });

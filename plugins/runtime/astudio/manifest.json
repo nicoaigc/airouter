@@ -1,0 +1,44 @@
+{
+  "id": "astudio",
+  "version": "1.0.0",
+  "description": "本地安装的运行时插件（astudio）",
+  "protocols": [
+    "openai_chat",
+    "anthropic_messages"
+  ],
+  "origin": {
+    "package": "@magpie-community/opencode-astudio-auth",
+    "channel": "github",
+    "npmVersion": "1.0.0",
+    "installedAt": "2026-11-28T05:56:25.032Z"
+  },
+  "permissions": {
+    "readablePaths": [],
+    "allowedOutboundHosts": [
+      "agent.xfyun.cn",
+      "astronstudio-api-volces-prod.xf-yun.com"
+    ],
+    "mayDecryptSecrets": false,
+    "mayReadSystemCredentials": false
+  },
+  "runtime": {
+    "kind": "esm",
+    "entry": "index.mjs",
+    "sha256": "37df6a493ab410b3098ee42e1895dbf91c467717a7bc959aa1f9122729b44866",
+    "providers": [
+      "astudio"
+    ],
+    "loginHints": [],
+    "files": [
+      {
+        "name": "browser.mjs",
+        "sha256": "1c875668c112c9a638b91f5a97c3fc960d68e825a681729d10e7ddafb419fe25"
+      },
+      {
+        "name": "proc.mjs",
+        "sha256": "6819484fd63fe316ff30070aa47cbb6bfb09e4aaef82197c4fcff1132c176f05"
+      }
+    ]
+  },
+  "originalFilename": "astudio.mjs"
+}

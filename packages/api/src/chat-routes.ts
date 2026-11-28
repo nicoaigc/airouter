@@ -41,7 +41,12 @@ import { createSseWriter } from './sse-writer';
 import { isTerminalFailure } from './stop-signal';
 import { type ChatBody, type DataPlaneOptions, validateChatBody } from './chat-body';
 import { expandCandidates } from './candidate-expand';
-import { isPluginLocalFailure, pluginFetchFor, type PluginBridgeDeps } from './plugin-bridge';
+import {
+  isPluginLocalFailure,
+  PLUGIN_DELIVERY_TIMEOUT_MS,
+  pluginFetchFor,
+  type PluginBridgeDeps,
+} from './plugin-bridge';
 import { normalizeUsage } from './usage';
 import { createStreamUsageTap } from './stream-usage';
 import { prefetchUntilCommittable } from './stream-commit';
@@ -65,6 +70,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
   const pluginDeps: PluginBridgeDeps = {
     db,
     registry: opts.runtimePlugins ?? createRuntimePluginRegistry(),
+    ...(opts.responsesChannels ? { responsesChannels: opts.responsesChannels } : {}),
   };
   const quota = opts.quota ?? { windowSeconds: 0, maxRequests: 0 };
   const limiter = opts.limiter;
@@ -277,7 +283,14 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
            */
           secret: secretRow?.secret ?? '',
           body: upstreamBody as Record<string, unknown>,
-          ...(pluginFetch ? { fetchImpl: pluginFetch as never } : {}),
+          ...(pluginFetch
+            ? {
+                fetchImpl: pluginFetch as never,
+                /* 多步协议的插件 fetch（如 catpaw 的 round→event→turn）需要
+                 * 比普通 HTTP 往返更长的窗口，见 plugin-bridge 的常量注释 */
+                timeoutMs: PLUGIN_DELIVERY_TIMEOUT_MS,
+              }
+            : {}),
         }).finally(releaseInflight);
 
         if (res.ok) {
@@ -316,7 +329,8 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
          * 而重启进程立刻就好，排查时完全对不上因果。
          */
         if (!isPluginLocalFailure(res.kind)) {
-          breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode));
+          breaker.recordFailure(c.keyPk, c.realModel, classifyError(res.kind, res.statusCode),
+            { kind: res.kind, ...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}) });
         }
 
         /**
@@ -342,6 +356,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         traceId, startedAt, endedAt: now(), statusCode: 503,
         clientKeyPk: clientKeyPk, errorSource: 'all_failed',
         fallbackCount: attempt.failures.length,
+        failureCandidates: summarizeFailures(attempt.failures),
         shape: extractShape(body),
       });
       /**
@@ -547,7 +562,8 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         await slot.release?.();
         /* 插件本地失败不记熔断，理由同非流式路径 */
         if (!isPluginLocalFailure(streamed.kind)) {
-          breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode));
+          breaker.recordFailure(c.keyPk, c.realModel, classifyError(streamed.kind, streamed.statusCode),
+            { kind: streamed.kind, ...(streamed.statusCode !== undefined ? { statusCode: streamed.statusCode } : {}) });
         }
         failures.push({
           keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
@@ -588,7 +604,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         /* 预读窗口内断流 —— 此刻一个字节都没发出去，可以换候选重来 */
         releaseInflight();
         await slot.release?.();
-        breaker.recordFailure(c.keyPk, c.realModel, classifyError('network', undefined));
+        breaker.recordFailure(c.keyPk, c.realModel, classifyError('network', undefined), { kind: 'network' });
         failures.push({
           keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
           kind: 'network',
@@ -601,7 +617,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
         /* 只有心跳、没有内容 —— 对 agent 等于没干活，换候选 */
         releaseInflight();
         await slot.release?.();
-        breaker.recordFailure(c.keyPk, c.realModel, classifyError('empty_stream', undefined));
+        breaker.recordFailure(c.keyPk, c.realModel, classifyError('empty_stream', undefined), { kind: 'empty_stream' });
         failures.push({
           keyPk: c.keyPk, accountName: c.accountName, realModel: c.realModel,
           kind: 'empty_stream',
@@ -757,6 +773,7 @@ export function registerDataPlane(app: FastifyInstance, opts: DataPlaneOptions):
     await safeLog(db, {
       traceId, startedAt, endedAt: now(), statusCode: 503,
       clientKeyPk, errorSource: 'all_failed', fallbackCount: failures.length,
+      failureCandidates: summarizeFailures(failures),
       shape: extractShape(body),
     });
     return reply.code(503).send(errorBody(

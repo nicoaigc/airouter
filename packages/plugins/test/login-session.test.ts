@@ -295,6 +295,63 @@ describe('D. 凭据取用与生命周期', () => {
     expect(mgr.consumeAuth(started.view.sessionId)).toBeNull();
   });
 
+  /**
+   * D-58：`methodType` 必须随凭据一起交回落库方。
+   *
+   * 它是凭据鉴权类型的**唯一可靠来源**：
+   *   · 插件返回的 `type` 是结果状态（恒为 'success'）
+   *   · token 长相也不能判（autoclaw 的 OAuth token 同样是 JWT）
+   * 拿不到它，API-key 系插件的 `usage()` / `loader()` 会把自己判成未登录，
+   * 表现为"登录成功、额度却永远是空的"。
+   */
+  it('api 型登录方式：凭据带回 methodType=api', async () => {
+    mgr = createLoginSessionManager();
+    const plugin = fakePlugin({
+      methods: [{
+        type: 'api',
+        label: '粘贴 key',
+        async authorize() {
+          return { type: 'success', key: 'k-1', metadata: { session: { accountId: 'a1' } } };
+        },
+      }],
+    });
+    const started = await mgr.start(plugin, 'demo', 0, {});
+    if (!started.ok) throw new Error('start failed');
+    const auth = mgr.consumeAuth(started.view.sessionId);
+    expect(auth).toMatchObject({ key: 'k-1', methodType: 'api' });
+  });
+
+  it('oauth 型登录方式：凭据同样带回 methodType=oauth（供判据显式化）', async () => {
+    mgr = createLoginSessionManager();
+    const plugin = fakePlugin({
+      methods: [{
+        type: 'oauth',
+        label: '浏览器',
+        async authorize() {
+          return { type: 'success', access: 'at-1' };
+        },
+      }],
+    });
+    const started = await mgr.start(plugin, 'demo', 0, {});
+    if (!started.ok) throw new Error('start failed');
+    expect(mgr.consumeAuth(started.view.sessionId)).toMatchObject({ access: 'at-1', methodType: 'oauth' });
+  });
+
+  it('method 未声明 type 时不塞 methodType（不编造判据）', async () => {
+    mgr = createLoginSessionManager();
+    const plugin = fakePlugin({
+      methods: [{
+        label: '无类型',
+        async authorize() {
+          return { type: 'success', access: 'at-2' };
+        },
+      }],
+    });
+    const started = await mgr.start(plugin, 'demo', 0, {});
+    if (!started.ok) throw new Error('start failed');
+    expect(mgr.consumeAuth(started.view.sessionId)).not.toHaveProperty('methodType');
+  });
+
   it('过期会话变成 expired，且 callback 被释放', async () => {
     let now = 1_000_000;
     mgr = createLoginSessionManager({ ttlMs: 1000, sweepIntervalMs: 1e9, now: () => now });

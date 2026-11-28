@@ -511,10 +511,18 @@ describe('C. 卸载：四后果 + 代码驻留不 500（REQ-13 / REQ-14 / Q-2 / 
       const r = res.json();
 
       expect(r.removed).toBe(true);
-      expect(r.accountDisabled).toBe(true);
+      /**
+       * D-68：默认**删账户**。旧断言是 `accountDisabled === true`，
+       * 对应的是"强制保留账户（只停用）"那套语义 —— 它把账户和目录条目
+       * 永久卡在库里（卸载后账户删除端点 404、供应商页又判只读）。
+       */
+      expect(r.removeAccounts).toBe(true);
+      expect(r.accountsRemoved).toBe(1);
+      expect(r.accountsDisabled).toBe(0);
       /* Q-3：凭据全部删除（重装后需重新登录，这条已写进确认文案） */
       expect(r.credentialsCleared).toBe(1);
-      /* REQ-13：绑定数前后不变（账户保留，绑定就还在） */
+      /* 账户被删 → 没有"绑定不该变"这回事；如实报出连带删了几条 */
+      expect(r.bindingsRemoved).toBe(0);
       expect(r.bindingsUnchanged).toBe(true);
       /* REQ-14：代码驻留不得 500，且如实告知 */
       expect(r.codeStillLoaded).toBe(true);
@@ -526,10 +534,9 @@ describe('C. 卸载：四后果 + 代码驻留不 500（REQ-13 / REQ-14 / Q-2 / 
       expect((await listPluginRegistry(F.db)).find((x) => x.pluginId === 'demo-runtime')).toBeUndefined();
       /* 凭据行也没了 */
       expect(await getPluginCredential(F.db, 'demo-runtime', 'demo')).toBeNull();
-      /* 账户仍在（只是停用）—— 删账户会级联删绑定 */
+      /* 账户也被删掉 —— 不留任何"插件没了但账户还在"的残留 */
       const acc = (await listSuppliers(F.db)).find((s) => s.providerType === 'plugin:demo-runtime');
-      expect(acc).toBeTruthy();
-      expect(acc?.status).toBe('disabled');
+      expect(acc, '账户残留：卸载后仍能在供应商页看到它').toBeUndefined();
     } finally {
       loginSessions.dispose();
       await app.close();

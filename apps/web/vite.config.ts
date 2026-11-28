@@ -3,6 +3,20 @@ import vue from '@vitejs/plugin-vue';
 
 export default defineConfig({
   plugins: [vue()],
+  /**
+   * SPA 回退（history 路由的前提）。
+   *
+   * `'spa'` 是 vite 的默认值，但这里**显式写出来**：默认值会随版本变化，
+   * 而它决定了一件要命的事 —— 用户刷新 `/logs` 时，dev 服务器必须
+   * 返回 index.html 而不是 404。它一旦被改成 `'mpa'`，
+   * 表现是"点进某个页面后刷新就白屏"，而改动本身看起来毫无关联。
+   *
+   * ⚠️ 生产部署同样需要这条：`dist` 是纯静态产物，任何静态服务器
+   * （nginx / caddy / 本项目的 `pnpm preview`）都必须配
+   * "未命中的路径 → index.html"，否则直达与刷新都会 404。
+   * `pnpm preview` 由 vite 自己提供，行为与 dev 一致。
+   */
+  appType: 'spa',
   server: {
     // 仅本机（NFR-16 精神）；39001 避开后端 39000。
     // 绑定字面量由 scripts/check-boundary.mjs 静态断言守护，别改成变量。

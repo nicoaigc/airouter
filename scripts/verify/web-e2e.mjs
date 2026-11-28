@@ -83,7 +83,7 @@ const waitFor=async(expr,{timeoutMs=10000,intervalMs=80,label=expr}={})=>{
 
 /** 等目标 hash 生效且目标条件成立，避免读到上一个页面的 DOM。 */
 const waitPage=(hash,expr,opts={})=>waitFor(
-  `location.hash === '#/${hash}' && (${expr})`,
+  `location.pathname === '/${hash}' && (${expr})`,
   {label:`${hash}: ${expr}`,...opts}
 );
 
@@ -106,7 +106,7 @@ const check=(label,cond,extra='')=>{ if(cond){pass++;console.log('  ✓',label);
  * 连跑也稳定；演示库是内存库，重启 pnpm dev:demo 即恢复初始种子。
  */
 console.log('0) 前置检查：演示数据是否已加载');
-await send('Page.navigate',{url:`${WEB_BASE}/#/suppliers`});
+await send('Page.navigate',{url:`${WEB_BASE}/suppliers`});
 const probeCount=await waitPage('suppliers',`document.querySelectorAll('.tbl__row').length`,{timeoutMs:12000});
 if(probeCount===null || probeCount<3){
   console.error(
@@ -174,7 +174,7 @@ const noPlain=await evalJs(`!document.querySelector('.drawer__body').textContent
 check('页面不含明文', !!noPlain);
 
 console.log('3) 路由页：拖动排序（上移按钮）');
-await send('Page.navigate',{url:`${WEB_BASE}/#/routing`});
+await send('Page.navigate',{url:`${WEB_BASE}/routing`});
 const firstBefore=await waitPage('routing',
   `document.querySelectorAll('.bind-item').length >= 2 && document.querySelector('.bind-item .bind-item__account')?.textContent.trim()`
 );
@@ -203,7 +203,7 @@ const restored=await waitFor(
 check('下移后恢复 modelscope', !!restored);
 
 console.log('4) 客户端 Key：一次性明文');
-await send('Page.navigate',{url:`${WEB_BASE}/#/client-keys`});
+await send('Page.navigate',{url:`${WEB_BASE}/client-keys`});
 await waitPage('client-keys',`[...document.querySelectorAll('button')].some(b=>b.textContent.includes('新建 Key'))`);
 await evalJs(`[...document.querySelectorAll('button')].find(b=>b.textContent.includes('新建 Key')).click()`);
 await waitFor(`!!document.querySelector('[aria-label="新建客户端 Key"] input')`);
@@ -228,7 +228,7 @@ const listHasName=await waitFor(`document.body.textContent.includes(${JSON.strin
 check('列表出现新 Key', !!listHasName);
 
 console.log('5) 删除确认框');
-await send('Page.navigate',{url:`${WEB_BASE}/#/suppliers`});
+await send('Page.navigate',{url:`${WEB_BASE}/suppliers`});
 await waitPage('suppliers',
   `[...document.querySelectorAll('.tbl__row')].some(r=>r.textContent.includes(${JSON.stringify(ACCOUNT)}))`
 );
@@ -249,7 +249,7 @@ const stillThere=await waitFor(
 check('取消后未删除', !!stillThere);
 
 console.log('6) 新增页面：导航可达与真实交互（FR-06/20/21/23~28）');
-await send('Page.navigate',{url:`${WEB_BASE}/#/guide`});
+await send('Page.navigate',{url:`${WEB_BASE}/guide`});
 const navCount=await waitPage('guide',
   `(() => { const n=document.querySelectorAll('.nav-item').length; return n===10 ? n : 0; })()`
 );
@@ -260,7 +260,7 @@ const pages = [
   ['catalog','模型目录'], ['plugins','插件管理'],
 ];
 for (const [hash,title] of pages) {
-  await send('Page.navigate',{url:`${WEB_BASE}/#/${hash}`});
+  await send('Page.navigate',{url:`${WEB_BASE}/${hash}`});
   const t=await waitPage(hash,
     `document.querySelector('.page-title')?.textContent.trim() === ${JSON.stringify(title)} && document.querySelector('.page-title')?.textContent.trim()`
   );
@@ -268,14 +268,14 @@ for (const [hash,title] of pages) {
 }
 
 // 告警页：派生告警的 KPI 骨架（无数据时也必须显示，不能一片空白）
-await send('Page.navigate',{url:`${WEB_BASE}/#/alerts`});
+await send('Page.navigate',{url:`${WEB_BASE}/alerts`});
 const alertKpi=await waitPage('alerts',
   `(() => { const n=document.querySelectorAll('.kpi-grid .kpi').length; return n===4 ? n : 0; })()`
 );
 check('告警页 4 个 KPI 卡', alertKpi===4, String(alertKpi));
 
 // 系统配置页：导出 / 导入 / 操作留痕三块都在（FR-06 界面可达）
-await send('Page.navigate',{url:`${WEB_BASE}/#/config`});
+await send('Page.navigate',{url:`${WEB_BASE}/config`});
 const cfgText=await waitPage('config',
   `document.body.textContent.includes('导出配置') && document.body.textContent.includes('导入配置') && document.body.textContent`
 );
@@ -318,12 +318,12 @@ const planShown=await waitFor(`!!document.querySelector('.plan')`);
 check('导入 dry-run 返回预览计划', !!planShown);
 
 // 模型目录与插件页的关键控件
-await send('Page.navigate',{url:`${WEB_BASE}/#/catalog`});
+await send('Page.navigate',{url:`${WEB_BASE}/catalog`});
 const catalogBtn=await waitPage('catalog',
   `[...document.querySelectorAll('button')].some(b=>b.textContent.includes('拉取目录'))`
 );
 check('目录页有拉取按钮', !!catalogBtn);
-await send('Page.navigate',{url:`${WEB_BASE}/#/plugins`});
+await send('Page.navigate',{url:`${WEB_BASE}/plugins`});
 const pluginNotice=await waitPage('plugins',
   `document.body.textContent.includes('不运行插件自带代码')`
 );
@@ -343,7 +343,7 @@ check('插件页说明声明式边界', !!pluginNotice);
  */
 console.log('\n7) 滚动可达性（内容超长必须可滚）');
 for (const page of ['config', 'logs', 'guide']) {
-  await send('Page.navigate', { url: `${WEB_BASE}/#/${page}` });
+  await send('Page.navigate', { url: `${WEB_BASE}/${page}` });
   const ready = await waitPage(page, `!!document.querySelector('.view')`, { timeoutMs: 8000 });
   if (!ready) { check(`${page} 页滚动容器存在`, false); continue; }
 

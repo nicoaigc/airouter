@@ -1,0 +1,1032 @@
+// AIRouter runtime plugin — Meoo 秒悟 (meoo.com) provider.
+//
+// 由 @fish-under-sea/opencode-meoo-auth（MIT，OpenCode/Magpie 插件）移植而来。
+// 适配改动（共四处，详见 README）：
+//   1) client.auth.set 的调用形状；
+//   2) 手填 AK 登录方式声明 prompts，匹配 AIRouter 前端的字段渲染；
+//   3) 积分到期日改为独立 display 窗口；
+//   4) 多项目不再报错、自动选一个并把归属项目回显到余额卡（见 pickProject）。
+//   上游（新版 magpie）: auth.set({ path: { id }, body: updated })
+//   AIRouter 宿主        : auth.set(provider, updated)
+// 其余逻辑（PKCE 登录、控制面取 AK、积分卡、模型目录、转发、续期）原样保留。
+//
+// ── 官方原注释 ──
+//
+// 由 dsh-meoo-connect（dsh/DeepSeek Harness 插件）迁移而来，同一套 Meoo
+// 官方「AI 服务」链路，换到 Magpie 的 provider 插件平面上：
+//
+//   登录      OAuth Authorization Code + PKCE（public client，本机 loopback 回调）
+//   项目 AK   控制面 /open/v1/cli-compat/...（身份 → 项目 → 云服务 environment）
+//   模型目录  网关 {gateway}/models（OpenAI 兼容，Bearer 项目服务 AK）
+//   转发      不自己做适配器——声明 @ai-sdk/openai-compatible，由宿主 SDK 走网关
+//
+// 三种登录方式：
+//   1. 浏览器授权：点一次「授权」，之后身份/项目/云服务 AK 全自动解析。
+//   2. 复用本机登录态：只读 dsh-meoo-connect（$DSH_HOME/meoo/state.json）或
+//      meoo-proxy（~/.meoo-proxy/config.json）已保存的登录态，连授权点击都省了。
+//   3. 手填项目服务 AK：meoo_project_service_v1.* 开头，适合不想走 OAuth 的人。
+//
+// 凭证只存放在宿主的账号记录里（client.auth.set），本插件不落地任何文件。
+// 调用消耗 Meoo 账号自身额度，不绕过任何计费；与 Meoo 官方无关联。
+
+import { createHash, randomBytes } from "node:crypto"
+import { createServer } from "node:http"
+import { readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
+
+const PROVIDER_ID = "meoo"
+// 外层显示名：Magpie 的插件/供应商列表里露出来的就是这一条短名 "Meoo"；
+// 点进去看到的完整包名来自宿主读到的插件 spec —— @fish-under-sea/opencode-meoo-auth。
+const PROVIDER_NAME = "Meoo"
+// 账号记录里没有用户名时的兜底称呼，保留中文全名，免得两个 Meoo 混淆。
+const ACCOUNT_FALLBACK = "Meoo 秒悟"
+const NPM = "@ai-sdk/openai-compatible"
+
+const DEFAULT_API_BASE = "https://meoo.com"
+const DEFAULT_GATEWAY = "https://api.meoo.host/meoo-ai/compatible-mode/v1"
+const PROD_CLIENT_ID = "meoo_app_tdWlRbpvAxN1EjmZ8XICxdTh"
+const TEST_CLIENT_ID = "meoo_app_SFNvmHUFNePxyyfGjCd9hyaE"
+const OAUTH_SCOPE = "cli.compat"
+const CALLBACK_PATH = "/oauth/callback"
+// 控制面要求 CLI 客户端标记（与 dsh-meoo-connect 同一套公开契约）。
+const CLI_HEADERS = { "x-meoo-client": "cli", "x-meoo-cli-version": "0.5.6" }
+
+const EARLY_MS = 60 * 1000
+const LEAD_MS = 5 * 60 * 1000
+const KEEP_RENEWED_MS = 60 * 1000
+const CATALOG_TTL_MS = 10 * 60 * 1000
+// 目录里认不出的新模型先按保守值给，等它也进规格表。
+const CONTEXT_WINDOW = 200_000
+const DEFAULT_MAX_TOKENS = 64_000
+
+/**
+ * 模型规格表。网关 /models 只回裸 id，不带上下文/输出上限，所以数字得自己带。
+ * 取值来自各家官方文档（2026-11 核对）：
+ *   Qwen 3.8/3.7 全家 1M 上下文 / 131072 输出；
+ *   DeepSeek V4 全家 1M / 384K；
+ *   GLM-5.2 与 GLM-5.2-Fast 1M / 128K；
+ *   Qwen VL 262144 / 32768。
+ * image 只给官方写明原生多模态的那几个，其余按纯文本，免得让 UI 递图片。
+ */
+const MODEL_SPECS = [
+  { id: "qwen3.8-flash", name: "Qwen3.8-Flash", context: 1_000_000, output: 131_072, image: true },
+  { id: "qwen3.8-max", name: "Qwen3.8-Max", context: 1_000_000, output: 131_072, image: true },
+  { id: "qwen3.7-max", name: "Qwen3.7-Max", context: 1_000_000, output: 131_072 },
+  { id: "qwen3.7-plus", name: "Qwen3.7-Plus", context: 1_000_000, output: 131_072, image: true },
+  { id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash", context: 1_000_000, output: 384_000, image: true },
+  { id: "deepseek-v4-pro-0813", name: "DeepSeek V4 Pro", context: 1_000_000, output: 384_000 },
+  { id: "deepseek-v4-flash-0731", name: "DeepSeek V4 Flash", context: 1_000_000, output: 384_000 },
+  { id: "glm-5.2-fast-preview", name: "GLM-5.2-Fast", context: 1_000_000, output: 128_000 },
+  { id: "glm-5.2", name: "GLM-5.2", context: 1_000_000, output: 128_000 },
+  { id: "qwen3-vl-plus", name: "Qwen VL", context: 262_144, output: 32_768, image: true },
+]
+
+/**
+ * 候选模型：文档里写了、网关 /models 却不一定列出来的 id。
+ *
+ * 2026-11 实测：Meoo 文档「支持模型介绍」把 Kimi K3 / K3.1 Pro、GLM-5.3 / 5.3-Flash、
+ * MiniMax M3.1 Flash、Qwen3.8-Max-0902 都算作平台模型，但项目的 OpenAI 兼容网关
+ * （/meoo-ai/compatible-mode/v1）只收 9 个文本 id：
+ *   qwen3.8-flash、qwen3.8-max、qwen3.7-max、qwen3.7-plus、deepseek-v4.1-flash-1017、
+ *   deepseek-v4-pro-0813、deepseek-v4-flash-0731、glm-5.2-fast-preview、glm-5.2
+ * 其余一律 400「当前仅支持配置模型: …」。Kimi / GLM-5.3 / MiniMax 走的是 Meoo 的
+ * Agent 产品（/open/v1/projects/<id>/agent/runs），不是这个网关——那是
+ * magpie-plugin-meoo-agent 的活。
+ *
+ * 所以这里逐个探：网关接了才进目录，不接就当它不存在。Meoo 哪天放开，插件下次
+ * 拉目录就自动带上，不需要发版。qwen3-vl-plus 就是这样被探出来的（文档写了、
+ * /models 不列、网关可调）。
+ */
+const SUPPLEMENT_MODELS = [
+  "qwen3-vl-plus", // 视觉理解：实测可用
+  "qwen3.8-max-0902",
+  "glm-5.3",
+  "glm-5.3-flash",
+  "kimi-k3",
+  "kimi-k3.1-pro",
+  "minimax-m3.1-flash",
+]
+
+/** 用户自己往目录里塞 id：逗号分隔。仍然要过网关那一探，不接的不进目录。 */
+const extraModels = () =>
+  String(process.env.MEOO_EXTRA_MODELS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+const MODEL_BY_ID = new Map(MODEL_SPECS.map((m) => [m.id, m]))
+
+/** 目录里出现的未知 id 当纯文本、给保守上限，不把 1M 乱许出去。 */
+function specOf(id) {
+  return MODEL_BY_ID.get(id) ?? { id, name: id, context: CONTEXT_WINDOW, output: DEFAULT_MAX_TOKENS }
+}
+
+const mainOrigin = () => String(process.env.MEOO_MAIN_SITE_URL || DEFAULT_API_BASE).replace(/\/+$/, "")
+const gatewayBase = () => String(process.env.MEOO_GATEWAY_BASE_URL || DEFAULT_GATEWAY).replace(/\/+$/, "")
+// apiBase 跟着账号记录走（登录用的哪个站点，续期/控制面就打哪个），环境变量只是兜底。
+const apiBaseOf = (a) => String(a?.apiBase || mainOrigin()).replace(/\/+$/, "")
+
+function clientIdFor(apiBaseUrl) {
+  try {
+    return new URL(apiBaseUrl).hostname.toLowerCase() === "meoo.com" ? PROD_CLIENT_ID : TEST_CLIENT_ID
+  } catch {
+    return TEST_CLIENT_ID
+  }
+}
+
+const labelOf = (id) => specOf(id).name
+const int = (n, fallback = 0) => {
+  const v = Math.trunc(Number(n))
+  return Number.isFinite(v) && v >= 0 ? v : fallback
+}
+const vendorError = (json, text) => json?.detail || json?.message || String(text ?? "").slice(0, 160)
+
+/** 最近一批还没用完的积分的到期日（YYYY-MM-DD），给余额卡当提示。 */
+function soonestLapse(grants) {
+  let best = ""
+  for (const g of Array.isArray(grants) ? grants : []) {
+    for (const d of g?.grantDetails || []) {
+      if (int(d?.remainingAmount) <= 0) continue
+      const day = String(d?.expiresDate || "").slice(0, 10)
+      if (!day) continue
+      if (!best || day < best) best = day
+    }
+  }
+  return best
+}
+
+/**
+ * 官方「每日登录赠送积分」的只读视图：从套餐权益里取 `daily_login`。
+ *
+ * 只读取、不代领：按 Meoo 的规则，每日首次登录由服务端发放（pricing.md
+ * 「每日赠送」），插件不在后台模拟登录或调领取接口。权益接口偶尔不可用时
+ * 返回 null，余额卡照常显示。
+ */
+function dailyLoginOf(entitlement) {
+  const benefits = Array.isArray(entitlement?.benefits) ? entitlement.benefits : []
+  const b = benefits.find((x) => x?.typeCode === "daily_login" || x?.typeName === "每日登录赠送积分")
+  if (!b) return null
+  const raw = Math.trunc(Number(b.quota))
+  // -1 在权益里表示「不限」；0 或解析不出来按没有该权益处理。
+  if (!Number.isFinite(raw) || raw === 0) return null
+  return { quota: raw, unit: String(b.unit || "积分") }
+}
+
+// ---- OAuth（Authorization Code + PKCE，public client）----------------------
+
+async function tokenRequest(apiBaseUrl, params) {
+  const res = await fetch(`${apiBaseUrl}/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+    body: new URLSearchParams(params).toString(),
+    signal: AbortSignal.timeout(20_000),
+  })
+  const text = await res.text()
+  let json = {}
+  try {
+    json = JSON.parse(text)
+  } catch {}
+  if (!res.ok) throw new Error(`OAuth 换票失败 HTTP ${res.status}: ${json.error || text.slice(0, 160)}`)
+  return json
+}
+
+// 单飞续期：同一 refresh token 的并发续期共享一次请求，60 秒内的结果直接复用。
+const renewed = new Map()
+const renewing = new Map()
+
+async function callRefreshApi(a) {
+  const base = apiBaseOf(a)
+  const token = await tokenRequest(base, {
+    grant_type: "refresh_token",
+    client_id: clientIdFor(base),
+    refresh_token: a.refresh,
+  })
+  return {
+    access: token.access_token,
+    ...(token.refresh_token ? { refresh: token.refresh_token } : {}),
+    expires: Date.now() + int(token.expires_in || 3600, 3600) * 1000,
+    ...(token.scope ? { scope: token.scope } : {}),
+    ...(token.openid ? { openid: token.openid } : {}),
+  }
+}
+
+async function renewToken(a, save) {
+  const key = a.refresh
+  const done = renewed.get(key)
+  if (done && Date.now() - done.at < KEEP_RENEWED_MS) {
+    const merged = { ...a, ...done.next }
+    await save?.(merged)
+    return merged
+  }
+  let r = renewing.get(key)
+  if (!r) {
+    r = (async () => {
+      const next = await callRefreshApi(a)
+      renewed.set(key, { next, at: Date.now() })
+      return next
+    })().finally(() => renewing.delete(key))
+    renewing.set(key, r)
+  }
+  const next = await r
+  const merged = { ...a, ...next }
+  await save?.(merged)
+  return merged
+}
+
+// Meoo 的 access token 过期时间是登录/续期时给的 expires_in，不是 JWT 声明；
+// 没有 expires 就当过期（与 dsh 的 ensureAccessToken 语义一致）。
+function isStale(a, marginMs = EARLY_MS) {
+  const exp = Number(a?.expires) || 0
+  return !(exp > Date.now() + marginMs)
+}
+
+async function currentAuth(ctx, auth, force = false) {
+  let a = { ...auth }
+  for (let i = 0; i < 8 && a.refresh; i++) {
+    const d = renewed.get(a.refresh)
+    if (!d || Date.now() - d.at >= KEEP_RENEWED_MS) break
+    a = { ...a, ...d.next }
+  }
+  const alreadyRenewed = a.access !== auth.access || a.refresh !== auth.refresh
+  if ((alreadyRenewed || !force) && !isStale(a, EARLY_MS)) {
+    if (alreadyRenewed) await persistOf(ctx)(a)
+    return { a, didRenew: alreadyRenewed }
+  }
+  if (!a.refresh) {
+    if (!force && a.access && !isStale(a, 0)) return { a, didRenew: alreadyRenewed }
+    const err = new Error("Meoo 登录态已过期且没有 refresh token，请重新登录")
+    err.signIn = "expired"
+    throw err
+  }
+  const next = await renewToken(a, persistOf(ctx))
+  return { a: next, didRenew: true }
+}
+
+// ---- 控制面：账号 / 项目 / 项目服务 AK --------------------------------------
+
+async function controlCall(apiBase, access, method, apiPath, body) {
+  const res = await fetch(`${apiBase}${apiPath}`, {
+    method,
+    headers: {
+      accept: "application/json",
+      "content-type": "application/json",
+      ...CLI_HEADERS,
+      authorization: `Bearer ${access}`,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(45_000),
+  })
+  const text = await res.text()
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {
+    json = null
+  }
+  // Meoo 的业务错误也走 HTTP 200（{"success":false,"errCode":...}），要在这里拦下来
+  if (json && typeof json === "object" && json.success === false) {
+    const err = new Error(`${apiPath} 失败: ${json.message || json.errCode || "unknown error"}`)
+    err.status = res.status
+    err.errCode = json.errCode
+    throw err
+  }
+  if (!res.ok) {
+    const err = new Error(
+      res.status === 401
+        ? `${apiPath} 失败 HTTP 401（登录态已失效，请重新登录）: ${vendorError(json, text)}`
+        : `${apiPath} 失败 HTTP ${res.status}: ${vendorError(json, text)}`,
+    )
+    err.status = res.status
+    throw err
+  }
+  return json?.data !== undefined ? json.data : json
+}
+
+/** 运行期控制面调用：先确保 access 新鲜，401 时强制续期重试一次。 */
+async function controlRequest(ctx, a, method, apiPath, body) {
+  const { a: fresh } = await currentAuth(ctx, a)
+  try {
+    return await controlCall(apiBaseOf(fresh), fresh.access, method, apiPath, body)
+  } catch (e) {
+    if (e?.status === 401 && fresh.refresh) {
+      const next = await renewToken(fresh, persistOf(ctx))
+      return controlCall(apiBaseOf(fresh), next.access, method, apiPath, body)
+    }
+    throw e
+  }
+}
+
+async function fetchIdentity(ctx, a) {
+  return await controlRequest(ctx, a, "GET", "/open/v1/cli-compat/account/identity")
+}
+
+async function listProjects(ctx, a, limit = 50) {
+  const data = await controlRequest(ctx, a, "GET", `/open/v1/cli-compat/projects?page_size=${limit}`)
+  return data?.list || data?.items || data?.projects || (Array.isArray(data) ? data : [])
+}
+
+/**
+ * 新账号常常一个项目都没有（项目服务 AK 挂在项目下，没有项目就没有 AK）。
+ * 控制面的项目创建接口已验证可用：先试带名字，失败退回空请求体（Meoo 会建
+ * 一个 "untitled" 项目）。创建失败返回 null，由调用方决定怎么报错。
+ */
+async function createProject(ctx, a) {
+  try {
+    return await controlRequest(ctx, a, "POST", "/open/v1/cli-compat/projects", { name: "AI 服务" })
+  } catch {
+    try {
+      return await controlRequest(ctx, a, "POST", "/open/v1/cli-compat/projects", {})
+    } catch {
+      return null
+    }
+  }
+}
+
+/**
+ * 选中一个项目做 AK 归属。
+ *
+ * 原上游在这里遇到多项目会直接抛错，要求用户去 meoo.com 设默认项目或手填 AK。
+ * 但积分是**账号级**的（余额卡读 `/account/points`，不带 project id），项目只决定
+ * AK 挂在哪个项目名下，换哪个项目都能调同一个网关。为"只想用模型"的使用者
+ * 少一道门槛，这里改成自动选，并把选中的名字写回 a.projectName 供余额卡回显。
+ *
+ * 优先级：显式参数 > MEOO_PROJECT_ID 环境变量 > 记录里的 projectUrlId
+ *         > 身份默认项目 > 名字像 AI/模型的项目 > 列表第一个。
+ * 想精确控制就设 MEOO_PROJECT_ID；不设也能直接用。
+ */
+async function pickProject(ctx, a, explicitUrlId) {
+  const envId = String(process.env.MEOO_PROJECT_ID || "").trim()
+  let id = explicitUrlId || envId || a?.projectUrlId || ""
+  if (!id) {
+    try {
+      const me = await fetchIdentity(ctx, a)
+      id = me?.project_url_id || me?.projectUrlId || ""
+    } catch {}
+  }
+  if (id) {
+    a.projectName = a.projectName || String(id)
+    return id
+  }
+  const projects = await listProjects(ctx, a)
+  const usable = projects.map((p) => ({ id: p?.url_id || p?.urlId || "", name: p?.name || "" })).filter((p) => p.id)
+  if (!usable.length) {
+    const created = await createProject(ctx, a)
+    const createdId = created?.url_id || created?.urlId
+    if (!createdId) throw new Error("账号下还没有项目，自动创建也失败了：请在 meoo.com 手动建一个项目后重试")
+    a.projectName = created?.name || "AI 服务"
+    return createdId
+  }
+  // 多项目不再报错：优先名字像 AI/模型的，否则取第一个。
+  const chosen = usable.find((p) => /AI|模型|model|claude|会话/i.test(p.name)) || usable[0]
+  a.projectName = chosen.name || chosen.id
+  return chosen.id
+}
+
+/** 取项目服务 AK；项目没开云服务时自动开通一次再取。 */
+async function resolveServiceAk(ctx, a, { projectUrlId } = {}) {
+  const urlId = await pickProject(ctx, a, projectUrlId)
+  if (a?.serviceAk && a.serviceAkProjectId === urlId) return { urlId, ak: a.serviceAk }
+
+  const envPath = `/open/v1/cli-compat/projects/${encodeURIComponent(urlId)}/cloud/environment`
+  let ak = null
+  try {
+    const env = await controlRequest(ctx, a, "GET", envPath)
+    ak = env?.meooProjectApiKey || env?.instance?.meooProjectApiKey || null
+  } catch {
+    ak = null
+  }
+  let cloudErrMessage = null
+  if (!ak) {
+    try {
+      await controlRequest(ctx, a, "POST", `/open/v1/cli-compat/projects/${encodeURIComponent(urlId)}/cloud`, {
+        description: "opencode-meoo-auth: AI 服务",
+      })
+      const env = await controlRequest(ctx, a, "GET", envPath)
+      ak = env?.meooProjectApiKey || env?.instance?.meooProjectApiKey || null
+    } catch (e) {
+      cloudErrMessage = e?.message ?? String(e)
+      ak = null
+    }
+  }
+  if (!ak) {
+    throw new Error(
+      `项目 ${urlId} 还没开通 Meoo AI 服务：在 meoo.com 打开该项目，在对话框里发一句「帮我开启云服务」（或让 AI 加一个需要后端/AI 的功能，平台会自动开通并签发 AK），开通后重试` +
+        (cloudErrMessage ? `（自动开通失败：${cloudErrMessage}）` : ""),
+    )
+  }
+  return { urlId, ak }
+}
+
+/** 运行期取 AK：有缓存就用缓存，否则解析并持久化进账号记录。 */
+async function serviceAkOf(ctx, a) {
+  const urlId = await pickProject(ctx, a)
+  if (a?.serviceAk && a.serviceAkProjectId === urlId) return a.serviceAk
+  const { urlId: resolved, ak } = await resolveServiceAk(ctx, a, { projectUrlId: urlId })
+  await persistOf(ctx)({ ...a, projectUrlId: resolved, serviceAk: ak, serviceAkProjectId: resolved })
+  return ak
+}
+
+// ---- 模型目录 ---------------------------------------------------------------
+
+let catalogCache = { origin: "", models: null, at: 0 }
+
+const resetCatalogCache = () => {
+  catalogCache = { origin: "", models: null, at: 0 }
+}
+
+function parseGatewayModels(payload) {
+  const list = payload?.models || payload?.data || (Array.isArray(payload) ? payload : [])
+  const seen = new Set()
+  const out = []
+  for (const entry of Array.isArray(list) ? list : []) {
+    const id = typeof entry === "string" ? entry.trim() : String(entry?.id ?? "").trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const spec = specOf(id)
+    out.push({
+      id,
+      name: (typeof entry === "object" && entry?.name) || spec.name,
+      context: int(entry?.context) || spec.context,
+      output: int(entry?.max_output || entry?.max_output_tokens || entry?.max_tokens) || spec.output,
+      image: !!spec.image,
+    })
+  }
+  return out
+}
+
+/**
+ * 探一个目录外的模型：1 token 的对话请求，网关接了才算可用。
+ * 只用来补 SUPPLEMENT_MODELS，结果随目录一起缓存，10 分钟最多探一次。
+ */
+async function acceptsModel(ak, id) {
+  try {
+    const res = await fetch(`${gatewayBase()}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ak}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: id, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false }),
+      signal: AbortSignal.timeout(20_000),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+/** 并发探多个 id，限速 4 条同时，别把网关打满。 */
+async function probeModels(ak, ids) {
+  const out = []
+  const queue = [...ids]
+  const worker = async () => {
+    for (;;) {
+      const id = queue.shift()
+      if (!id) return
+      if (await acceptsModel(ak, id)) out.push(id)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker))
+  return out
+}
+
+async function fetchGatewayModels(ak) {
+  const base = gatewayBase()
+  if (catalogCache.models && catalogCache.origin === base && Date.now() - catalogCache.at < CATALOG_TTL_MS) {
+    return catalogCache.models
+  }
+  const res = await fetch(`${base}/models`, {
+    headers: { authorization: `Bearer ${ak}`, accept: "application/json" },
+    signal: AbortSignal.timeout(25_000),
+  })
+  if (!res.ok) throw new Error(`模型目录 HTTP ${res.status}`)
+  const models = parseGatewayModels(await res.json())
+  if (!models.length) throw new Error("empty catalog")
+  const seen = new Set(models.map((m) => m.id))
+  // 文档里有、目录里没有的 id 逐个探；接了就补进目录，不接的不进。
+  const missing = [...new Set([...SUPPLEMENT_MODELS, ...extraModels()])].filter((id) => !seen.has(id))
+  for (const id of await probeModels(ak, missing)) {
+    const spec = specOf(id)
+    models.push({ id, name: spec.name, context: spec.context, output: spec.output, image: !!spec.image })
+  }
+  catalogCache = { origin: base, models, at: Date.now() }
+  return models
+}
+
+// 思考档位：AI SDK 的 openai-compatible 线把 reasoningEffort 映射成请求体的
+// reasoning_effort。网关实测（qwen3.8-flash，2026-11）：low/medium/high 都被
+// 接受且真的影响思考长度（reasoning tokens：low≈13、medium/high≈30），不带
+// 该参数时走上游默认思考。对应 UI 的 快速/适中/极致 三档。
+const REASONING_VARIANTS = {
+  low: { reasoningEffort: "low" },
+  medium: { reasoningEffort: "medium" },
+  high: { reasoningEffort: "high" },
+}
+
+function configModel(m) {
+  const spec = specOf(m.id)
+  const context = m.context ?? spec.context
+  const output = m.output ?? spec.output
+  const image = m.image ?? spec.image ?? false
+  return {
+    name: m.name ?? spec.name,
+    limit: { context, output },
+    tool_call: true,
+    reasoning: true,
+    attachment: image,
+    modalities: { input: image ? ["text", "image"] : ["text"], output: ["text"] },
+    variants: REASONING_VARIANTS,
+  }
+}
+
+function configModels() {
+  return Object.fromEntries(MODEL_SPECS.map((m) => [m.id, configModel(m)]))
+}
+
+function runtimeModel(provider, m) {
+  const spec = specOf(m.id)
+  const context = m.context ?? spec.context
+  const output = m.output ?? spec.output
+  const image = m.image ?? spec.image ?? false
+  return {
+    id: m.id,
+    providerID: provider.id,
+    name: m.name ?? spec.name,
+    api: { id: m.id, url: gatewayBase(), npm: NPM },
+    status: "active",
+    headers: {},
+    options: {},
+    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    limit: { context, output },
+    capabilities: {
+      temperature: true,
+      reasoning: true,
+      attachment: image,
+      toolcall: true,
+      input: { text: true, image, audio: false, video: false, pdf: false },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
+      interleaved: false,
+    },
+    release_date: "",
+    variants: REASONING_VARIANTS,
+  }
+}
+
+// ---- 登录 -------------------------------------------------------------------
+
+/**
+ * 登录成功后的账号记录：token + 控制面解析出的身份/项目/AK，一起交给宿主保存。
+ */
+async function buildSignedInAuth(tokens, apiBase) {
+  const access = tokens.access_token
+  if (!access) throw new Error("OAuth 响应里没有 access_token")
+  const a = {
+    apiBase: apiBase.replace(/\/+$/, ""),
+    access,
+    refresh: tokens.refresh_token || "",
+    expires: Date.now() + int(tokens.expires_in || 3600, 3600) * 1000,
+    ...(tokens.scope ? { scope: tokens.scope } : {}),
+    ...(tokens.openid ? { openid: tokens.openid } : {}),
+  }
+  const me = await controlCall(apiBase, access, "GET", "/open/v1/cli-compat/account/identity")
+  if (me?.name) a.username = me.name
+  if (me?.user_id) a.userId = me.user_id
+  if (me?.project_url_id || me?.projectUrlId) a.projectUrlId = me.project_url_id || me.projectUrlId
+  const { urlId, ak } = await resolveServiceAk({ client: null }, a)
+  a.projectUrlId = urlId
+  a.serviceAk = ak
+  a.serviceAkProjectId = urlId
+  return {
+    type: "success",
+    access: a.access,
+    refresh: a.refresh,
+    expires: a.expires,
+    accountId: a.username || a.openid || ACCOUNT_FALLBACK,
+    ...(a.username ? { username: a.username } : {}),
+    ...(a.userId ? { userId: a.userId } : {}),
+    ...(a.openid ? { openid: a.openid } : {}),
+    ...(a.scope ? { scope: a.scope } : {}),
+    apiBase: a.apiBase,
+    projectUrlId: a.projectUrlId,
+    ...(a.projectName ? { projectName: a.projectName } : {}),
+    serviceAk: a.serviceAk,
+    serviceAkProjectId: a.serviceAkProjectId,
+  }
+}
+
+/** 方式一：浏览器 PKCE 授权，本机 loopback 自动收回调，AK 全自动解析。 */
+async function browserSignIn(timeoutMs = 10 * 60 * 1000) {
+  const apiBase = mainOrigin()
+  const clientId = clientIdFor(apiBase)
+  const verifier = randomBytes(32).toString("base64url")
+  const challenge = createHash("sha256").update(verifier).digest("base64url")
+  const state = randomBytes(32).toString("base64url")
+
+  let complete, timer, origin, received = false, settled = false
+  const done = new Promise((resolve) => {
+    complete = resolve
+  })
+  const finish = (result) => {
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
+    complete(result)
+    server.close()
+    server.closeIdleConnections?.()
+  }
+  const server = createServer(async (req, res) => {
+    const reply = (status, text) => {
+      res.writeHead(status, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'",
+      })
+      res.end(text)
+    }
+    const url = new URL(req.url || "/", "http://127.0.0.1")
+    if (req.headers.host !== origin || url.pathname !== CALLBACK_PATH) return reply(404, "Not found")
+    if (req.method !== "GET") return reply(405, "Method not allowed")
+    const q = url.searchParams
+    if (q.getAll("state").length !== 1 || q.get("state") !== state) return reply(400, "回调不属于本次登录，请回到原授权页重试。")
+    if (settled || received) return reply(409, "本次回调已经处理，请回到 Magpie 查看结果。")
+    if (q.get("error")) {
+      reply(400, "登录未获授权，请回到 Magpie 重新登录。")
+      finish({ type: "failed", error: `授权被取消：${q.get("error")}${q.get("error_description") ? " " + q.get("error_description") : ""}` })
+      return
+    }
+    const code = q.get("code") || ""
+    if (q.getAll("code").length !== 1 || !code || code.length > 4096) return reply(400, "回调缺少有效授权码，请回到原授权页重试。")
+    received = true
+    try {
+      const tokens = await tokenRequest(apiBase, {
+        grant_type: "authorization_code",
+        client_id: clientId,
+        code,
+        redirect_uri: `http://${origin}${CALLBACK_PATH}`,
+        code_verifier: verifier,
+      })
+      const success = await buildSignedInAuth(tokens, apiBase)
+      if (settled) return reply(408, "登录已超时，请回到 Magpie 重新登录。")
+      reply(200, "Meoo 登录成功，可以关闭这个页面回到 Magpie。")
+      finish(success)
+    } catch (e) {
+      // 错误详情直接写进回调页：Magpie 卡片上的报错不一定被看到，浏览器这页一定看得到
+      reply(502, `登录未完成：${e?.message ?? String(e)}\n\n请返回 Magpie 处理后重新登录。`)
+      finish({ type: "failed", error: e?.message ?? String(e) })
+    }
+  })
+  await new Promise((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", resolve)
+  })
+  origin = `127.0.0.1:${server.address().port}`
+  const authorize = new URL("/oauth/authorize", apiBase)
+  authorize.searchParams.set("client_id", clientId)
+  authorize.searchParams.set("redirect_uri", `http://${origin}${CALLBACK_PATH}`)
+  authorize.searchParams.set("response_type", "code")
+  authorize.searchParams.set("scope", OAUTH_SCOPE)
+  authorize.searchParams.set("state", state)
+  authorize.searchParams.set("code_challenge", challenge)
+  authorize.searchParams.set("code_challenge_method", "S256")
+  timer = setTimeout(() => finish({ type: "failed", error: "Meoo 登录超时，请重新登录" }), timeoutMs)
+  timer.unref?.()
+  return {
+    url: authorize.toString(),
+    instructions: "在浏览器登录 Meoo 并点一次「授权」后，会自动返回此处；项目和 AI 服务 AK 都会自动解析。",
+    method: "auto",
+    async callback() {
+      return await done
+    },
+  }
+}
+
+// ---- 本机已有登录态（只读复用，不写入任何文件）------------------------------
+
+function dshHome() {
+  return process.env.DSH_HOME || join(homedir(), ".dsh")
+}
+
+/**
+ * dsh-meoo-connect（$DSH_HOME/meoo/state.json）与 meoo-proxy
+ * （~/.meoo-proxy/config.json）保存的登录态，两处都读、dsh 优先、缺的互填。
+ */
+function readLegacyState(overrides = {}) {
+  const dshFile = overrides.dshState || join(dshHome(), "meoo", "state.json")
+  const proxyFile = overrides.proxyConfig || join(overrides.proxyHome || process.env.MEOO_PROXY_HOME || join(homedir(), ".meoo-proxy"), "config.json")
+  const readJson = (file) => {
+    try {
+      return JSON.parse(readFileSync(file, "utf8"))
+    } catch {
+      return null
+    }
+  }
+  const dsh = readJson(dshFile) || {}
+  const proxy = readJson(proxyFile) || {}
+  const merged = { ...proxy, ...Object.fromEntries(Object.entries(dsh).filter(([, v]) => v !== null && v !== undefined && v !== 0)) }
+  if (!merged.refreshToken && !proxy.refreshToken && !merged.serviceAk && !proxy.serviceAk) return null
+  return {
+    apiBase: merged.apiBaseUrl || DEFAULT_API_BASE,
+    accessToken: merged.accessToken || null,
+    refreshToken: merged.refreshToken || proxy.refreshToken || null,
+    expires: Number(merged.accessExpiresAt) || 0,
+    scope: merged.scope || null,
+    openid: merged.openid || null,
+    username: merged.username || proxy.username || null,
+    userId: merged.userId || proxy.userId || null,
+    projectUrlId: merged.projectUrlId || proxy.projectUrlId || null,
+    serviceAk: merged.serviceAk || proxy.serviceAk || null,
+    serviceAkProjectId: merged.serviceAkProjectId || proxy.serviceAkProjectId || null,
+  }
+}
+
+/** 方式三：复用本机 dsh-meoo-connect / meoo-proxy 的登录态（严格只读）。 */
+function reuseSignIn() {
+  return {
+    url: "",
+    instructions: "只读复用本机已有的 Meoo 登录态（dsh-meoo-connect 的 $DSH_HOME/meoo/state.json 或 meoo-proxy 的 ~/.meoo-proxy/config.json），不会写入这两个文件。",
+    method: "auto",
+    async callback() {
+      const legacy = readLegacyState()
+      if (!legacy || (!legacy.refreshToken && !legacy.serviceAk)) {
+        return {
+          type: "failed",
+          error: "未找到本机 Meoo 登录态（已查找 $DSH_HOME/meoo/state.json 与 ~/.meoo-proxy/config.json）；请先用浏览器授权登录一次",
+        }
+      }
+      try {
+        const a = {
+          apiBase: apiBaseOf(legacy),
+          access: legacy.accessToken || "",
+          refresh: legacy.refreshToken || "",
+          expires: legacy.expires || 0,
+          ...(legacy.scope ? { scope: legacy.scope } : {}),
+          ...(legacy.openid ? { openid: legacy.openid } : {}),
+          ...(legacy.username ? { username: legacy.username } : {}),
+          ...(legacy.userId ? { userId: legacy.userId } : {}),
+          projectUrlId: legacy.projectUrlId || "",
+          serviceAk: legacy.serviceAk || "",
+          serviceAkProjectId: legacy.serviceAkProjectId || "",
+        }
+        if (!a.serviceAk && !a.refresh) {
+          return { type: "failed", error: "本机登录态既没有项目服务 AK 也没有 refresh token，无法复用；请用浏览器授权重新登录" }
+        }
+        if (a.refresh) {
+          // 过期就续期（只动宿主自己的账号记录，不碰 dsh/meoo-proxy 的文件）
+          const { a: fresh } = await currentAuth({ client: null }, a, isStale(a, 0))
+          a.access = fresh.access || a.access
+          a.expires = fresh.expires || a.expires
+          a.refresh = fresh.refresh || a.refresh
+        }
+        if (!a.serviceAk) {
+          const { urlId, ak } = await resolveServiceAk({ client: null }, a)
+          a.projectUrlId = urlId
+          a.serviceAk = ak
+          a.serviceAkProjectId = urlId
+        } else if (!a.projectUrlId) {
+          a.projectUrlId = a.serviceAkProjectId
+        }
+        return {
+          type: "success",
+          access: a.access,
+          refresh: a.refresh,
+          expires: a.expires,
+          accountId: a.username || a.openid || ACCOUNT_FALLBACK,
+          ...(a.username ? { username: a.username } : {}),
+          ...(a.openid ? { openid: a.openid } : {}),
+          ...(a.scope ? { scope: a.scope } : {}),
+          apiBase: a.apiBase,
+          projectUrlId: a.projectUrlId,
+          serviceAk: a.serviceAk,
+          serviceAkProjectId: a.serviceAkProjectId,
+        }
+      } catch (e) {
+        return { type: "failed", error: `复用本机登录态失败：${e?.message ?? String(e)}` }
+      }
+    },
+  }
+}
+
+/** 方式四：手填项目服务 AK（meoo_project_service_v1.*，meoo.com 项目 → 云服务里复制）。 */
+async function manualKeySignIn(input) {
+  const validate = async (value) => {
+    const key = String(value ?? "").trim().replace(/^Bearer\s+/i, "").replace(/^["']|["']$/g, "")
+    if (!key) throw new Error("请输入项目服务 AK")
+    if (key.startsWith("meoo_ak_")) {
+      throw new Error("这是用户 Key（meoo_ak_…），不是项目服务 AK；请填 meoo_project_service_v1. 开头的项目服务 AK")
+    }
+    const res = await fetch(`${gatewayBase()}/models`, {
+      headers: { authorization: `Bearer ${key}`, accept: "application/json" },
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`AK 被网关拒绝（HTTP ${res.status}）：确认是项目服务 AK，且该项目已开通云服务`)
+    }
+    if (!res.ok) throw new Error(`网关校验失败 HTTP ${res.status}`)
+    return { type: "success", key, accountId: "Meoo 项目服务 AK" }
+  }
+  // 首选路径：AIRouter 前端把 prompts 里的值随 authorize 一起传进来，一步完成。
+  const raw = typeof input === "string" ? input : (input?.ak ?? "")
+  if (raw) {
+    try {
+      return await validate(raw)
+    } catch (e) {
+      return { type: "failed", error: e?.message ?? String(e) }
+    }
+  }
+  // 兼容路径：新版 magpie 的 code 型二次输入（AIRouter 不会走到）。
+  return {
+    url: "",
+    instructions: "在 meoo.com 打开项目 → 云服务，复制项目服务 AK（meoo_project_service_v1. 开头）粘贴到下方；确认前会用网关 /models 校验一次。",
+    method: "code",
+    async callback(code) {
+      try {
+        return await validate(code)
+      } catch (e) {
+        return { type: "failed", error: e?.message ?? String(e) }
+      }
+    },
+  }
+}
+
+// ---- 插件出口 ---------------------------------------------------------------
+
+function persistOf(ctx) {
+  return async (updated) => {
+    try {
+      await ctx?.client?.auth?.set?.(PROVIDER_ID, updated)
+    } catch {}
+  }
+}
+
+export const MeooAuthPlugin = async ({ client }) => {
+  const ctx = { client }
+
+  return {
+    config: async (config) => {
+      config.provider ??= {}
+      const was = config.provider[PROVIDER_ID] ?? {}
+      config.provider[PROVIDER_ID] = {
+        name: PROVIDER_NAME,
+        npm: NPM,
+        api: gatewayBase(),
+        ...was,
+        models: { ...configModels(), ...(was.models ?? {}) },
+      }
+    },
+    provider: {
+      id: PROVIDER_ID,
+      async models(provider, { auth } = {}) {
+        try {
+          let ak = ""
+          if (auth?.type === "api") ak = auth.key || ""
+          else if (auth?.type === "oauth" && (auth.access || auth.refresh || auth.serviceAk)) {
+            const { a } = await currentAuth(ctx, auth)
+            ak = a.serviceAk || (await serviceAkOf(ctx, a))
+          }
+          if (!ak) return provider.models
+          const ms = await fetchGatewayModels(ak)
+          if (!ms.length) return provider.models
+          return Object.fromEntries(ms.map((m) => [m.id, runtimeModel(provider, m)]))
+        } catch {
+          return provider.models
+        }
+      },
+    },
+    auth: {
+      provider: PROVIDER_ID,
+      refreshLead: LEAD_MS,
+      async refresh(auth) {
+        if (auth?.type !== "oauth" || !auth.refresh) return undefined
+        const { a, didRenew } = await currentAuth(ctx, auth, true)
+        if (!didRenew) return undefined
+        return {
+          access: a.access,
+          refresh: a.refresh,
+          expires: a.expires,
+          ...(a.scope ? { scope: a.scope } : {}),
+          ...(a.openid ? { openid: a.openid } : {}),
+          ...(a.username ? { username: a.username } : {}),
+          ...(a.serviceAk ? { serviceAk: a.serviceAk, serviceAkProjectId: a.serviceAkProjectId, projectUrlId: a.projectUrlId, apiBase: a.apiBase } : {}),
+        }
+      },
+      // 余额：Meoo 的积分账户（控制面 /account/points）。预付费钱包按 magpie 的
+      // balance 窗口显示——这种窗口不写 used/limit，卡片显示数字而不是百分比条；
+      // 再补一条「已用」和最近一批到期日，免得只看得到余额看不到花在哪。
+      async usage(getAuth) {
+        const auth = await getAuth()
+        if (!auth) throw new Error("还没有连接 Meoo")
+        if (auth.type === "api") {
+          throw new Error("手填的项目服务 AK 读不到积分账户；要用余额卡，请用浏览器授权登录一次")
+        }
+        if (auth.type !== "oauth") throw new Error("登录态类型未知，无法读取积分")
+        const { a } = await currentAuth(ctx, auth)
+        // 积分钱包与套餐权益并行读：权益只用于只读展示，接口不可用时不影响余额卡。
+        const [data, entitlement] = await Promise.all([
+          controlRequest(ctx, a, "GET", "/open/v1/cli-compat/account/points"),
+          controlRequest(ctx, a, "GET", "/open/v1/cli-compat/account/entitlement").catch(() => null),
+        ])
+        const acc = data?.account || {}
+        const left = int(acc.availableBalance)
+        const used = int(acc.totalConsumed)
+        const frozen = int(acc.frozenBalance)
+        const fmt = (n) => new Intl.NumberFormat("en-US").format(n)
+        // 钱包窗口：新版 magpie 认 window.balance（不画百分比条、只显示数字）；
+        // 旧版会把它当纯文本窗口，所以同时给 display —— 两种宿主都能看到余额。
+        const wallet = { name: "积分", balance: left, unit: "积分", display: `${fmt(left)} 积分` }
+        const windows = [wallet]
+        // AIRouter 的 usageWindows() 只认 display/balance+unit/used+total，
+        // 不读 runsOutAt —— 到期日必须自成一个 display 窗口才看得见。
+        const lapse = soonestLapse(data?.activeGrants)
+        if (lapse) windows.push({ name: "最近到期", display: lapse, aside: true })
+        if (used > 0) windows.push({ name: "已用", display: `${fmt(used)} 积分`, aside: true })
+        if (frozen > 0) windows.push({ name: "冻结", display: `${fmt(frozen)} 积分`, aside: true })
+        // AK 归属的项目：积分是账号级的，但调用记在哪个项目下要让使用者看得见。
+        if (a.projectName) windows.push({ name: "AK 归属项目", display: a.projectName, aside: true })
+        // 官方「每日登录赠送积分」只做只读展示：额度来自套餐权益，是否到账由服务端在
+        // 正常登录时决定；插件不代签、不自动领取。
+        const daily = dailyLoginOf(entitlement)
+        if (daily) {
+          const amount = daily.quota === -1 ? "不限" : `${fmt(daily.quota)} ${daily.unit}/日`
+          const granted = entitlement?.dailyLoginGranted === true ? " · 今日已到账" : ""
+          windows.push({ name: "每日登录", display: `${amount}${granted}`, aside: true })
+        }
+        return { user: a.username || "", balance: `${fmt(left)} 积分`, windows }
+      },
+      async loader(getAuth) {
+        const auth = await getAuth()
+        if (auth?.type === "api") return auth.key ? { baseURL: gatewayBase(), apiKey: auth.key } : {}
+        if (auth?.type !== "oauth") return {}
+        try {
+          const { a } = await currentAuth(ctx, auth)
+          const ak = a.serviceAk || (await serviceAkOf(ctx, a))
+          if (!ak) return {}
+          return { baseURL: gatewayBase(), apiKey: ak }
+        } catch (e) {
+          const expired = e?.signIn === "expired"
+          return {
+            baseURL: gatewayBase(),
+            apiKey: "meoo",
+            async fetch() {
+              return new Response(
+                JSON.stringify({ error: { message: e?.message ?? String(e), type: expired ? "authentication_error" : "api_error" } }),
+                {
+                  status: expired ? 401 : 502,
+                  headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": expired ? "expired" : "kept" },
+                },
+              )
+            },
+          }
+        }
+      },
+      methods: [
+        {
+          type: "oauth",
+          label: "Meoo 账号（浏览器授权，自动取项目 AK）",
+          authorize: async () => browserSignIn(),
+        },
+        {
+          type: "oauth",
+          label: "复用本机登录态（dsh-meoo-connect / meoo-proxy）",
+          authorize: async () => reuseSignIn(),
+        },
+        {
+          type: "api",
+          label: "项目服务 AK（meoo_project_service_v1.…）",
+          // AIRouter 前端只渲染 prompts（不读 method.placeholder）。不声明的话
+          // 它会退化成 code 型，输入框写死「验证码」+ inputmode=numeric，
+          // 用户得在错误的提示下粘贴一串字母数字混合的 AK。
+          prompts: [{ key: "ak", message: "项目服务 AK", placeholder: "meoo_project_service_v1.…" }],
+          authorize: async (inputs) => manualKeySignIn(inputs),
+        },
+      ],
+    },
+  }
+}
+
+export const _internal = {
+  tokenRequest,
+  renewToken,
+  currentAuth,
+  isStale,
+  controlCall,
+  controlRequest,
+  fetchIdentity,
+  listProjects,
+  createProject,
+  pickProject,
+  resolveServiceAk,
+  serviceAkOf,
+  parseGatewayModels,
+  fetchGatewayModels,
+  resetCatalogCache,
+  configModels,
+  runtimeModel,
+  buildSignedInAuth,
+  browserSignIn,
+  reuseSignIn,
+  manualKeySignIn,
+  readLegacyState,
+  clientIdFor,
+  apiBaseOf,
+  gatewayBase,
+  dailyLoginOf,
+}

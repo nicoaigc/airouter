@@ -17,6 +17,8 @@ import {
 } from '../api/client';
 import { confirm, toast } from '../state/ui';
 import AppButton from '../components/AppButton.vue';
+import AppSelect from '../components/AppSelect.vue';
+import AliasUsageBar from '../components/AliasUsageBar.vue';
 
 const aliases = ref<AliasRow[]>([]);
 const loading = ref(false);
@@ -117,6 +119,12 @@ async function loadAccounts(): Promise<void> {
   }
 }
 
+/**
+ * 别名消耗（D-67）已移到右侧 `AliasUsageBar`，且口径固定「本地当天」。
+ *
+ * 不放在左侧别名导航里：260px 宽的一行再塞消耗数字，别名必然被挤成
+ * 省略号，路由反而看不全。左侧只负责选人，右侧显示所选别名的上下文。
+ */
 onMounted(async () => {
   await Promise.all([loadAliases(), loadAccounts()]);
 });
@@ -279,6 +287,27 @@ async function removeBinding(b: BindingView): Promise<void> {
 
 const activeAlias = computed(() => aliases.value.find((a) => a.alias === selected.value) ?? null);
 const activeAccountCount = computed(() => accounts.value.filter((a) => a.status === 'active').length);
+
+/**
+ * 下拉选项。原模板用 `<option v-for>`，非原生下拉需要数组，
+ * 所以在 computed 里映射 —— 每次 accounts / modelOptions 变化会自动重算，
+ * 等价于原来 v-for 的响应性。
+ */
+const accountOptions = computed(() =>
+  accounts.value
+    .filter((a) => a.status === 'active')
+    .map((a) => ({ value: a.accountPk, label: `${a.name}（${a.keyCount} Key）` })),
+);
+
+const modelSelectOptions = computed(() =>
+  modelOptions.value.map((m) => ({
+    value: m.realModel,
+    /* 展示名与真实名不同时并列给出 —— 绑定时填的是后者的值 */
+    label: m.displayName && m.displayName !== m.realModel
+      ? `${m.displayName}（${m.realModel}）`
+      : m.realModel,
+  })),
+);
 </script>
 
 <template>
@@ -333,6 +362,8 @@ const activeAccountCount = computed(() => accounts.value.filter((a) => a.status 
             </div>
             <AppButton variant="primary" @click="openBindForm">添加候选</AppButton>
           </div>
+
+          <AliasUsageBar :alias="selected" />
 
           <p v-if="bindingsError" class="form-error" role="alert">{{ bindingsError }}</p>
           <p v-else-if="bindingsLoading" class="hint">加载中…</p>
@@ -413,12 +444,12 @@ const activeAccountCount = computed(() => accounts.value.filter((a) => a.status 
 
         <label class="field">
           <span class="field__label">账户</span>
-          <select v-model="bindAccountPk" class="input">
-            <option value="" disabled>选择账户</option>
-            <option v-for="a in accounts.filter((x) => x.status === 'active')" :key="a.accountPk" :value="a.accountPk">
-              {{ a.name }}（{{ a.keyCount }} Key）
-            </option>
-          </select>
+          <AppSelect
+            v-model="bindAccountPk"
+            placeholder="选择账户"
+            aria-label="选择要绑定的账户"
+            :options="accountOptions"
+          />
           <span v-if="activeAccountCount === 0" class="field__hint field__hint--warn">
             没有启用中的账户。先去「供应商」页建一个并加 Key。
           </span>
@@ -435,12 +466,13 @@ const activeAccountCount = computed(() => accounts.value.filter((a) => a.status 
           <p v-if="modelsLoading" class="hint">正在读取该账户的模型目录…</p>
 
           <template v-else-if="!manualModel">
-            <select id="bind-model" v-model="bindModel" class="input">
-              <option value="" disabled>选择模型</option>
-              <option v-for="m in modelOptions" :key="m.realModel" :value="m.realModel">
-                {{ m.displayName && m.displayName !== m.realModel ? `${m.displayName}（${m.realModel}）` : m.realModel }}
-              </option>
-            </select>
+            <AppSelect
+              id="bind-model"
+              v-model="bindModel"
+              placeholder="选择模型"
+              aria-label="选择要绑定的模型"
+              :options="modelSelectOptions"
+            />
             <span class="field__hint">
               {{ modelOptions.length }} 个模型可选，来自该账户已同步的目录。这是发给上游的 model 值，不是别名。
             </span>
@@ -544,6 +576,7 @@ const activeAccountCount = computed(() => accounts.value.filter((a) => a.status 
   color: var(--neon);
 }
 .alias-item:focus-visible { outline: 2px solid var(--neon); outline-offset: -2px; }
+/* 别名列只留名字 + 候选数：消耗数字已移到右侧，名字不该再被挤成省略号 */
 .alias-item__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .alias-item__count { font-size: var(--t-xs); color: var(--fg-4); flex-shrink: 0; }
 .alias-item__del { flex-shrink: 0; }
@@ -627,18 +660,6 @@ const activeAccountCount = computed(() => accounts.value.filter((a) => a.status 
 .field__hint { display: block; font-size: var(--t-xs); color: var(--fg-4); margin-top: var(--s-2); }
 .field__hint--warn { color: var(--warn); }
 
-.input {
-  width: 100%;
-  height: 34px;
-  padding: 0 var(--s-4);
-  border-radius: var(--r-md);
-  border: 1px solid var(--border-light);
-  background: var(--elevated);
-  color: var(--fg);
-  font-family: inherit;
-  font-size: var(--t-sm);
-}
-.input:focus-visible { outline: 2px solid var(--neon); outline-offset: -1px; }
 
 /*
  * select 复用 .input 的盒模型，但要单独补两处：

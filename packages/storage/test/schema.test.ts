@@ -6,7 +6,7 @@ import {
 } from '@airouter/storage';
 
 describe('PRD §10.1 schema 定稿（M0）', () => {
-  it('共 14 张表（13 张业务表 + schema_migrations 记账表）', () => {
+  it('共 16 张表（15 张业务表 + schema_migrations 记账表）', () => {
     /**
      * 这里的数字是**表清单**的断言，不是"随便一个数"：
      * 加表必须来改它，改的时候顺带会被提醒"这张表要不要进 truncate 清单"。
@@ -16,7 +16,7 @@ describe('PRD §10.1 schema 定稿（M0）', () => {
      * 重建库的脚本照清单 truncate，漏掉它会让新库带着旧记账启动，
      * 于是所有迁移被当成"已应用"，新加的表和列永远建不出来。
      */
-    expect(EXPECTED_TABLES).toHaveLength(14);
+    expect(EXPECTED_TABLES).toHaveLength(16);
     expect(getTableConfig(schemaMigrations).name).toBe('schema_migrations');
     expect(getTableConfig(pluginRegistry).name).toBe('plugin_registry');
     expect(getTableConfig(modelCatalog).name).toBe('model_catalog');
@@ -28,6 +28,7 @@ describe('PRD §10.1 schema 定稿（M0）', () => {
     expect(cols).toContain('usage_mode');
     expect(cols).toContain('plugin_id');
     expect(cols).toContain('trace_id');
+    expect(cols).toContain('failure_candidates');
     expect(cols).not.toContain('api_key');
   });
 

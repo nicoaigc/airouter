@@ -638,3 +638,139 @@ describe('E. 端点边界', () => {
     await app.close();
   });
 });
+
+describe('F. 手动登记目录条目', () => {
+  const ADMIN = { host: '127.0.0.1:39000', 'x-airouter-local': '1', 'content-type': 'application/json' };
+
+  async function newAccount(name = 'volc'): Promise<{ accountPk: string }> {
+    return createSupplier(db, {
+      name,
+      providerType: 'openai_compatible',
+      openaiBaseUrl: 'https://ark.example.com/api/plan/v3',
+    });
+  }
+
+  it('POST /model-catalog 写入 manual 条目，立即可绑定', async () => {
+    const acc = await newAccount();
+    const app = await buildApp({ logger: false, database: db });
+    const res = await app.inject({
+      method: 'POST', url: '/api/v1/admin/model-catalog', headers: ADMIN,
+      payload: { accountPk: acc.accountPk, realModel: 'ark-code-latest', displayName: '火山代码' },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({
+      realModel: 'ark-code-latest', displayName: '火山代码', source: 'manual', status: 'active',
+    });
+
+    const rows = await listCatalogOfAccount(db, acc.accountPk);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.source).toBe('manual');
+    expect(await listBindableModels(db, acc.accountPk)).toEqual([
+      expect.objectContaining({ realModel: 'ark-code-latest', displayName: '火山代码' }),
+    ]);
+    await app.close();
+  });
+
+  it('manual 条目在自动刷新后保留，显示名不被覆盖', async () => {
+    const acc = await newAccount();
+    await addKey(db, acc.accountPk, { secret: 'sk-x-0001' });
+    const fetchImpl = mockFetch({ body: modelsBody(['upstream-only']) });
+    const app = await buildApp({ logger: false, database: db, catalogFetchImpl: fetchImpl });
+
+    // 先拉一条 discovered，再登记 manual —— 形成混合目录，刷新才会真正执行
+    // （纯 manual 目录现在会被跳过，那由 G 组负责验证）
+    await app.inject({
+      method: 'POST', url: `/api/v1/admin/model-catalog/refresh?accountPk=${acc.accountPk}`,
+      headers: ADMIN, payload: {},
+    });
+    await app.inject({
+      method: 'POST', url: '/api/v1/admin/model-catalog', headers: ADMIN,
+      payload: { accountPk: acc.accountPk, realModel: 'ark-code-latest', displayName: '人工名' },
+    });
+    const refresh = await app.inject({
+      method: 'POST', url: `/api/v1/admin/model-catalog/refresh?accountPk=${acc.accountPk}`,
+      headers: ADMIN, payload: {},
+    });
+    expect(refresh.json().results[0]!.ok).toBe(true);
+
+    const rows = await listCatalogOfAccount(db, acc.accountPk);
+    expect(rows.map((r) => r.realModel).sort()).toEqual(['ark-code-latest', 'upstream-only']);
+    const manual = rows.find((r) => r.realModel === 'ark-code-latest')!;
+    expect(manual.source).toBe('manual');
+    expect(manual.displayName).toBe('人工名');
+    await app.close();
+  });
+
+  it('同账户同 ID 重复登记是更新，不产生第二行', async () => {
+    const acc = await newAccount();
+    const app = await buildApp({ logger: false, database: db });
+    const payload = { accountPk: acc.accountPk, realModel: 'ark-code-latest' };
+    const first = await app.inject({
+      method: 'POST', url: '/api/v1/admin/model-catalog', headers: ADMIN,
+      payload: { ...payload, displayName: '旧名' },
+    });
+    const second = await app.inject({
+      method: 'POST', url: '/api/v1/admin/model-catalog', headers: ADMIN,
+      payload: { ...payload, displayName: '新名' },
+    });
+    expect(first.statusCode).toBe(201);
+    expect(second.statusCode).toBe(201);
+
+    const rows = await listCatalogOfAccount(db, acc.accountPk);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.displayName).toBe('新名');
+    expect(rows[0]!.catalogPk).toBe(first.json().catalogPk);
+    await app.close();
+  });
+
+  it('DELETE 撤销条目；账户不匹配则 404 且条目仍在', async () => {
+    const acc = await newAccount();
+    const other = await newAccount('other');
+    const app = await buildApp({ logger: false, database: db });
+    const created = await app.inject({
+      method: 'POST', url: '/api/v1/admin/model-catalog', headers: ADMIN,
+      payload: { accountPk: acc.accountPk, realModel: 'ark-code-latest' },
+    });
+    const { catalogPk } = created.json() as { catalogPk: string };
+
+    const wrong = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/admin/model-catalog/${catalogPk}?accountPk=${other.accountPk}`,
+      headers: ADMIN,
+    });
+    expect(wrong.statusCode).toBe(404);
+    expect(await listCatalogOfAccount(db, acc.accountPk)).toHaveLength(1);
+
+    const ok = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/admin/model-catalog/${catalogPk}?accountPk=${acc.accountPk}`,
+      headers: ADMIN,
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(await listCatalogOfAccount(db, acc.accountPk)).toHaveLength(0);
+    await app.close();
+  });
+
+  it('边界：账户不存在 404 / body 非法 400 / 非本机 403', async () => {
+    const app = await buildApp({ logger: false, database: db });
+    const notFound = await app.inject({
+      method: 'POST', url: '/api/v1/admin/model-catalog', headers: ADMIN,
+      payload: { accountPk: '00000000-0000-4000-8000-000000000000', realModel: 'm' },
+    });
+    expect(notFound.statusCode).toBe(404);
+
+    const bad = await app.inject({
+      method: 'POST', url: '/api/v1/admin/model-catalog', headers: ADMIN,
+      payload: { accountPk: 'not-a-uuid', realModel: '' },
+    });
+    expect(bad.statusCode).toBe(400);
+
+    const forbidden = await app.inject({
+      method: 'POST', url: '/api/v1/admin/model-catalog',
+      headers: { host: 'evil.example' }, payload: {},
+    });
+    expect(forbidden.statusCode).toBe(403);
+    await app.close();
+  });
+});
+

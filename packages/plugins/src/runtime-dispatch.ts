@@ -21,7 +21,9 @@
  * 我们再加一层：**剩余寿命不足 60s 就续**。理由是投递本身要几秒到几十秒
  * （长上下文），卡着最后一秒续期会让这次请求正好落在过期之后。
  */
-import { prepareRuntimeDispatcher, refreshRuntimeAuth } from './runtime-adapter';
+import {
+  prepareRuntimeDispatcher, refreshRuntimeAuth, refreshFailureDetail, expiredCredentialReason,
+} from './runtime-adapter';
 import type { LoadedRuntimePlugin, RuntimeAuth } from './runtime';
 
 /** 剩余寿命低于它就提前续期 */
@@ -122,7 +124,9 @@ export async function preparePluginDispatch(
   const needsRefresh = expires !== null && expires - now() < REFRESH_AHEAD_MS;
 
   if (needsRefresh) {
-    const refreshed = await refreshRuntimeAuth(plugin, auth, provider).catch(() => undefined);
+    let refreshError: unknown;
+    const refreshed = await refreshRuntimeAuth(plugin, auth, provider)
+      .catch((err: unknown) => { refreshError = err; return undefined; });
     if (refreshed) {
       auth = refreshed;
       /**
@@ -149,9 +153,9 @@ export async function preparePluginDispatch(
       return {
         ok: false,
         kind: 'refresh_failed',
-        reason:
-          `credential for "${provider}" expired at ${new Date(expires).toISOString()} ` +
-          'and could not be refreshed; log in again',
+        reason: expiredCredentialReason(
+          provider, expires, refreshError === undefined ? undefined : refreshFailureDetail(refreshError),
+        ),
       };
     }
   }
@@ -215,21 +219,46 @@ export function normalizeExpires(value: number | null | undefined): number | nul
 /**
  * 凭据 → 插件期望的 auth 形状。
  *
- * `type: 'oauth'` 是关键：插件在 loader 里会检查 `auth?.type !== "oauth"`
- * 就直接返回空对象（表示"没登录"）。传 `'api'` 会让一份完全正常的
- * 凭据被当成未登录，而错误信息里只说"没有 fetch 可用"。
+ * ── 为什么不能一律传 `'oauth'`（D-58）──
+ * 插件在 loader / usage 里会用 `type` 做守卫，两套生态的判据**方向相反**：
+ *
+ *   · OAuth 系：`if (auth?.type !== "oauth" || !auth.access) return {}`
+ *   · API-key 系：`if (auth?.type !== "api" || !auth.key) return {}`
+ *
+ * 早先这里硬写 `'oauth'`，对 API-key 系插件就等于宣告"没登录" ——
+ * 而错误信息只会说"没有 fetch 可用"（或额度返回空对象），指不到真正原因。
+ *
+ * ── `authType` 从哪来，为什么不能现场推 ──
+ * 由登录落库时写进 meta（`plugin-login-routes.ts` 按"回来的是 `key`
+ * 还是 `access`"判定）。不在这里"看 token 长得像不像 JWT"来猜：
+ * 短期 OAuth token 也是 JWT，猜错会让 6 个本来正常的插件集体失效。
+ *
+ * 缺省回落 `'oauth'`：存量凭据行与 OAuth 系插件的默认行为都不变。
+ *
+ * `key` 与 `access` **同时**提供：`key` 是 magpie 对 API-key 的字段名，
+ * 只认 `access` 的插件不会因为多一个字段而受影响，反之亦然。
  */
 export function toRuntimeAuth(cred: StoredCredential): RuntimeAuth {
   const expires = normalizeExpires(cred.expiresAt);
+  const meta = cred.meta ?? {};
+  /**
+   * 显式字段必须**写在摊平 meta 之后**。
+   *
+   * 反过来（先写 type/access 再 `...meta`）会让 meta 里的同名键覆盖它们 ——
+   * 库里存过空串（历史数据、或插件返回空字符串）时，归一侧算出的值会被
+   * 顶掉，于是**所有**同族插件在 loader 的守卫处当场判成未登录。
+   * 这类"多一个空字段导致全体失效"的错最难查，因为凭据本身完全正常。
+   */
   return {
-    type: 'oauth',
+    ...meta,
+    type: meta.authType === 'api' ? 'api' : 'oauth',
     access: cred.accessToken,
+    /* API-key 系插件的守卫是 `auth.key`；两个都放，谁认哪个都能用 */
+    key: cred.accessToken,
     ...(cred.refreshToken ? { refresh: cred.refreshToken } : {}),
     /** 没有过期信息就**不传** —— 传 0 等于告诉插件"1970 年就过期了" */
     ...(expires !== null ? { expires } : {}),
     ...(cred.accountId ? { accountId: cred.accountId } : {}),
-    /* meta 里的 device_id 等字段必须摊平回顶层：插件靠它们续期 */
-    ...(cred.meta ?? {}),
   };
 }
 

@@ -10,6 +10,7 @@ import {
   incrementRequestStats,
   writeRequestLog,
   type Database,
+  type FailureCandidateSummary,
 } from '@airouter/storage';
 import type { extractShape } from '@airouter/storage';
 
@@ -52,6 +53,11 @@ export interface SafeLogInput {
   shape?: ReturnType<typeof extractShape> | null;
   usage?: { input: number; output: number; cached: number; mode: 'native' | 'estimated' | 'unknown' };
   errorMessage?: string;
+  /**
+   * all_failed 专属：与 503 响应 details.candidates 同源的候选摘要。
+   * 只在这里接一次，存储层再做长度与字段白名单兜底。
+   */
+  failureCandidates?: FailureCandidateSummary[] | null;
   /** 流式专用：chunk 数。取值来自 SseWriter 的终态回调。 */
   stream?: { chunks: number };
   /** 幂等键（FR-22）。命中重放时也要记，便于对账 */
@@ -89,6 +95,7 @@ export async function safeLog(db: Database, input: SafeLogInput): Promise<void> 
       usageMode: usage.mode,
       pluginId: null,
       shape: input.shape ?? null,
+      failureCandidates: input.failureCandidates ?? null,
     });
 
     /**

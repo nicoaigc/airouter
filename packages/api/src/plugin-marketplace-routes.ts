@@ -63,19 +63,26 @@ import { traceIdFor } from './trace';
 const P = '/api/v1/admin';
 
 /** 目录源：jsDelivr 的 GitHub 镜像（本机实测 raw.githubusercontent.com 超时） */
-const REGISTRY_PRIMARY =
+export const REGISTRY_PRIMARY =
   'https://cdn.jsdelivr.net/gh/magpie-community/plugins@main/registry.json';
 /** 备用目录源：GitHub contents API，返回 base64 */
 const REGISTRY_FALLBACK =
   'https://api.github.com/repos/magpie-community/plugins/contents/registry.json?ref=main';
-const NPM_META = 'https://registry.npmjs.org/';
-const JSDELIVR_NPM = 'https://cdn.jsdelivr.net/npm/';
-const JSDELIVR_GH = 'https://cdn.jsdelivr.net/gh/magpie-community/plugins@main/packages/';
+/**
+ * 通道常量**导出**给 `plugin-update-routes.ts`（D-62）。
+ *
+ * 更新检查必须与安装走**同一条通道、同一套 URL 拼接**：两处各写一份前缀，
+ * 某天改了一处就会出现"检查说最新、装下来的却是另一份内容"——
+ * 而这种不一致只能靠人肉比对哈希才会发现。
+ */
+export const NPM_META = 'https://registry.npmjs.org/';
+export const JSDELIVR_NPM = 'https://cdn.jsdelivr.net/npm/';
+export const JSDELIVR_GH = 'https://cdn.jsdelivr.net/gh/magpie-community/plugins@main/packages/';
 
 /** 包名白名单：只允许社区 scope，且字符集不能拼出路径片段 */
-const PACKAGE_RE = /^@magpie-community\/[a-z0-9][a-z0-9._-]{0,80}$/;
+export const PACKAGE_RE = /^@magpie-community\/[a-z0-9][a-z0-9._-]{0,80}$/;
 /** npm 版本号：来自外部响应，拼进 URL 前必须重新校验 */
-const VERSION_RE = /^[0-9][A-Za-z0-9.+-]{0,40}$/;
+export const VERSION_RE = /^[0-9][A-Za-z0-9.+-]{0,40}$/;
 const PROVIDER_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ID_RE = /^[a-z0-9][a-z0-9._-]*$/;
 const FETCH_TIMEOUT_MS = 8000;

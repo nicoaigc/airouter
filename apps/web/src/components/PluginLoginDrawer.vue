@@ -24,6 +24,7 @@ import {
   type PluginAuthState, type PluginAuthMethod, type LoginSessionView,
 } from '../api/client';
 import AppButton from '../components/AppButton.vue';
+import AppSelect from '../components/AppSelect.vue';
 import { toast } from '../state/ui';
 
 const props = defineProps<{
@@ -104,6 +105,21 @@ const methods = computed<PluginAuthMethod[]>(
 
 const currentMethod = computed<PluginAuthMethod | null>(() => methods.value[methodIndex.value] ?? null);
 
+/**
+ * 下拉选项。两者的 value 都是 string（非原生下拉的天然类型），
+ * 所以 methodIndex 那处显式做了 Number() 转换 —— 类型不欺骗。
+ */
+const providerOptions = computed(() =>
+  (state.value?.methods ?? []).map((m) => ({
+    value: m.provider,
+    label: m.methods.length === 0 ? `${m.provider}（无可用登录方式）` : m.provider,
+  })),
+);
+
+const methodOptions = computed(() =>
+  methods.value.map((m) => ({ value: String(m.index), label: m.label })),
+);
+
 /** 切换 provider 时清空输入：不同 provider 的字段完全不同（手机号 vs 下拉选账号） */
 watch(provider, () => {
   methodIndex.value = 0;
@@ -126,8 +142,12 @@ function credentialOf(p: string) {
 
 const loggedIn = computed(() => {
   const c = credentialOf(provider.value);
+  if (!c?.hasAccess) return false;
   /* `expired === null` 表示没有过期信息 —— 有 token 就当可用，不擅自判死 */
-  return Boolean(c?.hasAccess) && c?.expired !== true;
+  if (c.expired !== true) return true;
+  /* 过期但插件真能续期（有 refresh token 且实现了 refresh 钩子）：仍算已登录。
+     只凭 refresh token 不够 —— 没有钩子时投递只会得到 refresh_failed */
+  return c.canAutoRefresh === true;
 });
 
 const canStart = computed(() => {
@@ -321,16 +341,13 @@ const stateText = computed(() => {
             <!-- provider 选择：一个插件包可能有国内/国际两套登录 -->
             <div v-if="state.methods.length > 1" class="field">
               <label class="field__label" for="plugin-provider">登录通道</label>
-              <select
+              <AppSelect
                 id="plugin-provider"
                 v-model="provider"
-                class="input"
                 :disabled="boundProviderValid"
-              >
-                <option v-for="m in state.methods" :key="m.provider" :value="m.provider">
-                  {{ m.provider }}{{ m.methods.length === 0 ? '（无可用登录方式）' : '' }}
-                </option>
-              </select>
+                aria-label="选择登录通道"
+                :options="providerOptions"
+              />
               <!-- 账号已绑定通道时锁定：换通道会让凭据与账户行指向不同的 provider -->
               <p v-if="boundProviderValid" class="card__hint">
                 该账号绑定了 {{ initialProvider }} 通道，不能在这里切换；如需其它通道请新增账号。
@@ -354,7 +371,14 @@ const stateText = computed(() => {
               <span v-if="credentialOf(provider)?.accountId" class="mono muted">
                 {{ credentialOf(provider)?.accountId }}
               </span>
-              <span v-if="credentialOf(provider)?.expired" class="mono bad">已过期</span>
+              <span
+                v-if="credentialOf(provider)?.expired && !credentialOf(provider)?.canAutoRefresh"
+                class="mono bad"
+              >已过期 · 需重新登录</span>
+              <span
+                v-else-if="credentialOf(provider)?.expired"
+                class="mono muted"
+              >自动续期 · 后台进行中</span>
               <AppButton
                 v-if="loggedIn"
                 variant="danger"
@@ -371,9 +395,13 @@ const stateText = computed(() => {
             <template v-if="methods.length > 0">
               <div v-if="methods.length > 1" class="field">
                 <label class="field__label" for="plugin-method">登录方式</label>
-                <select id="plugin-method" v-model.number="methodIndex" class="input">
-                  <option v-for="m in methods" :key="m.index" :value="m.index">{{ m.label }}</option>
-                </select>
+                <AppSelect
+                  id="plugin-method"
+                  :model-value="String(methodIndex)"
+                  aria-label="选择登录方式"
+                  :options="methodOptions"
+                  @update:model-value="methodIndex = Number($event)"
+                />
               </div>
               <p v-else class="method">{{ methods[0]?.label }}</p>
 
@@ -386,17 +414,14 @@ const stateText = computed(() => {
                 <label class="field__label" :for="`prompt-${p.key}`">
                   {{ p.message ?? p.key }}
                 </label>
-                <select
+                <AppSelect
                   v-if="p.type === 'select'"
                   :id="`prompt-${p.key}`"
                   v-model="inputs[p.key ?? '']"
-                  class="input"
-                >
-                  <option value="" disabled>请选择</option>
-                  <option v-for="o in p.options ?? []" :key="o.value" :value="o.value">
-                    {{ o.label }}
-                  </option>
-                </select>
+                  placeholder="请选择"
+                  :aria-label="p.message ?? p.key"
+                  :options="(p.options ?? []).map((o) => ({ value: o.value, label: o.label }))"
+                />
                 <input
                   v-else
                   :id="`prompt-${p.key}`"
@@ -503,12 +528,6 @@ const stateText = computed(() => {
 
 .field { display: flex; flex-direction: column; gap: var(--s-3); margin-bottom: var(--s-5); }
 .field__label { font-size: var(--t-sm); color: var(--fg-3); }
-.input {
-  height: 34px; padding: 0 var(--s-4);
-  background: var(--elevated); border: 1px solid var(--border-light); border-radius: var(--r-md);
-  color: var(--fg); font-family: inherit; font-size: var(--t-sm);
-}
-.input:focus-visible { outline: 2px solid var(--neon); outline-offset: 1px; }
 
 .method { font-size: var(--t-sm); color: var(--fg-2); margin-bottom: var(--s-5); }
 

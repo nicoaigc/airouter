@@ -31,6 +31,30 @@ import {
  */
 export { isPluginLocalFailure, PLUGIN_LOCAL_FAILURE_KINDS } from '@airouter/plugins';
 import { pluginSlotContext } from './plugin-slot-context';
+
+/**
+ * 插件账户**非流式**投递的超时（D-62）。
+ *
+ * ── 为什么要单独一档，而不是沿用 deliver 的 30s ──
+ * 普通供应商的一次请求 = 一次 HTTP 往返，30s 足够。而运行时插件的 fetch
+ * 是一个**协议适配器**：它收到一次 `/chat/completions`，内部可能要串行跑
+ * 好几步真实请求。catpaw 就是 round → event → turn(SSE) 三步，实测一次
+ * 正常回答 14–21s，跟着上游负载浮动；30s 的宿主信号一收紧，turn 还没吐
+ * 首帧就被切断，插件把本地 AbortError 包成 502（见 catpaw failResponse），
+ * 宿主再当上游 5xx 记熔断 —— 一次正常的慢回答被放大成"这个 Key 坏了一小时"。
+ *
+ * 取 300s：与流式路径的首块超时（`stream.ts` 的
+ * `DEFAULT_FIRST_CHUNK_TIMEOUT_MS`）同一口径。否则同一插件
+ * `stream:true` 能过、`stream:false` 必挂，排查时会怀疑是协议问题而不是超时。
+ *
+ * 只作用于**插件账户**：普通供应商继续用 30s，避免一个真挂掉的上游要等
+ * 5 分钟才被判失败。另外 deliver 的 `retryBudgetMs`（45s）保持不变 ——
+ * 多步协议重试会重新走一遍 round/event/turn、另起一个 conversation，
+ * 没有意义；预算挡住第二次尝试正是我们想要的。
+ */
+export const PLUGIN_DELIVERY_TIMEOUT_MS = 300_000;
+
+import { bindResponsesChannel } from './plugin-responses-bridge';
 import {
   DEFAULT_PLUGIN_SLOT,
   getPluginCredential,
@@ -82,6 +106,15 @@ export function credentialStoreOf(
 export interface PluginBridgeDeps {
   db: Database;
   registry: RuntimePluginRegistry;
+  /**
+   * 这些插件的数据面说 OpenAI **Responses**（D-58），投递时要桥接。
+   *
+   * 由配置显式给出（`RESPONSES_PLUGINS`），不自动探测：说 Responses 的通道
+   * 其 baseURL 未必带 `responses` 字样（AStudio 就是 `/model-gateway/v1`），
+   * 按形状猜必然误判，而误判会把一条正常 chat 通道改坏。
+   * 省略 = 一个都不桥接，行为与改动前完全一致。
+   */
+  responsesChannels?: ReadonlySet<string>;
 }
 
 export interface PluginTarget {
@@ -149,13 +182,36 @@ export async function resolvePluginTarget(
   /**
    * `preparePluginDispatch` 已经解决了"取凭据 / 续期 / loader"三件事，
    * 这里只把它的 fetch 交出去。上游函数（deliver / openStream）由调用方选。
+   *
+   * D-57：loader 同时给出了 `baseUrl`，那是插件真正的数据面地址。
+   * 账户表里的 `openai_base_url` 只是安装器从 `allowedOutboundHosts[0]`
+   * 推出来的占位值（见 catalog/plugin-models.ts 头注释），过去四条投递
+   * 路径全都拿它拼 URL —— AutoClaw 之类"忽略 URL 自己拼"的插件侥幸没事，
+   * CodeArts 这种会校验并签名 URL 的插件则直接 400。
+   * 所以在这里把请求地址改写到 loader 声明的地址，一次覆盖四条路径。
    */
+  /**
+   * ── 顺序有意义：先改 URL，再上 Responses 桥（D-58）──
+   *
+   * `bindPluginBaseUrl` 负责把请求落到 loader 声明的真实 host + 前缀
+   * （D-57）；Responses 桥接再在这个**已经正确**的地址上把末段
+   * `/chat/completions` 换成 `/responses`。反过来先换路径的话，
+   * 后续 URL 改写会把末段重新拼回 `/chat/completions`，桥接等于没做。
+   */
+  const withBase = bindPluginBaseUrl({
+    loaderBaseUrl: prepared.baseUrl,
+    allowedHosts: found.entry.manifest?.permissions?.allowedOutboundHosts ?? [],
+    fetch: prepared.fetch,
+  });
+
   return {
     ok: true,
     pluginId: found.entry.id,
     provider,
     slot,
-    fetch: prepared.fetch,
+    fetch: deps.responsesChannels?.has(found.entry.id)
+      ? bindResponsesChannel(withBase)
+      : withBase,
   };
 }
 
@@ -187,4 +243,83 @@ export async function pluginFetchFor(
   if (r.ok === 'passthrough') return { ok: true, fetch: null };
   if (r.ok === false) return { ok: false, kind: r.kind, reason: r.message };
   return { ok: true, fetch: r.fetch };
+}
+
+/**
+ * 把网关拼好的请求地址改写成插件 loader 声明的真实地址（D-57）。
+ *
+ * ── 为什么必须连 path 一起改 ──
+ * `deliver` 固定按 `/v1/chat/completions` 拼路径，账户表的占位 baseUrl
+ * 通常没有路径。而插件 loader 给的 baseURL 可能自带前缀：
+ *
+ *   CodeArts  https://snap-access.cn-north-4.myhuaweicloud.com/api/v2
+ *   豆包      https://doubao-work.invalid/v1
+ *   AutoClaw  https://autoglm-api.autoglm.ai
+ *
+ * 期望落点分别是 `/api/v2/chat/completions`、`/v1/chat/completions`、
+ * `/v1/chat/completions`。只换 host 会得到 `/api/v2/v1/chat/completions`，
+ * 上游照样 404；只换路径却留着占位 host，则被插件的签名白名单拒绝。
+ *
+ * 规则：baseURL 带路径前缀时，去掉业务路径里网关自己加的 `/v1`，
+ * 再把前缀接上。前缀恰好是 `/v1` 时结果与原路径相同，等价于不改写路径。
+ *
+ * 解析失败一律原样返回 —— 一个格式不合法的 loader baseURL 不该让请求
+ * 变成必失败，退回旧行为至少不会让本来能用的插件突然全挂。
+ */
+export function rewritePluginUrl(loaderBaseUrl: string, original: string): string {
+  let target: URL;
+  let url: URL;
+  try {
+    target = new URL(loaderBaseUrl);
+    url = new URL(original);
+  } catch {
+    return original;
+  }
+  const prefix = target.pathname.replace(/\/+$/, '');
+  const originalPath = url.pathname;
+  const rest = originalPath.startsWith('/v1/')
+    ? originalPath.slice(3)
+    : originalPath === '/v1'
+      ? ''
+      : originalPath;
+  url.protocol = target.protocol;
+  url.host = target.host;
+  url.pathname = prefix && prefix !== '/' ? prefix + rest : originalPath;
+  return url.toString();
+}
+
+/**
+ * 给插件 fetch 套一层 URL 改写。
+ *
+ * 只处理 string / URL 形态的第一个参数：四条数据面路径都用
+ * `fetch(urlString, init)` 调用；万一将来有人传 `Request`，原样透传，
+ * 不去动 Request 的 body 流（重建 Request 会引入 duplex 问题）。
+ *
+ * loader 声明的 host 必须仍在清单白名单内才改写。否则保持旧行为并留一条
+ * warn：改写本身不能变成"插件可以把请求引到未声明域名"的新口子，
+ * 而直接判失败又会让原本能用的插件突然全挂。
+ */
+export function bindPluginBaseUrl(opts: {
+  loaderBaseUrl: string | undefined;
+  allowedHosts: string[];
+  fetch: RuntimeFetch;
+}): RuntimeFetch {
+  const { loaderBaseUrl, allowedHosts, fetch } = opts;
+  if (!loaderBaseUrl) return fetch;
+  let host: string;
+  try {
+    host = new URL(loaderBaseUrl).hostname;
+  } catch {
+    return fetch;
+  }
+  if (allowedHosts.length > 0 && !allowedHosts.includes(host)) {
+    console.warn('[plugin-bridge] loader baseURL host is not in allowedOutboundHosts; keep the account baseUrl', {
+      host,
+    });
+    return fetch;
+  }
+  return (input, init) => {
+    if (typeof input !== 'string' && !(input instanceof URL)) return fetch(input, init);
+    return fetch(rewritePluginUrl(loaderBaseUrl, input.toString()), init);
+  };
 }

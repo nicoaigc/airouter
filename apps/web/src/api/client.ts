@@ -122,22 +122,6 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
 
 /* ── 与后端契约对齐的类型（手写，不引 zod 到前端以免包体变大） ── */
 
-export interface AccountRow {
-  accountPk: string;
-  name: string;
-  providerType: string;
-  openaiBaseUrl: string | null;
-  anthropicBaseUrl: string | null;
-  anthropicAuthStyle: string | null;
-  anthropicStreamProtocol: string | null;
-  /** 运行时插件 provider id（D-31）；非插件账户为 null */
-  pluginProvider: string | null;
-  /** 该账户用的插件凭据槽位（D-37）；null 等价 default */
-  pluginSlot: string | null;
-  status: string;
-  keyCount: number;
-}
-
 export interface AccountKeyView {
   keyPk: string;
   accountPk: string;
@@ -169,9 +153,15 @@ export interface ClientKeyView {
   name: string;
   status: string;
   scopes: string[];
+  /**
+   * 明文（D-61）。`null` = 迁移前创建的旧 Key，明文从未落库，取不回来。
+   * 前端要据此显示"旧 Key 不可查看"，**不要**当成空字符串处理。
+   */
+  secretPlain: string | null;
 }
 
 export interface ClientKeyCreated extends ClientKeyView {
+  /** 兼容旧字段；与 secretPlain 同值 */
   secret: string;
 }
 
@@ -181,6 +171,10 @@ export interface ClientKeyCreated extends ClientKeyView {
  */
 import type { LogsPage, StatsResponse } from './log-types';
 export type { RequestLogRow, LogsPage, StatsResponse } from './log-types';
+import type { CircuitsResponse, CircuitResetResponse } from './circuit-types';
+export type { AccountCircuitPolicy, CircuitRow, CircuitsResponse, CircuitResetResponse } from './circuit-types';
+import type { AccountRow } from './account-types';
+export type { AccountRow } from './account-types';
 
 export interface SuccessTimelinePoint {
   minute: string;
@@ -407,6 +401,12 @@ export type {
   PluginAccountActionResult,
 } from './plugin-auth-types';
 
+/** 插件更新检查类型外置（D-62）：同样为了 800 行门禁 */
+import type { PluginUpdateCheck } from './update-types';
+export type {
+  PluginUpdateInfo, PluginUpdateCheck, UpdateVerdict, UpdateFileDiff,
+} from './update-types';
+
 /** 模型目录类型外置：本文件贴着 800 行门禁（D-49，为路由页的模型下拉腾位置） */
 import type {
   CatalogRowView, BindableModelView, CatalogRefreshResponse, SyncRunView,
@@ -415,6 +415,10 @@ export type {
   CatalogRowView, BindableModelView, CatalogRefreshItem,
   CatalogRefreshResponse, SyncRunView,
 } from './catalog-types';
+
+/** 卸载结果类型外置（D-68）：账户处置增加分叉后字段翻倍，同样为了 800 行门禁 */
+import type { PluginUninstallResult } from './uninstall-types';
+export type { PluginUninstallResult } from './uninstall-types';
 
 /** 预检结果（REQ-07：这些事实必须让人看过才能提交） */
 export interface PluginInstallPreview {
@@ -477,19 +481,6 @@ export interface PluginInstallResult {
   message: string;
 }
 
-export interface PluginUninstallResult {
-  id: string;
-  removed: boolean;
-  accountDisabled: boolean;
-  credentialsCleared: number;
-  /** REQ-13：绑定行数（前后必须不变） */
-  bindingsKept: number;
-  bindingsUnchanged: boolean;
-  codeStillLoaded: boolean;
-  requiresRestart: true;
-  sessionsDiscarded: number;
-  message: string;
-}
 
 
 export interface PluginDisableResult {
@@ -588,8 +579,17 @@ export const api = {
     request<ApplyResponse>('/config/import/apply', { method: 'POST', body: bundle }),
 
   /* 操作留痕 / 保留期 */
-  operationTraces: (limit = 50) =>
-    request<{ data: OperationTrace[] }>('/operation-traces', { query: { limit } }),
+  /**
+   * 操作留痕（D-67 起支持分页）。
+   *
+   * `meta.total` 是**全量条数**而不是本页条数：少了它前端只能靠
+   * "本页是否满"猜有没有下一页，而最后一页恰好满时会多出一个空页。
+   */
+  operationTraces: (limit = 10, offset = 0) =>
+    request<{
+      data: OperationTrace[];
+      meta?: { total: number; limit: number; offset: number; hasMore: boolean };
+    }>('/operation-traces', { query: { limit, offset } }),
   retention: () => request<RetentionStatus>('/retention'),
   cleanupRetention: (days?: number) =>
     request<RetentionCleanup>('/retention/cleanup', {
@@ -698,6 +698,11 @@ export const api = {
   rateLimit: () => request<RateLimitState>('/rate-limit'),
   reloadRateLimit: () => request<{ reloaded: number }>('/rate-limit/reload', { method: 'POST' }),
 
+  /* 熔断：只列异常态。reset body 省略=全部，keyPk(/model)=单个 */
+  circuits: () => request<CircuitsResponse>('/circuits'),
+  resetCircuits: (body?: { keyPk?: string; model?: string }) =>
+    request<CircuitResetResponse>('/circuits/reset', { method: 'POST', body: body ?? {} }),
+
   /**
    * 插件安装 / 卸载（REQ-01 ~ REQ-22）。
    *
@@ -741,11 +746,40 @@ export const api = {
     /** 人工纠正的 provider（逗号分隔也行，服务端会归一化） */
     providers?: string[];
     version?: string;
+    /**
+     * 安装来源（D-62）。只在市场来源时回传；服务端写进清单的 `origin`，
+     * 日后更新检查据此定位上游。手装的文件不回传。
+     */
+    package?: string;
+    channel?: 'npm' | 'github';
+    npmVersion?: string;
     /** 覆盖已存在插件必须显式带上（等于确认撤销此前的执行授权） */
     overwrite?: boolean;
   }) => request<PluginInstallResult>('/plugins/install', { method: 'POST', body }),
 
+  /**
+   * 检查更新（D-62）。**只读**：不上报、不写盘、不改授权。
+   *
+   * POST 而不是 GET —— 它是一次主动探测（会真打上游），
+   * 不该被当成可缓存的幂等资源。
+   */
+  pluginCheckUpdates: (ids?: string[]) =>
+    request<PluginUpdateCheck>('/plugins/updates/check', {
+      method: 'POST',
+      body: { ...(ids && ids.length > 0 ? { ids } : {}), refresh: true },
+    }),
+
   /** DELETE 走既有 request，它已带 `application/json`，满足本机边界 */
-  pluginUninstall: (id: string) =>
-    request<PluginUninstallResult>(`/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /**
+   * 卸载插件（D-68）。
+   *
+   * `removeAccounts` 默认 true —— 传 false 才保留账户（连带保留别名绑定）。
+   * 显式传 `{ removeAccounts }` 而不是省略 body：本机边界要求写操作带
+   * `application/json`，有 body 更直白，也让 curl 调试时看到的就是实际语义。
+   */
+  pluginUninstall: (id: string, removeAccounts = true) =>
+    request<PluginUninstallResult>(`/plugins/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: { removeAccounts },
+    }),
 };

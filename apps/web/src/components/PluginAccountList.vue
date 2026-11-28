@@ -19,6 +19,7 @@ import {
   type PluginAccountView, type PluginSummary, type PluginAccountActionResult,
 } from '../api/client';
 import AppButton from './AppButton.vue';
+import AppSelect from './AppSelect.vue';
 import PluginLoginDrawer from './PluginLoginDrawer.vue';
 import { toast, confirm } from '../state/ui';
 
@@ -56,6 +57,9 @@ const usageByPk = ref<Record<string, PluginAccountActionResult>>({});
 const actingPk = ref<string | null>(null);
 
 const providers = computed(() => props.plugin.providers ?? []);
+
+/** 通道下拉选项：非原生下拉要 value/label 结构，通道名两者相同 */
+const providerOptions = computed(() => providers.value.map((p) => ({ value: p, label: p })));
 
 function errText(e: unknown): string {
   return e instanceof ApiError ? e.display : String(e);
@@ -408,7 +412,9 @@ async function remove(a: PluginAccountView): Promise<void> {
 
 function stateText(a: PluginAccountView): string {
   if (a.status !== 'active') return '已停用';
-  if (a.expired === true) return '凭据已过期';
+  /* 过期但能真续期（有 refresh token 且插件有 refresh 钩子）= 后台会静默续期，按可用算。
+     续不了（如无 refresh 的 IDE 登录、插件没实现 refresh）才是真的要重新登录 */
+  if (a.expired === true && a.canAutoRefresh !== true) return '凭据已过期';
   return a.loggedIn ? '已登录' : '待登录';
 }
 
@@ -499,7 +505,8 @@ function closeLogin(): void {
           <p class="acct__meta mono">
             {{ a.provider ?? '—' }} · {{ a.slot }}
             <template v-if="a.accountId"> · {{ a.accountId }}</template>
-            <template v-if="a.expired === true"> · 已过期</template>
+            <template v-if="a.expired === true && a.canAutoRefresh !== true"> · 已过期 · 需重登</template>
+            <template v-else-if="a.expired === true"> · 自动续期（后台进行中）</template>
           </p>
           <div class="acct__ops">
             <!--
@@ -522,8 +529,14 @@ function closeLogin(): void {
               :loading="actingPk === a.accountPk && !usageByPk[a.accountPk]"
               @click="loadUsage(a)"
             >查额度</AppButton>
+            <!--
+              签到按钮只在 provider 真有 checkin 钩子时出现。
+              能力由后端按 provider 判定（canCheckin），与自动签到同源 ——
+              前端不自己猜插件名，也不靠"支持签到"的插件级标签一刀切。
+              没有钩子的账号点了只会得到失败提示，留着按钮反而像网关故障。
+            -->
             <AppButton
-              v-if="a.loggedIn"
+              v-if="a.loggedIn && a.canCheckin"
               variant="subtle"
               :disabled="busy || actingPk === a.accountPk"
               @click="doCheckin(a)"
@@ -590,14 +603,13 @@ function closeLogin(): void {
             -->
             <div class="field">
               <label class="field__label" for="acct-provider">登录通道</label>
-              <select
+              <AppSelect
                 v-if="providers.length > 1"
                 id="acct-provider"
                 v-model="newProvider"
-                class="input"
-              >
-                <option v-for="p in providers" :key="p" :value="p">{{ p }}</option>
-              </select>
+                aria-label="选择登录通道"
+                :options="providerOptions"
+              />
               <p v-else class="mono fixed-provider">
                 {{ providers[0] ?? '（插件未声明通道）' }}
               </p>
@@ -734,9 +746,4 @@ function closeLogin(): void {
   padding: var(--s-3); background: var(--bg); border: 1px solid var(--border);
   border-radius: var(--r-md); color: var(--fg-2);
 }
-.input {
-  background: var(--bg); color: var(--fg); border: 1px solid var(--border);
-  border-radius: var(--r-md); padding: var(--s-3); font-size: var(--t-sm);
-}
-.input:focus-visible { outline: 2px solid var(--neon); outline-offset: 1px; }
 </style>

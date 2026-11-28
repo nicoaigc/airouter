@@ -1,0 +1,46 @@
+{
+  "id": "trae",
+  "version": "0.2.59",
+  "description": "本地安装的运行时插件（trae）",
+  "protocols": [
+    "openai_chat",
+    "anthropic_messages"
+  ],
+  "origin": {
+    "package": "@magpie-community/opencode-trae-auth",
+    "channel": "npm",
+    "npmVersion": "0.2.59",
+    "installedAt": "2026-11-28T05:57:17.002Z"
+  },
+  "permissions": {
+    "readablePaths": [],
+    "allowedOutboundHosts": [
+      "api-sg-central.trae.ai",
+      "api-us-east.trae.ai",
+      "api.trae.cn",
+      "api5-normal.mchost.guru",
+      "console.enterprise.trae.ai",
+      "console.enterprise.trae.cn",
+      "coresg-normal.trae.ai",
+      "coreva-normal.trae.ai",
+      "growsg-normal.trae.ai",
+      "trae-api-cn.mchost.guru",
+      "www.trae.ai",
+      "www.trae.cn"
+    ],
+    "mayDecryptSecrets": false,
+    "mayReadSystemCredentials": false
+  },
+  "runtime": {
+    "kind": "esm",
+    "entry": "index.mjs",
+    "sha256": "d304bcab40cc972eaa82b77fc0ece7af63f42e907dd4f21fe91a40f98b72032f",
+    "providers": [
+      "trae-cn",
+      "trae-global"
+    ],
+    "loginHints": [],
+    "files": []
+  },
+  "originalFilename": "trae.mjs"
+}

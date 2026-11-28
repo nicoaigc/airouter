@@ -181,16 +181,20 @@ pnpm plugin:install --verify my-plugin
 
 ## 声明式插件的启用步骤
 
+> 仓库当前**不内置**声明式插件（`cursor-sub` / `copilot-sub` 已移除）。
+> 声明式插件只需要一个 `plugins/<id>/manifest.json`，想用时自己放进去即可 ——
+> 下面是通用步骤，把 `my-plugin` 换成你的目录名。
+
 ```bash
-# 1. 查看已加载的插件与它声明的权限
+# 1. 查看已加载的插件与它声明的权限（放进目录后重启一次即可被发现）
 curl --noproxy '*' -H 'X-Airouter-Local: 1' http://127.0.0.1:39000/api/v1/admin/plugins
 
-# 2. 启用（必须逐项确认声明路径）
+# 2. 启用（必须逐项覆盖清单声明的 readablePaths，缺一条就 400）
 curl --noproxy '*' -X POST -H 'X-Airouter-Local: 1' -H 'Content-Type: application/json' \
-  -d '{"acknowledgedPaths":["~/.cursor/token.json","~/.cursor/auth.json"]}' \
-  http://127.0.0.1:39000/api/v1/admin/plugins/cursor-sub/enable
+  -d '{"acknowledgedPaths":["~/.my-tool/token.json"]}' \
+  http://127.0.0.1:39000/api/v1/admin/plugins/my-plugin/enable
 
-# 3. 插件会创建一个 providerType=plugin:cursor-sub 的账户
+# 3. 插件会创建一个 providerType=plugin:my-plugin 的账户
 #    但它**不会自动建别名绑定** —— 绑定是你的路由决策，插件只提供模型
 ```
 

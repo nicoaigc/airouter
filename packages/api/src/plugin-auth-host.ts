@@ -15,6 +15,7 @@
 import type { RuntimePluginRegistry } from '@airouter/plugins';
 import {
   DEFAULT_PLUGIN_SLOT,
+  getPluginCredential,
   setPluginCredential,
   type Database,
 } from '@airouter/storage';
@@ -45,15 +46,51 @@ export function createPluginAuthHost(opts: PluginAuthHostOptions): PluginAuthHos
           return;
         }
         const a = auth as Record<string, unknown>;
+        const slot = pluginSlotContext.getStore() ?? DEFAULT_PLUGIN_SLOT;
+        /**
+         * 与 `persistLoginAuth` 保持同一判据（D-58）：api 系插件用 `key`，
+         * oauth 系用 `access`。续期只走这里一条路，若不认 `key`，
+         * 一次续期就会把可用 token 覆盖成空串 —— 比登录失败更难查，
+         * 因为它在"本来能用"之后才发生。
+         */
+        const { metadata, ...rest } = a;
+        const extra: Record<string, unknown> = { ...rest };
+        delete extra.access;
+        delete extra.key;
+        delete extra.refresh;
+        delete extra.expires;
+        delete extra.accountId;
+        delete extra.type;
+        /**
+         * 鉴权类型不在这里重算：它由**登录时**回来的是 `key` 还是 `access`
+         * 决定，续期回来的形状通常两三种字段混在一起，现场判断只会飘。
+         * 已有的 `authType` 由下面那次 meta 合并原样保留。
+         */
+        if (metadata !== undefined && metadata !== null) extra.metadata = metadata;
+
+        /**
+         * ── meta 必须与旧值合并，不能整体覆盖 ──
+         *
+         * 插件续期通常只回 `{ access, refresh, expires }`，此时 `extra` 是空的。
+         * 若拿它直接落库，登录时存下的 `type`（api 系插件的 loader 靠它做守卫）
+         * 与 `metadata`（账号面 Cookie 会话，额度/签到靠它）都会被抹掉 ——
+         * 症状是"续期成功之后反而变成未登录"，而 token 明明是新的。
+         *
+         * 合并在**读-改-写**里做：这个回调本来就只处理单账号续期，
+         * 且 `setPluginCredential` 的 refresh 覆盖规则已在 SQL 层防了并发，
+         * 这里再加一层 CAS 收益不抵复杂度。
+         */
+        const prev = await getPluginCredential(opts.db, found.entry.id, provider, slot);
+        const mergedMeta = { ...(prev?.meta ?? {}), ...extra };
         await setPluginCredential(opts.db, {
           pluginId: found.entry.id,
           provider,
-          slot: pluginSlotContext.getStore() ?? DEFAULT_PLUGIN_SLOT,
-          accessToken: String(a.access ?? ''),
+          slot,
+          accessToken: String(a.access ?? a.key ?? ''),
           refreshToken: (a.refresh as string | undefined) ?? null,
           expiresAt: typeof a.expires === 'number' ? a.expires : null,
           accountId: (a.accountId as string | undefined) ?? null,
-          meta: null,
+          meta: Object.keys(mergedMeta).length > 0 ? mergedMeta : null,
         });
       },
     },

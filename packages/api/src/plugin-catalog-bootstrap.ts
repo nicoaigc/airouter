@@ -14,11 +14,11 @@
  * 查目录是空的，一度以为是同步坏了，其实只是没刷新过。
  *
  * ── 为什么放在启用路径上是安全的 ──
- * 插件账户走 `modelsFromPlugin()`，读的是插件 `config()` 里那份**静态**
- * 清单，不发任何外部请求。这正是 D-45 选它而不选 `provider.models()`
- * 的理由：后者要拿 access token 去问上游私有端点（catpaw 的
- * `liveListFor`、minimax 的 `/mavis/api/v1/models`），等于在启用路径上
- * 引入一次带凭据的外呼。
+ * 插件账户走 `modelsFromPlugin()`：先取 `config()` 的静态清单，再交给
+ * 插件的 `models()` 用账户凭据增强为实时列表（D-69）。刚启用时通常还没
+ * 登录，`authFor` 返回 null，整条路径零外呼、与 D-45 行为一致；已登录的
+ * 账户才会问一次上游，而插件各自处理不了 token 时都会回退静态表。
+ * 目录建立失败不影响启用本身（见下）。
  *
  * ── 失败不能影响启用结果 ──
  * 启用是**一次授权动作**，目录只是附带产物。目录建失败（插件没注册
@@ -31,10 +31,12 @@
  * 是一个独立账户、各自一份目录。只刷第一个会让后建的通道永远是空目录 ——
  * 表现为"国际版能用、国内版没有模型"，而两个账户都启用得好好的。
  */
-import { getAccount, type Database } from '@airouter/storage';
+import { DEFAULT_PLUGIN_SLOT, getAccount, type Database } from '@airouter/storage';
 import { listSuppliers } from '@airouter/admin';
 import { modelsFromPlugin, refreshAccountCatalog } from '@airouter/catalog';
 import type { RuntimePluginRegistry } from '@airouter/plugins';
+import { modelAuthFor } from './plugin-model-auth';
+import { pluginSlotContext } from './plugin-slot-context';
 
 export interface CatalogBootstrapInput {
   db: Database;
@@ -74,10 +76,19 @@ export async function bootstrapPluginCatalog(
   }
 
   const plugin = runtimeRegistry?.get(pluginId)?.plugin ?? null;
-  const modelIds = await modelsFromPlugin(
-    { instanceFor: (p) => plugin?.perProvider.get(p) ?? null },
+  /**
+   * 报告用的第一份清单也走同一条实时路径，避免与下面逐账户刷出的目录不一致。
+   * 这里没有账号上下文，读写都明确落在 default；真正的账号在下面逐账户处理。
+   * 不包上下文的话，插件一旦自行续期回写，槽位由宿主隐式猜成 default，
+   * 与这里的读取口径虽然碰巧一致，却埋下了"另一个入口读 A 写 default"的串号。
+   */
+  const modelIds = await pluginSlotContext.run(DEFAULT_PLUGIN_SLOT, () => modelsFromPlugin(
+    {
+      instanceFor: (p) => plugin?.perProvider.get(p) ?? null,
+      authFor: modelAuthFor(db, pluginId, DEFAULT_PLUGIN_SLOT),
+    },
     providers[0] ?? '',
-  );
+  ));
 
   if (!codeLoaded || !plugin) return { modelIds, catalogReady: false };
 
@@ -93,10 +104,18 @@ export async function bootstrapPluginCatalog(
      * 拿 `providers[0]` 去刷所有账户，会把国内版的目录写成国际版的模型 ——
      * 选路按模型名投递，那个账户收到自己不认识的模型就 404。
      */
-    const ids = await modelsFromPlugin(
-      { instanceFor: (p) => plugin.perProvider.get(p) ?? null },
+    /**
+     * 读凭据和插件续期回写必须是同一个槽位：`models()` 内部可能自行续期，
+     * 而 `client.auth.set` 不带账号信息，只认这里的 AsyncLocalStorage 上下文。
+     */
+    const slot = acc.pluginSlot ?? DEFAULT_PLUGIN_SLOT;
+    const ids = await pluginSlotContext.run(slot, () => modelsFromPlugin(
+      {
+        instanceFor: (p) => plugin.perProvider.get(p) ?? null,
+        authFor: modelAuthFor(db, pluginId, slot),
+      },
       provider,
-    );
+    ));
     /** 空清单明确跳过：`refreshAccountCatalog` 会把它当失败，不动目录 */
     if (ids.length === 0) continue;
 

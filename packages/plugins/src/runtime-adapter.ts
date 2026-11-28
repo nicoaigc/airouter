@@ -79,6 +79,29 @@ export type PrepareResult =
   | { ok: false; reason: string };
 
 /**
+ * API-key 型插件的最小传输层（D-58）。
+ *
+ * 只做一件事：把 `Authorization: Bearer <key>` 放进请求头，然后交给真正的
+ * `fetch`。**不拼 URL、不设超时、不改 body** —— 这些都还在 `deliver` 手里，
+ * 所以出站 URL 校验与超时不会因为插件"只会给 key"而失效。
+ *
+ * 为什么要删掉调用方已有的鉴权头：`deliver` 会按账户配置先写一份
+ * `Authorization`（占位 token 或空串），插件声明的 key 必须**顶掉**它。
+ * 不删的话头里会有两份（`Headers` 允许同名追加用逗号拼接），
+ * 上游看到 `Bearer , Bearer <key>` 直接 401。
+ */
+function makeApiKeyFetch(apiKey: string) {
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const req = input instanceof Request ? input : null;
+    const headers = new Headers(init?.headers ?? req?.headers);
+    headers.delete('authorization');
+    headers.delete('x-api-key');
+    headers.set('Authorization', `Bearer ${apiKey}`);
+    return fetch(input, { ...(init ?? {}), headers });
+  };
+}
+
+/**
  * 准备一个运行时插件的投递器。
  *
  * 每次调用都会重新 `loader(getAuth)` —— 因为 access token 会轮换，
@@ -106,7 +129,11 @@ export async function prepareRuntimeDispatcher(
     return { ok: false, reason: 'plugin_auth_has_no_loader' };
   }
 
-  let loaded: { baseURL?: string; fetch?: (i: string | URL | Request, init?: RequestInit) => Promise<Response> };
+  let loaded: {
+    baseURL?: string;
+    apiKey?: string;
+    fetch?: (i: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  };
   try {
     loaded = await authApi.loader(deps.getAuth);
   } catch (err) {
@@ -116,11 +143,34 @@ export async function prepareRuntimeDispatcher(
   if (!loaded || typeof loaded !== 'object') {
     return { ok: false, reason: 'loader_returned_non_object' };
   }
-  if (typeof loaded.fetch !== 'function') {
+
+  /**
+   * ── 只有 `apiKey`、没有 `fetch` 的插件（D-58）──
+   *
+   * magpie 的 loader 契约允许两种返回：
+   *   · `{ baseURL, fetch }`  —— 插件自己发字节（改写头/体、多 host 重试）
+   *   · `{ baseURL, apiKey }` —— 纯 API-key 型，由 agent 内核直接带
+   *     `Authorization: Bearer <apiKey>` 去请求（astudio 就是这种）
+   *
+   * 宿主此前只认 `fetch`，缺了就报 `loader_returned_no_fetch`。
+   * 对 `apiKey` 型插件这等于"永远加载不出可用投递器"，无论登录多成功。
+   *
+   * 补一个**最小 fetch**：只负责把 key 放进 `Authorization`，
+   * 其余（URL 拼接、超时、状态码归一化、响应限长）仍由 `deliver` 做 ——
+   * 所以这里不是在绕过出站防护，只是把"带哪种鉴权头"这件事交还给插件声明。
+   * 协议层（chat/completions vs responses）不在这里翻译，见下方注释。
+   */
+  const pluginFetch =
+    typeof loaded.fetch === 'function'
+      ? loaded.fetch
+      : typeof loaded.apiKey === 'string' && loaded.apiKey.length > 0
+        ? makeApiKeyFetch(loaded.apiKey)
+        : null;
+
+  if (!pluginFetch) {
     return { ok: false, reason: 'loader_returned_no_fetch' };
   }
 
-  const pluginFetch = loaded.fetch;
   const doDeliver = deps.deliverImpl ?? deliver;
 
   return {
@@ -172,4 +222,42 @@ export async function refreshRuntimeAuth(
    * 而 AutoClaw 的续期**强依赖** refresh token 里的 device_id claim。
    */
   return { ...current, ...(next as RuntimeAuth) };
+}
+
+/**
+ * 把刷新失败的真实原因压成一句可落库的短摘要。
+ *
+ * ── 为什么必须有这个 ──
+ * 两个调用点过去都写 `.catch(() => undefined)`：插件抛出的错误被整个吞掉，
+ * 日志里只剩「expired ... log in again」。使用者照做重新登录后，若根因是
+ * 一次性 refresh token 已被作废（STS5.1806）或下游鉴权客户端用错，
+ * 重新登录能解决；若是网络/DNS 不通，重新登录毫无作用却查不出所以然。
+ * 错误必须留一句在 reason 里，它已经随 `failureCandidates` 落库。
+ *
+ * 只取 message 的第一行：上游错误体可能含换行与回显的请求片段。
+ * 调用方随后还会过 `redactText`，这里不重复做脱敏。
+ */
+export function refreshFailureDetail(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const first = raw.split('\n', 1)[0]?.trim() ?? '';
+  // 给 " (cause: ...)" 与时间戳前缀留位：整句要在 120 字符内放得下。
+  return first.slice(0, 45);
+}
+
+/**
+ * 凭据过期且续不回来的统一文案。带 cause 时缩短前缀，保证整句不超过
+ * 落库上限（`capFailureCandidates` 的 120 字符），否则真实原因会被截掉。
+ */
+export function expiredCredentialReason(
+  provider: string,
+  expires: number,
+  cause?: string,
+): string {
+  const at = new Date(expires).toISOString();
+  if (!cause) {
+    return `credential for "${provider}" expired at ${at} and could not be refreshed; log in again`;
+  }
+  // cause 放在末尾且必须完整；前缀让位到只剩"过期 + 去登录"的指令。
+  const head = `"${provider}" credential expired ${at}; log in again`;
+  return `${head} (cause: ${cause})`.slice(0, 120);
 }

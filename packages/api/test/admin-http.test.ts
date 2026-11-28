@@ -216,19 +216,31 @@ describe('C. 客户端 Key：明文只出现一次', () => {
     expect(res.json().secret).toMatch(/^sk-airouter-/);
   });
 
-  it('之后的 GET 列表不含 secret，也不含哈希', async () => {
-    await app.inject({
+  /**
+   * D-61：明文现在**会**出现在列表里（推翻了原先"只显示一次"的口径）。
+   *
+   * 但有一条边界不能跟着放开：**哈希仍然不出现在任何响应里**。
+   * 存明文是为了"能回看"，不是为了把存储实现细节也吐出去 ——
+   * 哈希一旦外泄，就成了"可以拿去别处比对"的额外情报，
+   * 而它对使用者没有任何用处。
+   */
+  it('之后的 GET 列表带明文，但仍不含哈希', async () => {
+    const created = await app.inject({
       method: 'POST',
       url: '/api/v1/admin/client-keys',
       headers: writeHeaders,
       payload: { name: 'claude-code' },
     });
+    const secret = created.json().secret as string;
     const list = await app.inject({ method: 'GET', url: '/api/v1/admin/client-keys' });
     expect(list.statusCode).toBe(200);
-    expect(list.body).not.toContain('sk-airouter-');
+    const row = list.json()[0];
+    expect(row.secretPlain).toBe(secret);
+    expect(row.name).toBe('claude-code');
+    expect(row.scopes).toEqual([]);
+    /* 哈希永不外泄 */
     expect(list.body).not.toContain('secretHash');
-    expect(list.json()[0].name).toBe('claude-code');
-    expect(list.json()[0].scopes).toEqual([]);
+    expect(list.body).not.toContain('secret_hash');
   });
 
   it('每个客户端 Key 的明文互不相同', async () => {
@@ -246,6 +258,7 @@ describe('C. 客户端 Key：明文只出现一次', () => {
     });
     expect(a.json().secret).not.toBe(b.json().secret);
   });
+
 });
 
 describe('D. 供应商类型', () => {

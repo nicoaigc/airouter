@@ -40,11 +40,15 @@ import {
 import { DEFAULT_PLUGIN_DIR } from '@airouter/plugins';
 import { registerPluginLoginRoutes } from './plugin-login-routes';
 import { registerPluginAccountRoutes } from './plugin-account-routes';
+import { registerCheckinRoutes } from './plugin-checkin-routes';
 import { registerPluginInstallRoutes } from './plugin-install-routes';
 import { registerPluginMarketplaceRoutes } from './plugin-marketplace-routes';
+import { registerPluginUninstallRoutes } from './plugin-uninstall-routes';
+import { registerPluginUpdateRoutes } from './plugin-update-routes';
 import { readValidatedManifest, runtimeRootOf } from './plugin-disk';
 import { firstDeclaredHost, runtimeEnvWith } from './plugin-route-utils';
 import { bootstrapPluginCatalog } from './plugin-catalog-bootstrap';
+import { startPluginAutoRefresh } from './plugin-auto-refresh';
 import { buildPluginListView, type PluginState } from './plugin-summary';
 import type { HotLoadResult, PluginHotLoader } from './plugin-hot-load';
 import { prepareEnableAccounts } from './plugin-enable-accounts';
@@ -593,11 +597,9 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
          * 「智能路由」添加候选拿不到模型、「模型目录」页一片空白 ——
          * 看到的是"装好了、启用了、但没有模型"，而真实待办只是"点一下刷新"。
          *
-         * 为什么读 `config()` 的静态清单而不是 `provider.models()`：
-         * 后者要拿 access token 去问上游私有端点（catpaw 是
-         * `liveListFor`），等于在启用路径上引入一次带凭据的外呼。
-         * 静态清单不联网，且与 D-45 的目录刷新用的是同一份事实源。
-         *
+         * D-69 之后这里与目录刷新走同一条路径：先取 `config()` 静态清单，
+         * 再交给插件的 `models()` 用账户凭据增强为实时列表。没有凭据时
+         * 自然回退静态表，所以"刚启用还没登录"照样能报出可用模型。
          * 取第一个 provider：启用时只建了一个账户，多 provider 的插件
          * 由用户之后按通道建账号，那个通道的目录刷新会各自走一遍。
          */
@@ -739,15 +741,23 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
     guard,
   });
 
+  /* 每日签到（D-65）。共用 runtimeRegistry：另建实例会"只签了部分号"。缺则不挂载 */
+  if (opts.runtimeRegistry) {
+    registerCheckinRoutes(app, {
+      database: db,
+      runtimeRegistry: opts.runtimeRegistry,
+      guard,
+    });
+  }
+  /** 后台按到期时间主动续期，不等请求触发；onClose 自动停表 */
+  if (opts.runtimeRegistry) startPluginAutoRefresh(app, db, opts.runtimeRegistry);
+
   /**
-   * 安装 / 卸载（REQ-01 ~ REQ-22）。挂在同一个文件里是因为它与启用/停用
-   * 共享同一份 `database` / `runtimeRegistry` / `guard` —— 拆到 app.ts 里
-   * 单独装配会让那三样东西被构造两次，而"两个实例"在内存态（注册表、
-   * 登录会话）上的差异会表现成"卸载了但列表还在"这类无解现象。
-   *
-   * 没传 `runtimeRegistry` 时不挂载：安装要写 `markUninstalled`、
-   * 列表要读 `present`，缺了它只能假装成功。允许它缺席就等着半年后
-   * 有人问"为什么卸载按钮没反应"。
+   * 安装 / 卸载（REQ-01 ~ REQ-22）。挂这里而不是 app.ts，是因为它与
+   * 启用/停用共享同一份 `database` / `runtimeRegistry` / `guard` ——
+   * 单独装配会构造出两个内存态实例，表现成"卸载了但列表还在"。
+   * 缺 `runtimeRegistry` 则不挂载：安装要写 `markUninstalled`、列表要
+   * 读 `present`，缺了只能假装成功。
    */
   if (opts.runtimeRegistry && opts.loginSessions) {
     registerPluginInstallRoutes(app, {
@@ -757,14 +767,30 @@ export function registerPluginRoutes(app: FastifyInstance, opts: PluginRoutesOpt
       loginSessions: opts.loginSessions,
       guard,
     });
+    /* 卸载（D-68 拆出）。共用同一个 runtimeRegistry：卸载要 markUninstalled */
+    registerPluginUninstallRoutes(app, {
+      database: db,
+      pluginDir,
+      runtimeRegistry: opts.runtimeRegistry,
+      loginSessions: opts.loginSessions,
+      guard,
+    });
     /**
-     * 在线市场（D-36）。挂在这里而不是 app.ts，是为了共用同一个 `pluginDir`
-     * 与 `guard` —— 目录里的「已安装」标记读的就是安装落盘的那个目录，
-     * 两处各解一次默认值会给出错误的 installed 状态。
+     * 在线市场（D-36）。挂这里是为了共用 `pluginDir` 与 `guard` ——
+     * 「已安装」标记读的就是安装落盘的那个目录，两处各解一次默认值
+     * 会给出错误的 installed 状态。
      */
     registerPluginMarketplaceRoutes(app, {
       pluginDir,
       guard,
+      enabled: process.env.AIROUTER_PLUGIN_MARKETPLACE !== 'off',
+      ...(opts.marketplaceFetchImpl ? { fetchImpl: opts.marketplaceFetchImpl } : {}),
+    });
+    /* 更新检查（D-62）。共用 pluginDir：另解一次默认值会对空目录报"全部最新" */
+    registerPluginUpdateRoutes(app, {
+      pluginDir,
+      guard,
+      database: db,
       enabled: process.env.AIROUTER_PLUGIN_MARKETPLACE !== 'off',
       ...(opts.marketplaceFetchImpl ? { fetchImpl: opts.marketplaceFetchImpl } : {}),
     });

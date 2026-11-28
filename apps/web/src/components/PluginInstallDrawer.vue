@@ -23,7 +23,7 @@
  * 域名变化比哈希变化更值得人看一眼 —— 哈希变了只是"代码换了"，
  * 域名变了意味着"这段代码会把你的 token 发到另一个地方"。
  */
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import {
   api, ApiError,
   type MarketplaceEntry, type MarketplaceFetchResult,
@@ -33,8 +33,21 @@ import {
 import AppButton from '../components/AppButton.vue';
 import PluginMarketplacePicker from '../components/PluginMarketplacePicker.vue';
 import { toast } from '../state/ui';
+import AppCheckbox from './AppCheckbox.vue';
+import AppFilePicker from './AppFilePicker.vue';
 
 const emit = defineEmits<{ close: []; installed: [result: PluginInstallResult] }>();
+
+/**
+ * 从「检查更新」直接带包名进来（D-62）。
+ *
+ * ── 为什么它只是"预填"，不是"一键升级" ──
+ * 带进来的只有包名，仍需走完整的 fetch → preview → 勾选 → commit：
+ * 升级时必须看清新的哈希、依赖变了哪些、出站域名有没有新增。
+ * 直接 commit 等于用一次点击同意一份没看过的代码，而升级恰恰是
+ * 最可能夹带变化的时刻（改了域名才最值得被看见）。
+ */
+const props = defineProps<{ initialPackage?: string }>();
 
 /** 上限与后端同源（REQ-03）。前端先拦是为了不让用户白等一次上传 */
 const MAX_BYTES = 1024 * 1024;
@@ -140,10 +153,13 @@ function readAsBase64(file: File): Promise<string> {
   });
 }
 
-async function onPick(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
+async function onPick(file: File): Promise<void> {
+  /* 清除动作传 undefined：只清文件名与错误，不动已选内容 */
+  if (!file) {
+    filename.value = '';
+    pickError.value = null;
+    return;
+  }
   pickError.value = null;
 
   /**
@@ -171,9 +187,6 @@ async function onPick(event: Event): Promise<void> {
     fileBytes.value = file.size;
   } catch (e) {
     pickError.value = errText(e);
-  } finally {
-    /* 允许重复选择同一个文件（否则第二次选它不会触发 change） */
-    input.value = '';
   }
 }
 
@@ -185,10 +198,22 @@ async function onPick(event: Event): Promise<void> {
  * 再让 commit 重算哈希 —— 与手动上传完全相同的两道校验。
  */
 async function onPickMarket(entry: MarketplaceEntry): Promise<void> {
+  await fetchByPackage(entry.package);
+}
+
+/**
+ * 按包名下载并预检。
+ *
+ * 与 `onPickMarket` 是同一件事，只是不需要先有一个目录条目对象 ——
+ * 「检查更新」只带回包名（它比对的是本机清单里记的来源，不再查目录）。
+ * 抽出来而不是复制一份：这里任何一个字段忘了赋，预检就会拿旧值去比对哈希，
+ * 而报错会是"内容已变化"，把人引向完全错误的方向。
+ */
+async function fetchByPackage(pkg: string): Promise<void> {
   loading.value = true;
   error.value = null;
   try {
-    const r = await api.pluginMarketplaceFetch(entry.package);
+    const r = await api.pluginMarketplaceFetch(pkg);
     contentBase64.value = r.contentBase64;
     filename.value = r.filename;
     fileBytes.value = r.bytes;
@@ -204,6 +229,17 @@ async function onPickMarket(entry: MarketplaceEntry): Promise<void> {
     loading.value = false;
   }
 }
+
+/**
+ * 带包名进来时自动下载并预检。
+ *
+ * 放在 `onMounted` 而不是 `setup` 顶层：下载会发网络请求，
+ * 在 setup 同步阶段启动会让组件首次渲染时 `loading` 还是 false，
+ * 出现一帧"空白的选择页"再跳成预检页。
+ */
+onMounted(() => {
+  if (props.initialPackage) void fetchByPackage(props.initialPackage);
+});
 
 async function runPreview(): Promise<void> {
   if (!contentBase64.value) return;
@@ -287,6 +323,20 @@ async function submit(): Promise<void> {
       files: packageFiles.value,
       ...(manualProviders.value.length > 0 ? { providers: manualProviders.value } : {}),
       version: versionDraft.value.trim() || '1.0.0',
+      /**
+       * 来源只在**市场来源**时回传（D-62）。
+       *
+       * 服务端据此把 `origin` 写进清单，日后更新检查才知道去比对哪个上游。
+       * 手装的文件没有上游，回传一个编出来的包名会让检查去比对别人的代码 ——
+       * 那比"无法检查"糟得多，因为结论看起来确凿。
+       */
+      ...(sourceMode.value === 'market' && marketPackage.value
+        ? {
+            package: marketPackage.value,
+            ...(provenance.value?.channel ? { channel: provenance.value.channel } : {}),
+            ...(/^\d/.test(versionDraft.value) ? { npmVersion: versionDraft.value } : {}),
+          }
+        : {}),
       ...(p.exists && overwrite.value ? { overwrite: true } : {}),
     });
     result.value = r;
@@ -374,11 +424,11 @@ function close(): void {
           <template v-if="sourceMode === 'upload'">
             <div class="pick">
               <p class="pick__title">选择 .mjs 文件</p>
-              <input
-                type="file"
+              <AppFilePicker
+                :file-name="filename"
                 accept=".mjs"
-                class="pick__input"
-                aria-label="选择 .mjs 插件文件"
+                button-text="选择 .mjs"
+                placeholder="未选择任何文件"
                 @change="onPick"
               />
               <p v-if="filename" class="pick__file">
@@ -551,18 +601,12 @@ function close(): void {
               覆盖后原有的<strong>执行授权会被撤销</strong>，需要重新启用；且要重启才换成新代码。
               旧代码在重启前仍在内存中运行。
             </p>
-            <label class="grant grant--code">
-              <input v-model="overwrite" type="checkbox" />
-              <span>我知道覆盖会撤销此前的执行授权，并需要重启才换成新代码</span>
-            </label>
+            <AppCheckbox v-model="overwrite" label="我知道覆盖会撤销此前的执行授权，并需要重启才换成新代码" />
           </div>
 
-          <label class="grant">
-            <input v-model="acknowledged" type="checkbox" />
-            <span>
-              我已看过上面的域名与 provider，同意安装这段会在网关进程里执行的代码
-            </span>
-          </label>
+          <AppCheckbox v-model="acknowledged">
+            我已看过上面的域名与 provider，同意安装这段会在网关进程里执行的代码
+          </AppCheckbox>
         </template>
 
         <!-- ── 完成态：不跳转、不谎报（REQ-09 / PRD §5.4 / D-38） ── -->
@@ -686,19 +730,12 @@ function close(): void {
   background: var(--elevated); border: 1px dashed var(--border-light); border-radius: var(--r-md);
 }
 .pick__title { font-size: var(--t-sm); color: var(--fg-3); margin-bottom: var(--s-4); }
-.pick__input { color: var(--fg-2); font-size: var(--t-sm); }
 .pick__file { font-size: var(--t-sm); color: var(--fg-2); margin-top: var(--s-4); }
 .pick__err { font-size: var(--t-sm); color: var(--bad); margin-top: var(--s-4); line-height: 1.7; }
 
 .field { display: flex; flex-direction: column; gap: var(--s-3); margin-bottom: var(--s-5); }
 .field__label { font-size: var(--t-sm); color: var(--fg-3); }
 .field__hint { font-size: var(--t-sm); color: var(--fg-4); line-height: 1.7; }
-.input {
-  height: 34px; padding: 0 var(--s-4);
-  background: var(--elevated); border: 1px solid var(--border-light); border-radius: var(--r-md);
-  color: var(--fg); font-family: inherit; font-size: var(--t-sm);
-}
-.input:focus-visible { outline: 2px solid var(--neon); outline-offset: 1px; }
 
 .kv { display: grid; grid-template-columns: 96px 1fr; gap: var(--s-3) var(--s-4); margin: var(--s-5) 0; font-size: var(--t-sm); }
 .kv--tight { gap: var(--s-2) var(--s-4); margin: var(--s-4) 0; }

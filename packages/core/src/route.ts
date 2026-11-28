@@ -58,6 +58,16 @@ export interface AttemptFailure {
   reason: string;
 }
 
+/** 503 details.candidates 的结构化摘要，也是落库候选摘要的形状 */
+export interface FailureSummary {
+  key: string;
+  account: string;
+  model: string;
+  kind: string;
+  status?: number;
+  reason: string;
+}
+
 export interface AttemptSuccess<T> {
   ok: true;
   candidate: ExpandedCandidate;
@@ -258,7 +268,7 @@ export async function tryCandidates<T>(
  * 只保留结构化字段（keyPk 前缀、kind、status），不拼接原始错误消息 ——
  * 上游错误体可能含内部主机名或回显的请求片段。
  */
-export function summarizeFailures(failures: AttemptFailure[]): Array<Record<string, unknown>> {
+export function summarizeFailures(failures: AttemptFailure[]): FailureSummary[] {
   return failures.map((f) => ({
     // key_pk 只给前 8 位：够定位是哪一个，又不至于把完整 id 铺在响应里
     key: f.keyPk.slice(0, 8),

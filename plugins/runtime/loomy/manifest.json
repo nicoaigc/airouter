@@ -1,0 +1,35 @@
+{
+  "id": "loomy",
+  "version": "1.0.0",
+  "description": "本地安装的运行时插件（loomy）",
+  "protocols": [
+    "openai_chat",
+    "anthropic_messages"
+  ],
+  "origin": {
+    "package": "@magpie-community/opencode-loomy-auth",
+    "channel": "github",
+    "npmVersion": "1.0.0",
+    "installedAt": "2026-11-18T06:53:24.210Z"
+  },
+  "permissions": {
+    "readablePaths": [],
+    "allowedOutboundHosts": [
+      "account.xfinfr.com",
+      "loomyad.xunfei.cn"
+    ],
+    "mayDecryptSecrets": false,
+    "mayReadSystemCredentials": false
+  },
+  "runtime": {
+    "kind": "esm",
+    "entry": "index.mjs",
+    "sha256": "8d712a79a1dcd6dd368dc6bf63247d045c7bae099dc342458f7a3eaef19cffb4",
+    "providers": [
+      "loomy"
+    ],
+    "loginHints": [],
+    "files": []
+  },
+  "originalFilename": "loomy.mjs"
+}

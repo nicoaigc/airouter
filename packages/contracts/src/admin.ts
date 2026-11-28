@@ -43,6 +43,26 @@ export const providerTypePatch = z.object({
 /* ── 账户（suppliers） ────────────────────────────────────── */
 
 /**
+ * 账户级熔断策略（秒制）。
+ *
+ * 必须带范围校验，不能只写 `z.number()`：
+ * 冻结秒数传 0 会让熔断"永远不恢复"或"立刻恢复"，失败阈值传负数会让
+ * 升级逻辑恒真 —— 这类配置一旦入库，症状是请求全挂，却很难联想到
+ * 是表单里少写了个约束。
+ *
+ *  nuanced 的一点：`accountPatch` 继承这个字段后，`undefined` = 不改，
+ * `null` = 清除配置回到全局默认。两种语义都必须能在请求体里表达。
+ */
+export const accountCircuitPolicy = z.object({
+  enabled: z.boolean(),
+  transientFreezeSeconds: z.number().int().min(1).max(86400),
+  failureThreshold: z.number().int().min(1).max(1000),
+  escalationFreezeSeconds: z.number().int().min(1).max(86400),
+  successThreshold: z.number().int().min(1).max(100),
+});
+export type AccountCircuitPolicy = z.infer<typeof accountCircuitPolicy>;
+
+/**
  * anthropic_auth_style 是枚举而非自由字符串：
  * 上游认证方式只有这几种实际形态，写成自由字符串会让
  * "x-api-key" 与 "x_api_key" 并存，最终在投递时才炸。
@@ -54,6 +74,8 @@ export const accountInput = z.object({
   anthropicBaseUrl: nullableUrl.optional(),
   anthropicAuthStyle: z.enum(['x-api-key', 'bearer']).nullable().optional(),
   anthropicStreamProtocol: z.enum(['sse', 'json']).nullable().optional(),
+  /** null = 用全局默认策略；不传 = 不改（PATCH 语义） */
+  circuitPolicy: accountCircuitPolicy.nullable().optional(),
   status: status.optional(),
 });
 
@@ -141,10 +163,20 @@ export interface ClientKeyView {
   name: string;
   status: string;
   scopes: string[];
+  /**
+   * 明文密钥（D-61）。`null` 表示这一行是**迁移前**创建的 ——
+   * 那时明文不落库，之后也永远拿不回来，前端要如实显示"旧 Key 不可查看"
+   * 而不是画一个空字符串（空字符串会被误读成"这个 Key 是空的"）。
+   *
+   * ⚠️ 这改变了原先"明文只在创建时出现一次"的口径。之所以可以：
+   * 单人本机应用，能读这个库的进程同样能读 `.env` 里的上游 Key（D-17 已是明文）。
+   * 但**仍然禁止**把它写进日志、留痕、导出包 —— 那些地方会被长期保存与传播。
+   */
+  secretPlain: string | null;
 }
 
 export interface ClientKeyCreated extends ClientKeyView {
-  /** 仅创建响应携带，且必须配 `Cache-Control: no-store`。 */
+  /** 兼容旧字段名；与 `secretPlain` 同值，仅创建响应携带。 */
   secret: string;
 }
 

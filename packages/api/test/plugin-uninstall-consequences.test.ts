@@ -87,8 +87,8 @@ async function bindingCount(): Promise<number> {
   return (await F.db.select().from(aliasBindings)).length;
 }
 
-describe('A. 卸载的四条后果：逐条回表断言（REQ-13）', () => {
-  it('删目录 / 停账户但**不删** / 删凭据 / 删 registry 行 / 写 trace', async () => {
+describe('A. 卸载的四条后果：逐条回表断言（REQ-13 / D-68）', () => {
+  it('默认（removeAccounts 未传 → true）：删目录 / **删账户** / 删凭据 / 删 registry 行 / 写 trace', async () => {
     /**
      * 四个后果必须一起验，因为它们的**顺序**才是设计要点：
      * 先删目录、成功后才动库。反过来的话，目录删失败会留下
@@ -143,19 +143,27 @@ describe('A. 卸载的四条后果：逐条回表断言（REQ-13）', () => {
       expect(r.removed).toBe(true);
       await expect(stat(join(F.root(), 'runtime', DEMO_PLUGIN_ID))).rejects.toThrow();
 
-      /* ② 账户仍在、只是停用 —— 删账户会 cascade 掉绑定 */
+      /**
+       * ② D-68：默认**删账户**。
+       *
+       * 旧实现强制保留（只停用），结果是账户和它的目录条目永久卡在库里 ——
+       * 插件卸载后账户删除端点 404、供应商页又判只读，没有任何清理入口。
+       * 现在默认删，并在响应里如实回报删了几个账户、连带删了几条绑定。
+       */
       const accAfter = (await listSuppliers(F.db)).find(
         (s) => s.providerType === `plugin:${DEMO_PLUGIN_ID}`,
       );
-      expect(accAfter, '账户被删了 —— 会连带删掉使用者的绑定').toBeTruthy();
-      expect(accAfter!.accountPk).toBe(accBefore.accountPk);
-      expect(accAfter!.status).toBe('disabled');
-      expect(r.accountDisabled).toBe(true);
+      expect(accAfter, '默认应当删掉账户，而不是留着').toBeUndefined();
+      expect(r.removeAccounts).toBe(true);
+      expect(r.accountsRemoved).toBe(1);
+      expect(r.accountsDisabled).toBe(0);
+      /* 兼容字段：删除分支下没有"被停用的账户" */
+      expect(r.accountDisabled).toBe(false);
 
-      /* ③ 绑定行数前后不变（**回表数**，不看响应自述） */
-      expect(await bindingCount()).toBe(1);
-      expect(r.bindingsKept).toBe(1);
-      expect(r.bindingsUnchanged).toBe(true);
+      /* ③ 删账户会 cascade 掉绑定 —— 必须在响应里如实说清删了几条 */
+      expect(await bindingCount()).toBe(0);
+      expect(r.bindingsRemoved).toBe(1);
+      expect(r.bindingsKept).toBe(0);
 
       /* ④ 凭据全删（代码没了无法续期，留着是纯风险面） */
       expect(r.credentialsCleared).toBe(1);
