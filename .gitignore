@@ -22,3 +22,4 @@ data/
 .tmp-shot3/
 .tmp_dash.js
 AIProvider-deep-analysis-2026-11-04.md
+.tmp-*.json
